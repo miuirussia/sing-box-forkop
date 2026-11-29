@@ -47,3 +47,23 @@ func TestDesyncCLIProfiles(t *testing.T) {
 		}
 	}
 }
+
+func TestDesyncCLIDescription(t *testing.T) {
+	cmd := newDesyncCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"describe"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var description struct {
+		Version int                              `json:"version"`
+		Presets []option.DesyncPresetDescription `json:"presets"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &description); err != nil {
+		t.Fatal(err)
+	}
+	if description.Version != 1 || len(description.Presets) != len(option.DesyncPresets) {
+		t.Fatal("editor description does not cover the advertised presets")
+	}
+}

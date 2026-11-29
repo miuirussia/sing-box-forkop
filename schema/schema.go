@@ -14,6 +14,9 @@ type Node struct {
 	Pattern               string                           `json:"pattern,omitempty"`
 	Minimum               *int64                           `json:"minimum,omitempty"`
 	Maximum               *uint64                          `json:"maximum,omitempty"`
+	MinItems              *uint64                          `json:"minItems,omitempty"`
+	MaxItems              *uint64                          `json:"maxItems,omitempty"`
+	MaxLength             *uint64                          `json:"maxLength,omitempty"`
 	Items                 *Node                            `json:"items,omitempty"`
 	Properties            *badjson.TypedMap[string, *Node] `json:"properties,omitempty"`
 	Required              []string                         `json:"required,omitempty"`

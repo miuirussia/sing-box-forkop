@@ -1,9 +1,7 @@
 package desync
 
 import (
-	"reflect"
 	"runtime"
-	"strings"
 
 	"github.com/sagernet/sing-box/option"
 )
@@ -11,14 +9,13 @@ import (
 // Capabilities describes compiled support and runtime prerequisites separately;
 // Validate/socket operations still check the actual kernel and privileges.
 func Capabilities() map[string]any {
+	strategySchema, err := option.DesyncStrategySchema()
+	if err != nil {
+		return map[string]any{"capability": Capability, "version": 1, "supported": false, "reason": err.Error()}
+	}
 	parameters := map[string]any{}
 	linuxOnly := map[string]bool{"fake_sni": true, "fake_host": true, "fake_payload": true, "fake_sni_pool": true, "ttl": true, "fooling": true, "seqovl": true, "autottl": true, "ipfrag": true, "syndata": true, "wsize": true, "wscale": true, "segment_order": true, "fake_placement": true, "fake_delay": true, "fake_tls_random": true, "fake_tls_size": true, "fake_tls_template": true, "hostfake_mode": true}
-	t := reflect.TypeFor[option.DesyncOptions]()
-	for i := 1; i < t.NumField(); i++ {
-		key := strings.Split(t.Field(i).Tag.Get("json"), ",")[0]
-		if key == "" || key == "-" {
-			continue
-		}
+	for key := range option.DesyncStrategyFields() {
 		supported := !linuxOnly[key] || runtime.GOOS == "linux"
 		reason := ""
 		if linuxOnly[key] {
@@ -42,5 +39,30 @@ func Capabilities() map[string]any {
 		}
 		modes[mode] = map[string]any{"supported": !raw || runtime.GOOS == "linux", "requirements": reason}
 	}
-	return map[string]any{"capability": Capability, "version": 1, "supported": true, "platform": runtime.GOOS, "modes": option.DesyncModes, "presets": option.DesyncPresets, "mode_support": modes, "parameters": parameters, "active_api": "/desync", "profile_catalog": map[string]any{"source": "igareck/anti-dpi-for-russia", "commit": "fb5049517f69ece3dd1499f8a507d9a2ef9fdfdf", "profiles": 484, "families": 23, "command": "desync profiles"}}
+	families := make(map[int]struct{})
+	profiles := option.DesyncZapretProfiles()
+	for _, profile := range profiles {
+		families[profile.Family] = struct{}{}
+	}
+	return map[string]any{
+		"capability":     Capability,
+		"version":        1,
+		"supported":      true,
+		"platform":       runtime.GOOS,
+		"modes":          option.DesyncModes,
+		"presets":        option.DesyncPresets,
+		"mode_support":   modes,
+		"parameters":     parameters,
+		"active_api":     "/desync",
+		"editor_version": 1,
+		"schema":         strategySchema,
+		"probe_presets":  option.DesyncProbePresets(),
+		"profile_catalog": map[string]any{
+			"source":   "igareck/anti-dpi-for-russia",
+			"commit":   "fb5049517f69ece3dd1499f8a507d9a2ef9fdfdf",
+			"profiles": len(profiles),
+			"families": len(families),
+			"command":  "desync profiles",
+		},
+	}
 }

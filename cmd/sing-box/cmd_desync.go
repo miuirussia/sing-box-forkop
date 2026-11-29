@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -42,12 +41,7 @@ func readDesyncInput(cmd *cobra.Command, args []string) (string, error) {
 	return string(data), err
 }
 func decodeDesyncInput(input string) (option.DesyncOptions, error) {
-	if strings.HasPrefix(strings.TrimSpace(input), "{") {
-		var o option.DesyncOptions
-		err := json.Unmarshal([]byte(input), &o)
-		return o, err
-	}
-	return option.ParseDesyncStrategy(input)
+	return option.DecodeDesyncStrategy(input)
 }
 func newDesyncCommand() *cobra.Command {
 	root := &cobra.Command{Use: "desync", Short: "Validate, convert and probe Forkop desync strategies", SilenceUsage: true}
@@ -90,7 +84,17 @@ func newDesyncCommand() *cobra.Command {
 		}})
 	}
 	root.AddCommand(newDesyncProbeCommand())
-	root.AddCommand(&cobra.Command{Use: "profiles [number]", Short: "List or inspect the 484 Zapret Golden/Silver profiles", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	root.AddCommand(&cobra.Command{
+		Use: "describe", Short: "Describe preset defaults for strategy editors", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			presets, err := option.DesyncPresetDescriptions()
+			if err != nil {
+				return err
+			}
+			return writeDesyncJSON(cmd, map[string]any{"version": 1, "presets": presets})
+		},
+	})
+	root.AddCommand(&cobra.Command{Use: "profiles [number]", Short: "List or inspect Zapret Golden/Silver profiles", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		profiles := option.DesyncZapretProfiles()
 		if len(args) == 0 {
 			return writeDesyncJSON(cmd, profiles)

@@ -101,18 +101,22 @@ type desyncZapretRow struct {
 
 var desyncZapretProfiles = func() []DesyncProfile {
 	var catalogue struct {
+		CatalogueInfo struct {
+			ProfileCount int
+			FamilyCount  int
+		}
 		ProfileRows []desyncZapretRow
 	}
 	if err := json.Unmarshal(desyncZapretCatalogue, &catalogue); err != nil {
 		panic(fmt.Sprintf("invalid embedded Zapret catalogue: %v", err))
 	}
-	if len(catalogue.ProfileRows) != 484 {
-		panic("embedded Zapret catalogue must contain 484 profiles")
+	if catalogue.CatalogueInfo.ProfileCount < 1 || catalogue.CatalogueInfo.FamilyCount < 1 || len(catalogue.ProfileRows) != catalogue.CatalogueInfo.ProfileCount {
+		panic("embedded Zapret catalogue does not match its declared profile/family counts")
 	}
 	profiles := make([]DesyncProfile, len(catalogue.ProfileRows))
 	for i, row := range catalogue.ProfileRows {
 		chain, err := compileDesyncZapret(row)
-		if err != nil || row.Number != i+1 || row.Family < 1 || row.Family > 23 || row.Name == "" {
+		if err != nil || row.Number != i+1 || row.Family < 1 || row.Family > catalogue.CatalogueInfo.FamilyCount || row.Name == "" {
 			panic(fmt.Sprintf("invalid embedded Zapret profile %d: %v", row.Number, err))
 		}
 		profiles[i] = DesyncProfile{row.Number, row.Family, row.Name, "zapret-" + strconv.Itoa(row.Number), chain}

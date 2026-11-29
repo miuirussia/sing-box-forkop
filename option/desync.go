@@ -137,8 +137,8 @@ func (o DesyncOptions) MarshalJSON() ([]byte, error) {
 	v, t := reflect.ValueOf(o), reflect.TypeOf(o)
 	for i := 1; i < t.NumField()-1; i++ {
 		key := strings.Split(t.Field(i).Tag.Get("json"), ",")[0]
-		if _, ok := o.present[key]; ok {
-			values[key], err = json.Marshal(v.Field(i).Interface())
+		if raw, ok := o.present[key]; ok {
+			values[key], err = marshalDesyncExplicit(v.Field(i), raw)
 			if err != nil {
 				return nil, err
 			}
@@ -422,6 +422,7 @@ func ParseDesyncUDPRange(s string) (int, int, error) {
 // whitespace must be JSON strings. Duplicate and unknown keys are rejected.
 func ParseDesyncStrategy(s string) (DesyncOptions, error) {
 	values := map[string]json.RawMessage{}
+	fields := DesyncStrategyFields()
 	s = strings.TrimSpace(s)
 	if len(s) > 131072 {
 		return DesyncOptions{}, fmt.Errorf("strategy exceeds 128 KiB")
@@ -436,10 +437,16 @@ func ParseDesyncStrategy(s string) (DesyncOptions, error) {
 		if _, ok := values[key]; ok {
 			return DesyncOptions{}, fmt.Errorf("duplicate strategy key %q", key)
 		}
-		if !desyncContains([]string{"preset", "mode", "split_pos", "tlsrec_pos", "segment_order", "fake_placement", "fake_delay", "fake_tls_random", "fake_tls_size", "fake_tls_template", "http_mod", "hostfake_mode", "quic_split_pos", "quic_order", "fake_sni", "fake_host", "fake_payload", "fake_sni_pool", "repeats", "delay", "ttl", "fooling", "tlsrec_first", "seqovl", "autottl", "ipfrag", "syndata", "wsize", "wscale", "udp_mode", "udp_fake_payload", "udp_ttl", "udp_repeats", "udp_out_range", "udp_keep_socket", "udplen", "quic_desync", "quic_repeats", "auto_tune", "adaptive", "chain"}, key) {
+		field, allowed := fields[key]
+		if !allowed || key == "strategy" {
 			return DesyncOptions{}, fmt.Errorf("%s is not a strategy token", key)
 		}
-		if key == "adaptive" || key == "chain" || (key == "fake_sni_pool" && strings.HasPrefix(s, "[")) {
+		valueType := field.Type
+		for valueType.Kind() == reflect.Pointer {
+			valueType = valueType.Elem()
+		}
+		structured := valueType.Kind() == reflect.Struct || valueType.Kind() == reflect.Map || valueType.Kind() == reflect.Slice || valueType.Kind() == reflect.Array
+		if structured && (valueType.Kind() != reflect.Slice || strings.HasPrefix(s, "[")) {
 			dec := json.NewDecoder(strings.NewReader(s))
 			var raw json.RawMessage
 			if err := dec.Decode(&raw); err != nil {
@@ -471,18 +478,31 @@ func ParseDesyncStrategy(s string) (DesyncOptions, error) {
 			token = s[:end]
 			s = s[end:]
 		}
-		switch key {
-		case "repeats", "ttl", "seqovl", "ipfrag", "wsize", "wscale", "udp_ttl", "udp_repeats", "udplen", "quic_repeats", "fake_tls_size":
-			if _, err := strconv.Atoi(token); err != nil {
+		switch {
+		case valueType == reflect.TypeFor[badoption.Duration]():
+			b, _ := json.Marshal(token)
+			values[key] = b
+		case valueType.Kind() >= reflect.Int && valueType.Kind() <= reflect.Int64:
+			if _, err := strconv.ParseInt(token, 10, valueType.Bits()); err != nil {
 				return DesyncOptions{}, fmt.Errorf("%s must be an integer", key)
 			}
 			values[key] = json.RawMessage(token)
-		case "tlsrec_first", "autottl", "udp_keep_socket", "auto_tune", "quic_desync", "fake_tls_random":
+		case valueType.Kind() >= reflect.Uint && valueType.Kind() <= reflect.Uint64:
+			if _, err := strconv.ParseUint(token, 10, valueType.Bits()); err != nil {
+				return DesyncOptions{}, fmt.Errorf("%s must be an unsigned integer", key)
+			}
+			values[key] = json.RawMessage(token)
+		case valueType.Kind() == reflect.Float32 || valueType.Kind() == reflect.Float64:
+			if _, err := strconv.ParseFloat(token, valueType.Bits()); err != nil {
+				return DesyncOptions{}, fmt.Errorf("%s must be a number", key)
+			}
+			values[key] = json.RawMessage(token)
+		case valueType.Kind() == reflect.Bool:
 			if token != "true" && token != "false" {
 				return DesyncOptions{}, fmt.Errorf("%s must be true or false", key)
 			}
 			values[key] = json.RawMessage(token)
-		case "fake_sni_pool":
+		case valueType.Kind() == reflect.Slice && valueType.Elem().Kind() == reflect.String:
 			b, _ := json.Marshal(strings.Split(token, ","))
 			values[key] = b
 		default:
@@ -521,7 +541,17 @@ func ExportDesyncStrategy(o DesyncOptions) (string, error) {
 	sort.Strings(keys)
 	tokens := make([]string, 0, len(keys))
 	for _, k := range keys {
-		v := string(m[k])
+		var canonical any
+		decoder := json.NewDecoder(bytes.NewReader(m[k]))
+		decoder.UseNumber()
+		if err = decoder.Decode(&canonical); err != nil {
+			return "", err
+		}
+		data, err := json.Marshal(canonical)
+		if err != nil {
+			return "", err
+		}
+		v := string(data)
 		var s string
 		if json.Unmarshal(m[k], &s) == nil {
 			v = s
