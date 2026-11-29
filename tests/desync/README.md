@@ -51,6 +51,13 @@ pcaps; otherwise temporary files are removed automatically.
 These tests establish transport correctness and socket behavior. Effectiveness
 against a particular provider's filtering needs a separate test on that network.
 
+The NAT stand uses a stateful firewall that drops `ct state invalid` before
+forwarding. Otherwise out-of-window sequence fakes can bypass SNAT and cause a
+server reset to the client's original tuple. Captures are taken on the router's
+ingress, before that rule, so fake sequence/segmentation assertions still apply.
+This checks stream integrity with that NAT policy; it does not establish that a
+fake dropped by the router can affect a DPI beyond it. See `DESYNC.md`.
+
 The advanced checks also exercise independent TLS/TCP boundaries, explicit
 segment permutations, hostname-last ordering, interleaved randomized/padded fake
 bursts, and length-preserving host decoys with mandatory invalid checksums.

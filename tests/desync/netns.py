@@ -335,7 +335,10 @@ class Stand:
         # actual connection failure, as they would in Forkop's capture rules.
         run("ip", "netns", "exec", self.names[0], "nft", "-f", "-", input="table inet mark_check { chain output { type filter hook output priority filter; ip daddr 10.231.2.2 meta mark != 65280 counter drop; ip6 daddr fd87:231:2::2 meta mark != 65280 counter drop; }; }\n")
         if nat:
-            run("ip", "netns", "exec", self.names[1], "nft", "-f", "-", input="table ip test { chain post { type nat hook postrouting priority srcnat; oifname eth2 masquerade; }; }\n")
+            # Conntrack-invalid fakes must not leak without SNAT and elicit a
+            # reset addressed to the client's original tuple. Model a stateful
+            # NAT firewall; the ingress capture still verifies those raw fakes.
+            run("ip", "netns", "exec", self.names[1], "nft", "-f", "-", input="table ip test { chain forward { type filter hook forward priority filter; ct state invalid counter drop; }; chain post { type nat hook postrouting priority srcnat; oifname eth2 masquerade; }; }\n")
         if impairments:
             for interface in ("eth1", "eth2"):
                 prefix = ("ip", "netns", "exec", self.names[1], "tc")
