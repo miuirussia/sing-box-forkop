@@ -37,3 +37,20 @@ func (o DesyncAdaptiveOptions) DescribeSchema(builder schema.Builder) (*schema.N
 	}
 	return object, nil
 }
+
+func (s DesyncStage) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	object := schema.StrictObject()
+	if err := builder.FlattenStruct(object, reflect.TypeFor[desyncStageJSON]()); err != nil {
+		return nil, err
+	}
+	object.Required = []string{"kind"}
+	object.Properties.Put("kind", schema.StringEnum(desyncChainKinds...))
+	object.Properties.Put("blob", schema.StringEnum("", "fake_default_tls", "reasm_data", "0x00000000"))
+	object.Properties.Put("ip_id", schema.StringEnum("", "rnd"))
+	object.Properties.Put("ip_autottl", &schema.Node{Type: "string", Pattern: desyncChainAutoTTL.String()})
+	for key, bounds := range map[string][2]int64{"seqovl": {0, 65535}, "repeats": {0, 16}, "ip_ttl": {0, 255}, "tcp_seq": {-2147483648, 2147483647}, "tcp_ack": {-2147483648, 2147483647}, "tcp_ts": {-2147483648, 2147483647}} {
+		min, max := bounds[0], uint64(bounds[1])
+		object.Properties.Put(key, &schema.Node{Type: "integer", Minimum: &min, Maximum: &max})
+	}
+	return object, nil
+}

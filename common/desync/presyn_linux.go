@@ -38,7 +38,7 @@ func preSYNControl(o option.DesyncOptions) (control.Func, error) {
 	if err := validatePreSYN(o); err != nil {
 		return nil, err
 	}
-	if o.SynData == "" && o.WScale == 0 && !o.WScaleExplicit && !o.AutoTTL {
+	if o.SynData == "" && o.WScale == 0 && !o.WScaleExplicit && !o.AutoTTL && !chainNeedsTTL(o.Chain) {
 		return nil, nil
 	}
 	return func(network, address string, conn syscall.RawConn) error {
@@ -93,7 +93,7 @@ func preSYNControl(o option.DesyncOptions) (control.Func, error) {
 					}
 				}
 			}
-			if o.AutoTTL {
+			if o.AutoTTL || chainNeedsTTL(o.Chain) {
 				operationErr = observeSYNACK(fd, dst)
 				if operationErr != nil {
 					return
@@ -304,7 +304,7 @@ func observeSYNACK(tcpSocket int, dst netip.AddrPort) error {
 					}
 				}
 			}
-			synObservations.entries[observationKey(cookie, dst.String(), localEndpoint.String())] = ttlObservation{estimate, now.Add(10 * time.Minute)}
+			synObservations.entries[observationKey(cookie, dst.String(), localEndpoint.String())] = ttlObservation{ttl: estimate, expires: now.Add(10 * time.Minute), incoming: ttl}
 			synObservations.Unlock()
 			// Keep observing for the bounded period: simultaneous connections to
 			// this same destination have separate local ports.
@@ -314,9 +314,19 @@ func observeSYNACK(tcpSocket int, dst netip.AddrPort) error {
 }
 
 func observedConnectionTTL(conn net.Conn) (int, bool) {
+	entry, ok := connectionTTLObservation(conn)
+	return entry.ttl, ok
+}
+
+func observedIncomingTTL(conn net.Conn) (int, bool) {
+	entry, ok := connectionTTLObservation(conn)
+	return entry.incoming, ok
+}
+
+func connectionTTLObservation(conn net.Conn) (ttlObservation, bool) {
 	sc, ok := common.Cast[syscall.Conn](conn)
 	if !ok {
-		return 0, false
+		return ttlObservation{}, false
 	}
 	var cookie uint64
 	err := control.Conn(sc, func(fd uintptr) error {
@@ -325,7 +335,7 @@ func observedConnectionTTL(conn net.Conn) (int, bool) {
 		return err
 	})
 	if err != nil {
-		return 0, false
+		return ttlObservation{}, false
 	}
 	key := observationKey(cookie, conn.RemoteAddr().String(), conn.LocalAddr().String())
 	// The recv goroutine can be scheduled immediately after connect completes.
@@ -335,11 +345,11 @@ func observedConnectionTTL(conn net.Conn) (int, bool) {
 		entry, ok := synObservations.entries[key]
 		synObservations.Unlock()
 		if ok && time.Now().Before(entry.expires) {
-			return entry.ttl, true
+			return entry, true
 		}
 		if attempt != 4 {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	return 0, false
+	return ttlObservation{}, false
 }

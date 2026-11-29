@@ -18,6 +18,8 @@ import (
 	"golang.org/x/net/publicsuffix"
 )
 
+const maxAdaptiveSnapshotSize = 16 << 20
+
 // Store is optional; without cache.db Adaptive continues learning in memory.
 type Store interface {
 	LoadDesync(string) ([]byte, error)
@@ -53,6 +55,7 @@ type Adaptive struct {
 	mu                           sync.Mutex
 	options                      option.DesyncOptions
 	catalog                      []option.DesyncOptions
+	catalogIDs                   []string
 	partition                    string
 	entries                      map[string]*Entry
 	active                       map[string]int
@@ -68,10 +71,22 @@ func NewAdaptive(tag string, o option.DesyncOptions) *Adaptive {
 	sum := sha256.Sum256(append([]byte(tag+"\x00"), data...))
 	a := &Adaptive{
 		options: cloneDesyncOptions(o), partition: hex.EncodeToString(sum[:16]),
-		entries: map[string]*Entry{}, active: map[string]int{}, catalog: adaptiveCatalog(o),
+		entries: map[string]*Entry{}, active: map[string]int{},
 	}
+	a.setCatalog(adaptiveCatalog(o))
 	return a
 }
+
+// setCatalog initializes the owned catalogue and its identities together.
+// The catalogue is immutable once connections or persistence start using it.
+func (a *Adaptive) setCatalog(catalog []option.DesyncOptions) {
+	a.catalog = catalog
+	a.catalogIDs = make([]string, len(catalog))
+	for i, candidate := range catalog {
+		a.catalogIDs[i] = strategyID(candidate)
+	}
+}
+
 func (a *Adaptive) Load() error {
 	if a.store == nil {
 		return nil
@@ -83,7 +98,7 @@ func (a *Adaptive) Load() error {
 	if len(data) == 0 {
 		return nil
 	}
-	if len(data) > 16<<20 {
+	if len(data) > maxAdaptiveSnapshotSize {
 		return fmt.Errorf("desync cache snapshot exceeds 16 MiB")
 	}
 	var s Snapshot
@@ -95,8 +110,8 @@ func (a *Adaptive) Load() error {
 	a.routeGeneration += s.RouteGeneration
 	now := time.Now()
 	known := make(map[string]bool, len(a.catalog))
-	for _, candidate := range a.catalog {
-		known[strategyID(candidate)] = true
+	for _, id := range a.catalogIDs {
+		known[id] = true
 	}
 	for key, e := range s.Entries {
 		if e == nil || e.Strategies == nil || len(e.Strategies) > maxAdaptiveStrategies || e.Updated.After(now) || now.Sub(e.Updated) > time.Duration(a.options.Adaptive.TTL) {
@@ -127,7 +142,7 @@ func (a *Adaptive) Stats() Snapshot {
 	return a.snapshotLocked()
 }
 func (a *Adaptive) snapshotLocked() Snapshot {
-	s := Snapshot{RouteGeneration: a.routeGeneration, Version: 1, Partition: a.partition, Entries: make(map[string]*Entry, len(a.entries)), Active: a.total, Current: a.current, Reason: a.reason, PersistenceError: a.persistenceError, LastSwitch: a.lastSwitch}
+	s := a.snapshotMetadataLocked()
 	for k, e := range a.entries {
 		copyEntry := &Entry{Updated: e.Updated, Strategies: make(map[string]Score, len(e.Strategies)), Hosts: append([]string(nil), e.Hosts...)}
 		for name, score := range e.Strategies {
@@ -137,6 +152,58 @@ func (a *Adaptive) snapshotLocked() Snapshot {
 	}
 	return s
 }
+
+func (a *Adaptive) snapshotMetadataLocked() Snapshot {
+	return Snapshot{RouteGeneration: a.routeGeneration, Version: 1, Partition: a.partition, Entries: make(map[string]*Entry, len(a.entries)), Active: a.total, Current: a.current, Reason: a.reason, PersistenceError: a.persistenceError, LastSwitch: a.lastSwitch}
+}
+
+// marshalAdaptiveSnapshot consumes an owned snapshot outside the live-state
+// lock. Keep complete entries newest-first within the existing byte limit,
+// skipping large entries so smaller ones can progress.
+func marshalAdaptiveSnapshot(s Snapshot) ([]byte, error) {
+	entries := s.Entries
+	s.Entries = map[string]*Entry{}
+	base, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	remaining := maxAdaptiveSnapshotSize - len(base)
+	if remaining < 0 {
+		return nil, fmt.Errorf("desync snapshot metadata exceeds 16 MiB")
+	}
+	s.Entries = entries
+	keys := make([]string, 0, len(entries))
+	for key := range entries {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		left, right := entries[keys[i]].Updated, entries[keys[j]].Updated
+		if left.Equal(right) {
+			return keys[i] < keys[j]
+		}
+		return left.After(right)
+	})
+	kept := 0
+	for _, key := range keys {
+		encodedKey, _ := json.Marshal(key)
+		encodedEntry, err := json.Marshal(entries[key])
+		if err != nil {
+			return nil, err
+		}
+		cost := len(encodedKey) + len(encodedEntry) + 1 // colon
+		if kept > 0 {
+			cost++ // comma
+		}
+		if cost > remaining {
+			delete(entries, key)
+			continue
+		}
+		kept++
+		remaining -= cost
+	}
+	return json.Marshal(s)
+}
+
 func (a *Adaptive) Flush() error {
 	a.persistMu.Lock()
 	defer a.persistMu.Unlock()
@@ -145,12 +212,13 @@ func (a *Adaptive) Flush() error {
 		a.timer.Stop()
 		a.timer = nil
 	}
-	s := a.snapshotLocked()
-	a.mu.Unlock()
 	if a.store == nil {
+		a.mu.Unlock()
 		return nil
 	}
-	data, err := json.Marshal(s)
+	s := a.snapshotLocked()
+	a.mu.Unlock()
+	data, err := marshalAdaptiveSnapshot(s)
 	if err != nil {
 		return err
 	}
@@ -240,7 +308,7 @@ func destinationKeys(d M.Socksaddr, generation uint64) []string {
 	}
 	return append(keys, "global"+suffix)
 }
-func (a *Adaptive) ranked(keys []string) []option.DesyncOptions {
+func (a *Adaptive) ranked(keys []string, limit int) []option.DesyncOptions {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.pruneLocked(time.Now())
@@ -263,17 +331,17 @@ func (a *Adaptive) ranked(keys []string) []option.DesyncOptions {
 		return .5
 	}
 	type weightedStrategy struct {
-		options option.DesyncOptions
-		weight  float64
+		index  int
+		weight float64
 	}
 	weighted := make([]weightedStrategy, len(a.catalog))
-	for i, candidate := range a.catalog {
-		weighted[i] = weightedStrategy{options: candidate, weight: weight(strategyID(candidate))}
+	for i, id := range a.catalogIDs {
+		weighted[i] = weightedStrategy{index: i, weight: weight(id)}
 	}
 	sort.SliceStable(weighted, func(i, j int) bool { return weighted[i].weight > weighted[j].weight })
-	candidates := make([]option.DesyncOptions, len(weighted))
-	for i, candidate := range weighted {
-		candidates[i] = cloneDesyncOptions(candidate.options)
+	candidates := make([]option.DesyncOptions, min(limit, len(weighted)))
+	for i, candidate := range weighted[:len(candidates)] {
+		candidates[i] = cloneDesyncOptions(a.catalog[candidate.index])
 	}
 	return candidates
 }
@@ -368,12 +436,12 @@ func (a *Adaptive) dialContext(ctx context.Context, d, identity M.Socksaddr, gen
 		numeric := destinationKeys(d, generation)
 		keys = append(keys[:len(keys)-1], numeric[1:]...)
 	}
-	candidates := a.ranked(keys)
 	probe := a.acquire(keys[0])
 	attempts := 1
 	if probe {
 		attempts = a.options.Adaptive.MaxAttempts
 	}
+	candidates := a.ranked(keys, attempts)
 	deadline := time.Now().Add(time.Duration(a.options.Adaptive.Timeout))
 	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
 		deadline = end

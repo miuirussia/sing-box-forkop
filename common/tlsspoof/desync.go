@@ -12,13 +12,30 @@ type DesyncPacket struct {
 	Fake       bool
 	// Decoy uses real sequence offsets but is ALWAYS checksum-invalid. It is
 	// reserved for length-preserving host substitution, never kernel-queued.
-	Decoy    bool
-	Fooling  string
-	TTL      int
-	Window   int
-	Fragment int
-	Overlap  int
-	Urgent   bool
+	Decoy     bool
+	Fooling   string
+	TTL       int
+	Window    int
+	Fragment  int
+	Overlap   int
+	Urgent    bool
+	Modifiers *DesyncPacketModifiers
+}
+
+// DesyncPacketModifiers applies exact per-stage Zapret2 increments. Sequence is
+// relative to snd_nxt + Offset and Ack to receiveNext, with uint32 wrapping.
+// Exact sequence changes require Fake=false; legacy fakes keep their protected
+// sequence range. Timestamp changes only an already negotiated TS option.
+type DesyncPacketModifiers struct {
+	Sequence       int32
+	Ack            int32
+	Timestamp      int32
+	TimestampFirst bool
+	MD5            bool
+	FlagsSet       uint8
+	FlagsUnset     uint8
+	BadSum         bool
+	RandomIPID     bool
 }
 
 // NewDesyncSession requires an established socket which has not carried data.

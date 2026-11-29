@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -89,6 +90,17 @@ func newDesyncCommand() *cobra.Command {
 		}})
 	}
 	root.AddCommand(newDesyncProbeCommand())
+	root.AddCommand(&cobra.Command{Use: "profiles [number]", Short: "List or inspect the 484 Zapret Golden/Silver profiles", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		profiles := option.DesyncZapretProfiles()
+		if len(args) == 0 {
+			return writeDesyncJSON(cmd, profiles)
+		}
+		number, err := strconv.Atoi(args[0])
+		if err != nil || number < 1 || number > len(profiles) {
+			return fmt.Errorf("profile number must be 1..%d", len(profiles))
+		}
+		return writeDesyncJSON(cmd, profiles[number-1])
+	}})
 	return root
 }
 

@@ -6,6 +6,15 @@ combinations. Compose `SocketControl` with the direct dialer's existing controls
 **before connect** for SYN data, window scaling and passive route observation.
 Direct DNS, interface, namespace and routing-mark controls stay with that dialer.
 
+`chain` executes all 484 pinned Zapret Golden/Silver recipes as native ordered
+Zapret2 stages. Select `preset: zapret-N` or inspect `desync profiles [N]`.
+The stage planner resolves markers and TLS blobs before any sends; each stage
+keeps its own sequence/ACK/timestamp/flags/TTL. Unlike legacy protected fakes,
+chain packets use the profile's exact sequence offsets and checksum policy.
+The kernel still owns the original stream, ACK and recovery, so wire duplicates
+can differ from an NFQUEUE deployment. See `DESYNC.md` for the full contract and
+`ZAPRET_LICENSE` for upstream attribution.
+
 TCP mode `none` passes through. `split`/`multi_split` write ordered segments;
 `tlsrec` adds TLS record headers without changing handshake bytes; disorder modes
 send real raw segments in reverse order. Fake variants inject a forged TLS

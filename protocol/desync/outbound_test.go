@@ -60,7 +60,7 @@ func TestAdaptiveRouteUpdateAndRestart(t *testing.T) {
 				}
 			}
 			winner := func(out *Outbound) string {
-				return out.adaptive.ranked(destinationKeys(destination, out.networkPartition()))[0].Mode
+				return out.adaptive.ranked(destinationKeys(destination, out.networkPartition()), 1)[0].Mode
 			}
 			learn(first, "tlsrec")
 			if err := first.adaptive.Close(); err != nil {

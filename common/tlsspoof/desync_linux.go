@@ -36,7 +36,15 @@ func (d *DesyncSession) Send(p DesyncPacket) error {
 	defer d.mu.Unlock()
 	return d.sendLocked(p)
 }
-func (d *DesyncSession) sendLocked(p DesyncPacket) error {
+
+// Prepare checks connection-dependent requirements before the first stage sends.
+func (d *DesyncSession) Prepare(requireTimestamps bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.prepareLocked(requireTimestamps)
+}
+
+func (d *DesyncSession) prepareLocked(requireTimestamps bool) error {
 	if d.closed {
 		return net.ErrClosed
 	}
@@ -70,6 +78,17 @@ func (d *DesyncSession) sendLocked(p DesyncPacket) error {
 			return err
 		}
 	}
+	if requireTimestamps && !d.timestamps {
+		return fmt.Errorf("desync: chain requires negotiated TCP timestamps")
+	}
+	return nil
+}
+
+func (d *DesyncSession) sendLocked(p DesyncPacket) error {
+	if err := d.prepareLocked(false); err != nil {
+		return err
+	}
+	s := d.s
 	if len(p.Payload) == 0 {
 		return fmt.Errorf("desync: empty raw payload")
 	}
@@ -84,7 +103,11 @@ func (d *DesyncSession) sendLocked(p DesyncPacket) error {
 	}
 	maxPayload := 1120
 	if d.mtu > 0 {
-		maxPayload = min(maxPayload, d.mtu-ipSize-60)
+		extSize := 0
+		if ipSize == 40 && (strings.Contains(p.Fooling, "hopbyhop") || strings.Contains(p.Fooling, "destopt")) {
+			extSize = 8
+		}
+		maxPayload = min(maxPayload, d.mtu-ipSize-60-extSize)
 	}
 	if maxPayload < 1 {
 		return fmt.Errorf("desync: route MTU too small for TCP")
@@ -104,73 +127,18 @@ func (d *DesyncSession) sendLocked(p DesyncPacket) error {
 		}
 		return nil
 	}
-	info := spoofPacketInfo{seqNum: s.sendNext + uint32(p.Offset), ackNum: s.receiveNext}
-	if p.Decoy {
-		if p.Fake || p.Offset < 0 {
-			return fmt.Errorf("desync: invalid host decoy sequence range")
-		}
-		info.corrupt = true
+	info, err := resolveDesyncPacketInfo(p, s.sendNext, s.receiveNext, s.timestamp, d.timestamps)
+	if err != nil {
+		return err
 	}
-	if d.timestamps {
-		info.options = make([]byte, 12)
-		header.EncodeTSOption(s.timestamp, 0, info.options)
+	if p.TTL <= 0 && s.hopLimit > 0 && s.hopLimit <= 255 {
+		p.TTL = s.hopLimit
 	}
-	// Enforce this independently of every configurable fooling method. Even a
-	// peer ignoring MD5, ACK or timestamp checks cannot consume fake stream data.
-	if p.Fake {
-		if p.FakeLength > 60000 || p.Offset < 0 || p.FakeLength < len(p.Payload) || p.Offset > p.FakeLength-len(p.Payload) {
-			return fmt.Errorf("desync: fake sequence range would overlap server stream")
-		}
-		info.seqNum = s.sendNext - uint32(p.FakeLength) + uint32(p.Offset)
+	frame, err := buildDesyncFrame(s.src, s.dst, info, p)
+	if err != nil {
+		return err
 	}
-	for _, f := range strings.FieldsFunc(p.Fooling, func(r rune) bool { return r == '_' || r == ',' || r == '+' }) {
-		switch f {
-		case "", "none", "badseq":
-		case "badsum":
-			info.corrupt = true
-		case "badack":
-			info.ackNum -= 0x7fffffff
-		case "md5":
-			info.options = append(info.options, buildMD5SignatureOptions()...)
-		case "ts", "badtimestamp":
-			if !d.timestamps {
-				return fmt.Errorf("desync: timestamp fooling requires negotiated TCP timestamps")
-			}
-			rewriteTCPOptionTimestamp(info.options, 0)
-		case "datanoack", "hopbyhop", "destopt", "ipfrag":
-		default:
-			return fmt.Errorf("desync: unknown fooling %q", f)
-		}
-	}
-	if len(info.options) > 40 {
-		return fmt.Errorf("desync: combined TCP options exceed 40 bytes")
-	}
-	frame := buildTCPSegment(s.src, s.dst, info, p.Payload)
-	s.likeConnection(frame)
-	iplen := 20
-	if s.src.Addr().Is6() {
-		iplen = 40
-	}
-	if p.TTL > 0 {
-		if iplen == 20 {
-			frame[8] = byte(p.TTL)
-		} else {
-			frame[7] = byte(p.TTL)
-		}
-	}
-	tcp := header.TCP(frame[iplen:])
-	if p.Window > 0 {
-		tcp.SetWindowSize(uint16(p.Window))
-	}
-	if strings.Contains(p.Fooling, "datanoack") {
-		frame[iplen+13] &= ^byte(0x10)
-	}
-	if p.Urgent {
-		frame[iplen+13] |= 0x20
-		binary.BigEndian.PutUint16(frame[iplen+18:], uint16(len(p.Payload)))
-	}
-	tcp.SetChecksum(0)
-	applyTCPChecksum(tcp, s.src.Addr(), s.dst.Addr(), p.Payload, info.corrupt)
+	iplen := ipSize
 	if strings.Contains(p.Fooling, "hopbyhop") || strings.Contains(p.Fooling, "destopt") {
 		if iplen != 40 {
 			return fmt.Errorf("desync: IPv6 extension fooling needs IPv6 destination")
@@ -192,6 +160,9 @@ func (d *DesyncSession) sendLocked(p DesyncPacket) error {
 		overhead := iplen
 		if iplen == 40 {
 			overhead += 8
+			if frame[6] == 0 {
+				overhead += 8 * (int(frame[41]) + 1)
+			}
 		}
 		fragment = min(fragment, (d.mtu-overhead)&^7)
 	}
@@ -262,6 +233,10 @@ func fragmentFrames(frame []byte, size int) ([][]byte, error) {
 		}
 	}
 	id := fragmentID.Add(1)
+	if !ipv6 && binary.BigEndian.Uint16(frame[4:]) != 0 {
+		// Preserve a segment's randomized ID across all of its IP fragments.
+		id = uint32(binary.BigEndian.Uint16(frame[4:]))
+	}
 	var result [][]byte
 	for off := 0; off < len(data); {
 		chunk := size

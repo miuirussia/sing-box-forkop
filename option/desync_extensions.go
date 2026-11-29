@@ -10,6 +10,20 @@ import (
 // ValidateDesyncExtensions is shared by import/normalization and the engine so
 // direct Go callers receive the same checks as JSON configurations.
 func ValidateDesyncExtensions(o DesyncOptions) error {
+	if o.Mode == "chain" {
+		if err := ValidateDesyncChain(o.Chain); err != nil {
+			return err
+		}
+		if o.SplitPos != "" || o.TLSRecPos != "" || o.SegmentOrder != "" || o.HTTPMod != "" || o.HostFakeMode != "" ||
+			o.FakePlacement != "" || o.FakeDelay != 0 || o.FakeTLSRandom || o.FakeTLSSize != 0 || o.FakeTLSTemplate != "" ||
+			o.FakeSNI != "" || o.FakeHost != "" || o.FakePayload != "" || len(o.FakeSNIPool) != 0 ||
+			o.Repeats != 0 || o.TTL != 0 || o.Fooling != "" || o.TLSRecFirst || o.SeqOvl != 0 || o.AutoTTL ||
+			o.IPFrag != 0 || o.SynData != "" || o.WSize != 0 || o.WScale != 0 || o.WScaleExplicit || o.IsExplicit("wscale") {
+			return fmt.Errorf("chain conflicts with standalone TCP transformations; configure them per stage")
+		}
+	} else if o.Chain != nil || o.IsExplicit("chain") {
+		return fmt.Errorf("chain requires mode=chain")
+	}
 	recordSpec := o.TLSRecPos
 	if recordSpec == "" && (o.Mode == "tlsrec" || o.TLSRecFirst) {
 		recordSpec = o.SplitPos

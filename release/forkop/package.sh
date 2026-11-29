@@ -68,6 +68,7 @@ install -Dm644 "$PROJECT/release/config/openwrt.conf" "$ROOT/etc/config/sing-box
 install -Dm755 "$PROJECT/release/config/openwrt.init" "$ROOT/etc/init.d/sing-box"
 install -Dm644 "$PROJECT/release/config/openwrt.keep" "$ROOT/lib/upgrade/keep.d/sing-box"
 install -Dm644 "$PROJECT/LICENSE" "$ROOT/usr/share/licenses/sing-box/LICENSE"
+install -Dm644 "$PROJECT/common/desync/ZAPRET_LICENSE" "$ROOT/usr/share/licenses/sing-box/ZAPRET_LICENSE"
 
 comma_list() {
   local joined

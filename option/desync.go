@@ -8,6 +8,7 @@ import (
 	"io"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,6 +61,7 @@ type DesyncOptions struct {
 	QUICOrder       string                 `json:"quic_order,omitempty"`
 	AutoTune        *bool                  `json:"auto_tune,omitempty"`
 	Adaptive        *DesyncAdaptiveOptions `json:"adaptive,omitempty"`
+	Chain           []DesyncStage          `json:"chain,omitempty"`
 	Strategy        string                 `json:"strategy,omitempty"`
 	WScaleExplicit  bool                   `json:"-"`
 	present         map[string]json.RawMessage
@@ -152,8 +154,8 @@ func (o DesyncOptions) MarshalJSON() ([]byte, error) {
 }
 
 var desyncPosition = regexp.MustCompile(`^(?:[1-9][0-9]*|(?:sni|host|midsld|sniext|endhost|extlen)(?:[+-][0-9]+)?)$`)
-var DesyncModes = []string{"none", "split", "disorder", "tlsrec", "fake", "fake_split", "oob", "multi_split", "fake_disorder", "multi_disorder", "disoob", "hostfakesplit"}
-var DesyncPresets = []string{"auto", "custom", "split", "disorder", "tlsrec", "fake", "fake_split", "oob", "GT1", "GT2", "GT3", "GT4"}
+var DesyncModes = []string{"none", "split", "disorder", "tlsrec", "fake", "fake_split", "oob", "multi_split", "fake_disorder", "multi_disorder", "disoob", "hostfakesplit", "chain"}
+var DesyncPresets = append([]string{"auto", "custom", "split", "disorder", "tlsrec", "fake", "fake_split", "oob", "GT1", "GT2", "GT3", "GT4"}, desyncZapretPresetNames()...)
 
 // These exact tokens form the strategy contract. badtimestamp aliases ts on the
 // wire; both spellings are preserved by import/export. Other combinations are
@@ -198,7 +200,11 @@ func NormalizeDesyncOptions(o DesyncOptions) (DesyncOptions, error) {
 		base.UDPRepeats = int(preset[2] - '0')
 		base.UDPOutRange = "1:" + strconv.Itoa(base.UDPRepeats)
 	default:
-		return o, fmt.Errorf("unknown desync preset %q", preset)
+		chain, ok := desyncZapretPreset(preset)
+		if !ok {
+			return o, fmt.Errorf("unknown desync preset %q", preset)
+		}
+		base.Mode, base.SplitPos, base.Chain = "chain", "", chain
 	}
 	merge := func(src DesyncOptions) {
 		sv, dv, t := reflect.ValueOf(src), reflect.ValueOf(&base).Elem(), reflect.TypeOf(src)
@@ -223,6 +229,11 @@ func NormalizeDesyncOptions(o DesyncOptions) (DesyncOptions, error) {
 	}
 	base.DialerOptions = o.DialerOptions
 	base.Strategy = ""
+	base.Chain = slices.Clone(base.Chain)
+	base.FakeSNIPool = slices.Clone(base.FakeSNIPool)
+	if base.Mode == "chain" && presence["split_pos"] == nil && o.SplitPos == "" && imported.SplitPos == "" {
+		base.SplitPos = ""
+	}
 	fake := desyncContains([]string{"fake", "fake_split", "fake_disorder", "hostfakesplit", "oob", "disoob"}, base.Mode)
 	if _, explicit := presence["split_pos"]; explicit && base.SplitPos != "" && (base.Mode == "none" || ((base.Mode == "fake" || base.Mode == "oob") && base.IPFrag == 0 && base.SeqOvl == 0 && base.WSize == 0 && !base.TLSRecFirst)) {
 		return base, fmt.Errorf("split_pos has no effect in mode %s without real-segment transformation", base.Mode)
@@ -284,7 +295,7 @@ func NormalizeDesyncOptions(o DesyncOptions) (DesyncOptions, error) {
 		return base, fmt.Errorf("split_pos: at most 16 positions")
 	}
 	for _, p := range positions {
-		if !desyncPosition.MatchString(p) && !(p == "" && (base.Mode == "none" || ((base.Mode == "fake" || base.Mode == "oob") && !base.TLSRecFirst))) {
+		if !desyncPosition.MatchString(p) && !(p == "" && (base.Mode == "chain" || base.Mode == "none" || ((base.Mode == "fake" || base.Mode == "oob") && !base.TLSRecFirst))) {
 			return base, fmt.Errorf("invalid split_pos %q", p)
 		}
 	}
@@ -425,10 +436,10 @@ func ParseDesyncStrategy(s string) (DesyncOptions, error) {
 		if _, ok := values[key]; ok {
 			return DesyncOptions{}, fmt.Errorf("duplicate strategy key %q", key)
 		}
-		if !desyncContains([]string{"preset", "mode", "split_pos", "tlsrec_pos", "segment_order", "fake_placement", "fake_delay", "fake_tls_random", "fake_tls_size", "fake_tls_template", "http_mod", "hostfake_mode", "quic_split_pos", "quic_order", "fake_sni", "fake_host", "fake_payload", "fake_sni_pool", "repeats", "delay", "ttl", "fooling", "tlsrec_first", "seqovl", "autottl", "ipfrag", "syndata", "wsize", "wscale", "udp_mode", "udp_fake_payload", "udp_ttl", "udp_repeats", "udp_out_range", "udp_keep_socket", "udplen", "quic_desync", "quic_repeats", "auto_tune", "adaptive"}, key) {
+		if !desyncContains([]string{"preset", "mode", "split_pos", "tlsrec_pos", "segment_order", "fake_placement", "fake_delay", "fake_tls_random", "fake_tls_size", "fake_tls_template", "http_mod", "hostfake_mode", "quic_split_pos", "quic_order", "fake_sni", "fake_host", "fake_payload", "fake_sni_pool", "repeats", "delay", "ttl", "fooling", "tlsrec_first", "seqovl", "autottl", "ipfrag", "syndata", "wsize", "wscale", "udp_mode", "udp_fake_payload", "udp_ttl", "udp_repeats", "udp_out_range", "udp_keep_socket", "udplen", "quic_desync", "quic_repeats", "auto_tune", "adaptive", "chain"}, key) {
 			return DesyncOptions{}, fmt.Errorf("%s is not a strategy token", key)
 		}
-		if key == "adaptive" || (key == "fake_sni_pool" && strings.HasPrefix(s, "[")) {
+		if key == "adaptive" || key == "chain" || (key == "fake_sni_pool" && strings.HasPrefix(s, "[")) {
 			dec := json.NewDecoder(strings.NewReader(s))
 			var raw json.RawMessage
 			if err := dec.Decode(&raw); err != nil {

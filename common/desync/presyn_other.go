@@ -23,4 +23,6 @@ func preSYNControl(o option.DesyncOptions) (control.Func, error) {
 
 func observedConnectionTTL(net.Conn) (int, bool) { return 0, false }
 
+func observedIncomingTTL(net.Conn) (int, bool) { return 0, false }
+
 func restoreScaleBuffer(net.Conn) error { return nil }

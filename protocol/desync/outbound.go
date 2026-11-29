@@ -117,7 +117,23 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	return h.dialTCP(ctx, ctx, destination, h.options)
 }
 func (h *Outbound) dialTCP(ctx context.Context, lifetime context.Context, destination M.Socksaddr, opts option.DesyncOptions) (net.Conn, error) {
-	c, err := h.dialer.DialContext(ctx, N.NetworkTCP, destination)
+	tcpDialer := h.dialer
+	if h.adaptive != nil {
+		// Candidate stages may need a pre-SYN observer even when the base
+		// strategy did not. Build controls from the selected effective options.
+		socketControl, err := engine.SocketControl(opts)
+		if err != nil {
+			return nil, err
+		}
+		dialOptions := opts.DialerOptions
+		dialOptions.SocketControl = socketControl
+		dialOptions.SocketControlOwnsBind = opts.SynData != ""
+		tcpDialer, err = dialer.NewWithOptions(dialer.Options{Context: h.ctx, Options: dialOptions, RemoteIsDomain: true, DirectOutbound: true})
+		if err != nil {
+			return nil, err
+		}
+	}
+	c, err := tcpDialer.DialContext(ctx, N.NetworkTCP, destination)
 	if err != nil {
 		return nil, err
 	}

@@ -12,7 +12,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 )
 
-const maxAdaptiveStrategies = 32
+const maxAdaptiveStrategies = 544
 
 // Bypass DesyncOptions.MarshalJSON: presence describes the user's constraints,
 // not the effective strategy, and must not leak into identities or new trials.
@@ -203,6 +203,9 @@ func adaptiveCatalog(o option.DesyncOptions) []option.DesyncOptions {
 	add("hostfakesplit", map[string]any{"hostfake_mode": "replace"})
 	for _, mod := range []string{"hcsmix", "dcsmix", "rmspace", "hcsmix,dcsmix,rmspace"} {
 		add(splitMode, map[string]any{"http_mod": mod})
+	}
+	for _, profile := range option.DesyncZapretProfiles() {
+		add("chain", map[string]any{"split_pos": "", "chain": profile.Chain})
 	}
 	// This catalogue is learned by TCP connections. UDP options remain fixed;
 	// varying QUIC here would spend TCP retry slots on identical TCP traffic.

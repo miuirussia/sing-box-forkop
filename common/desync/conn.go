@@ -44,6 +44,7 @@ type Conn struct {
 	firstFlightDeadline time.Time
 	firstFlightFinished bool
 	changed             chan struct{}
+	incomingTTL         int
 }
 
 func NewConn(ctx context.Context, conn net.Conn, o option.DesyncOptions) (net.Conn, error) {
@@ -66,6 +67,7 @@ func NewConn(ctx context.Context, conn net.Conn, o option.DesyncOptions) (net.Co
 		return conn, nil
 	}
 	o.FakeSNIPool = append([]string(nil), o.FakeSNIPool...)
+	o.Chain = append([]option.DesyncStage(nil), o.Chain...)
 	c := &Conn{Conn: conn, ctx: ctx, opts: o, closed: make(chan struct{}), changed: make(chan struct{})}
 	if rawMode(o.Mode) || o.SegmentOrder != "" || o.IPFrag != 0 || o.SeqOvl != 0 || o.WSize != 0 {
 		s, err := tlsspoof.NewDesyncSession(conn)
@@ -73,6 +75,9 @@ func NewConn(ctx context.Context, conn net.Conn, o option.DesyncOptions) (net.Co
 			return nil, err
 		}
 		c.raw = s
+	}
+	if chainNeedsTTL(o.Chain) {
+		c.incomingTTL, _ = observedIncomingTTL(conn)
 	}
 	if o.AutoTTL {
 		ttl, ok := observedConnectionTTL(conn)
@@ -196,6 +201,9 @@ func (c *Conn) flush(transform bool) (err error) {
 		return writeAll(c.Conn, b)
 	}
 	o := c.opts
+	if o.Mode == "chain" {
+		return c.flushChain(b)
+	}
 	if o.HTTPMod != "" {
 		b, err = transformHTTP(b, o.HTTPMod)
 		if err != nil {

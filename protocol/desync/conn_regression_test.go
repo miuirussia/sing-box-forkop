@@ -28,7 +28,7 @@ func regressionAdaptivePipe(t *testing.T, options option.DesyncOptions, dialDela
 		t.Fatal(err)
 	}
 	a := NewAdaptive("regression", options)
-	a.catalog = []option.DesyncOptions{options}
+	a.setCatalog([]option.DesyncOptions{options})
 	t.Cleanup(func() { _ = a.Close() })
 	var peer net.Conn
 	conn, err := a.DialContext(context.Background(), M.ParseSocksaddr("example.com:443"), 0,

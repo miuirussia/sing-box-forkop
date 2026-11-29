@@ -32,6 +32,7 @@ func Capabilities() map[string]any {
 	parameters["quic_split_pos"] = map[string]any{"supported": true, "requirements": "authenticated Initial CRYPTO frames within one packet; numeric stream offsets or complete in-packet ClientHello for semantic markers"}
 	parameters["quic_order"] = map[string]any{"supported": true, "requirements": "quic_split_pos required; packet number, CRYPTO offsets and coalesced tail preserved; no cross-packet reordering"}
 	parameters["hostfake_mode"] = map[string]any{"supported": runtime.GOOS == "linux", "requirements": "hostfakesplit only; replace uses length-preserving host decoy at real sequence offsets with mandatory invalid TCP checksum"}
+	parameters["chain"] = map[string]any{"supported": runtime.GOOS == "linux", "requirements": "ordered native Zapret2 stages; Linux CAP_NET_RAW and CAP_NET_ADMIN; exact per-stage sequence, ACK, timestamp, flags and TTL"}
 	modes := map[string]any{}
 	for _, mode := range option.DesyncModes {
 		raw := mode != "none" && mode != "split" && mode != "multi_split" && mode != "tlsrec"
@@ -41,5 +42,5 @@ func Capabilities() map[string]any {
 		}
 		modes[mode] = map[string]any{"supported": !raw || runtime.GOOS == "linux", "requirements": reason}
 	}
-	return map[string]any{"capability": Capability, "version": 1, "supported": true, "platform": runtime.GOOS, "modes": option.DesyncModes, "presets": option.DesyncPresets, "mode_support": modes, "parameters": parameters, "active_api": "/desync"}
+	return map[string]any{"capability": Capability, "version": 1, "supported": true, "platform": runtime.GOOS, "modes": option.DesyncModes, "presets": option.DesyncPresets, "mode_support": modes, "parameters": parameters, "active_api": "/desync", "profile_catalog": map[string]any{"source": "igareck/anti-dpi-for-russia", "commit": "fb5049517f69ece3dd1499f8a507d9a2ef9fdfdf", "profiles": 484, "families": 23, "command": "desync profiles"}}
 }

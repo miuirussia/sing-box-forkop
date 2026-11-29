@@ -109,6 +109,7 @@ def packets(path):
             tcp = ip[ihl:]
             header_length = (tcp[12] >> 4) * 4
             scale = None
+            md5 = False
             option = 20
             while option < min(len(tcp), header_length):
                 kind = tcp[option]
@@ -124,6 +125,8 @@ def packets(path):
                     break
                 if kind == 3 and length == 3:
                     scale = tcp[option + 2]
+                if kind == 19 and length == 18:
+                    md5 = True
                 option += length
             pseudo = struct.pack("!BBH", 0, 6, len(tcp)) if SERVER_FAMILY == socket.AF_INET else struct.pack("!I3xB", len(tcp), 6)
             checksum_data = address_bytes + pseudo + tcp
@@ -132,11 +135,40 @@ def packets(path):
             checksum = sum(struct.unpack("!%dH" % (len(checksum_data) // 2), checksum_data))
             while checksum >> 16:
                 checksum = (checksum & 65535) + (checksum >> 16)
-            result.append({"protocol": "tcp", "port": struct.unpack_from("!H", tcp, 2)[0], "source_port": struct.unpack_from("!H", tcp)[0], "ttl": ttl, "seq": struct.unpack_from("!I", tcp, 4)[0], "flags": tcp[13], "scale": scale, "checksum_valid": checksum == 65535, "payload": tcp[header_length:]})
+            result.append({"protocol": "tcp", "port": struct.unpack_from("!H", tcp, 2)[0], "source_port": struct.unpack_from("!H", tcp)[0], "ttl": ttl, "seq": struct.unpack_from("!I", tcp, 4)[0], "flags": tcp[13], "scale": scale, "md5": md5, "checksum_valid": checksum == 65535, "payload": tcp[header_length:]})
         elif protocol == 17 and len(ip) >= ihl + 8:
             udp = ip[ihl:]
             result.append({"protocol": "udp", "port": struct.unpack_from("!H", udp, 2)[0], "source_port": struct.unpack_from("!H", udp)[0], "ttl": ttl, "payload": udp[8:]})
     return result
+
+
+def check_chain_capture(profile, tcp, syn):
+    if not syn or not tcp or len({p["source_port"] for p in tcp}) != 1:
+        raise RuntimeError("chain lost its original TCP tuple or produced no data")
+    initial = (syn[0]["seq"] + 1) & 0xFFFFFFFF
+    offsets = [((p["seq"] - initial + (1 << 31)) & 0xFFFFFFFF) - (1 << 31) for p in tcp]
+    if profile in (6, 81, 172, 177) and 1000000 not in offsets:
+        raise RuntimeError("chain did not apply the exact fake sequence increment")
+    if profile == 81 and not any(offset == 1000000 and len(p["payload"]) == 2 for p, offset in zip(tcp, offsets)):
+        raise RuntimeError("nodrop fake was not split before the real flight")
+    if profile == 21 and (len(offsets) < 4 or offsets[1] <= 2 or not any(a == 1 and b == 0 for a, b in zip(offsets[1:], offsets[2:]))):
+        raise RuntimeError("multidisorder did not send the real parts in reverse order with overlap")
+    if profile == 177:
+        real_offsets = [offset for offset in offsets if 0 <= offset < 1000000]
+        if not real_offsets or real_offsets[0] != 1 or 0 not in real_offsets[1:]:
+            raise RuntimeError("fakeddisorder did not send its second real part before its first")
+    if profile in (23, 342) and not any(p["md5"] for p in tcp):
+        raise RuntimeError("chain fake is missing its TCP MD5 option")
+    if profile == 23 and not any(p["md5"] and p["payload"].endswith(b"google.com") for p in tcp):
+        raise RuntimeError("hostfakesplit did not send its named host template")
+    if profile == 177 and not any(p["payload"] == b"\x00" * 4 and offset == 1000000 for p, offset in zip(tcp, offsets)):
+        raise RuntimeError("first zero-blob stage is missing")
+    if profile == 342 and not any(p["md5"] and p["payload"][:3] == b"\x16\x03\x01" and len(p["payload"]) >= 5 and struct.unpack_from("!H", p["payload"], 3)[0] > len(p["payload"]) - 5 for p in tcp):
+        raise RuntimeError("TLS padencap lengths are missing from the raw fake")
+    if profile == 479 and not any(offset == 0 and p["payload"] == b"\x16\x03" for p, offset in zip(tcp, offsets)):
+        raise RuntimeError("tcpseg did not send its inclusive two-byte range")
+    if profile == 481 and not any(offset == -2048 and p["payload"] == b"\x00" * len(p["payload"]) for p, offset in zip(tcp, offsets)):
+        raise RuntimeError("multisplit did not prepend its zero-filled sequence overlap")
 
 
 def server(directory):
@@ -383,6 +415,11 @@ class Stand:
                         raise RuntimeError("capture does not show configured IP fragmentation")
                     tcp = [p for p in observed if p["protocol"] == "tcp" and p["port"] == (18443 if protocol == "tls" else 18080) and p["payload"]]
                     mode = options["mode"]
+                    if mode == "chain" and options.get("preset", "").startswith("zapret-"):
+                        check_chain_capture(int(options["preset"].split("-")[1]), tcp, syn)
+                    if mode == "chain" and options.get("chain"):
+                        if not any(p["payload"] == b"\x00" * 4 and p["ttl"] == 1 for p in tcp):
+                            raise RuntimeError("chain AutoTTL did not use its pre-SYN observation")
                     if "fake" in mode and options.get("hostfake_mode") != "replace" and not any(b"fake.example.org" in p["payload"] for p in tcp):
                         raise RuntimeError("fake hostname is missing from the packet capture")
                     if options.get("hostfake_mode") == "replace" and not any(not p["checksum_valid"] for p in tcp):
@@ -463,6 +500,14 @@ def main():
                     if "fake" in mode:
                         options.update(fake_sni="fake.example.org", fake_host="fake.example.org", fooling="badseq")
                     stand.check(f"{mode}-{protocol}", options, protocol)
+            # Source profiles exercise every native chain handler against a
+            # real TLS server, on IPv4, NAT/MTU 1280 and IPv6 stands in CI.
+            for profile in (6, 21, 23, 81, 172, 177, 342, 479, 481):
+                stand.check(f"zapret-{profile}-tls", {"mode": "chain", "preset": f"zapret-{profile}"}, "tls")
+            stand.check("chain-autottl-tls", {"mode": "chain", "chain": [
+                {"kind": "fake", "blob": "0x00000000", "tcp_seq": 1000000, "ip_autottl": "0,1-20"},
+                {"kind": "multisplit", "pos": "1,midsld"},
+            ]}, "tls")
             stand.check("udp-stun", {"mode": "none", "udp_mode": "stun", "udp_ttl": 1, "udp_repeats": 3, "udp_out_range": "1:2", "udp_keep_socket": True}, "stun")
             stand.check("udp-stun-ephemeral", {"mode": "none", "udp_mode": "stun", "udp_ttl": 1, "udp_repeats": 3, "udp_out_range": "1:2", "udp_keep_socket": False}, "stun")
             for scale in (0, 2, 7, 14):

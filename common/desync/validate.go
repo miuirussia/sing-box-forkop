@@ -13,7 +13,7 @@ import (
 
 func rawMode(mode string) bool {
 	switch mode {
-	case "disorder", "fake", "fake_split", "oob", "fake_disorder", "multi_disorder", "disoob", "hostfakesplit":
+	case "disorder", "fake", "fake_split", "oob", "fake_disorder", "multi_disorder", "disoob", "hostfakesplit", "chain":
 		return true
 	}
 	return false
@@ -33,7 +33,7 @@ func Validate(o option.DesyncOptions) error {
 		return err
 	}
 	switch o.Mode {
-	case "", "none", "split", "disorder", "tlsrec", "fake", "fake_split", "oob", "multi_split", "fake_disorder", "multi_disorder", "disoob", "hostfakesplit":
+	case "", "none", "split", "disorder", "tlsrec", "fake", "fake_split", "oob", "multi_split", "fake_disorder", "multi_disorder", "disoob", "hostfakesplit", "chain":
 	default:
 		return fmt.Errorf("desync: unknown mode %q", o.Mode)
 	}

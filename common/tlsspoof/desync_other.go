@@ -13,4 +13,5 @@ func newDesyncSession(net.Conn) (*DesyncSession, error) {
 	return nil, fmt.Errorf("desync: raw TCP requires Linux with CAP_NET_RAW and CAP_NET_ADMIN")
 }
 func (*DesyncSession) Send(DesyncPacket) error { return fmt.Errorf("desync: raw TCP requires Linux") }
+func (*DesyncSession) Prepare(bool) error      { return fmt.Errorf("desync: raw TCP requires Linux") }
 func (*DesyncSession) Close() error            { return nil }

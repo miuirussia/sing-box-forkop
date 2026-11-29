@@ -241,11 +241,11 @@ func TestAdaptiveOptionsDoNotAlias(t *testing.T) {
 	if a.options.Adaptive.MaxAttempts == 8 || !*a.options.AutoTune || !*a.options.QUICDesync {
 		t.Fatal("adaptive options alias caller state")
 	}
-	ranked := a.ranked([]string{"host:test"})
+	ranked := a.ranked([]string{"host:test"}, 3)
 	ranked[0].FakeSNIPool[0] = "ranked.example"
 	*ranked[0].QUICDesync = false
 	ranked[0].DomainResolver.Server = "ranked"
-	fresh := a.ranked([]string{"host:test"})
+	fresh := a.ranked([]string{"host:test"}, 3)
 	if fresh[0].FakeSNIPool[0] != "one.example" || !*fresh[0].QUICDesync || fresh[0].DomainResolver.Server != "dns" {
 		t.Fatal("ranked options alias catalogue or another call")
 	}
@@ -256,10 +256,10 @@ func TestAdaptiveOptionsDoNotAlias(t *testing.T) {
 
 func TestAdaptiveSameModeLearningAndReload(t *testing.T) {
 	a := adaptiveForTest(t)
-	a.catalog = []option.DesyncOptions{
+	a.setCatalog([]option.DesyncOptions{
 		strategyForTest(t, `{"mode":"split","split_pos":"1"}`),
 		strategyForTest(t, `{"mode":"split","split_pos":"2","delay":"5ms"}`),
-	}
+	})
 	first, second := strategyID(a.catalog[0]), strategyID(a.catalog[1])
 	keys := destinationKeys(M.ParseSocksaddr("example.com:443"), 0)
 	dials := 0
@@ -288,7 +288,7 @@ func TestAdaptiveSameModeLearningAndReload(t *testing.T) {
 			t.Fatalf("observations shared a mode-only score: %+v", scores)
 		}
 	}
-	if strategyID(a.ranked(keys)[0]) != second {
+	if strategyID(a.ranked(keys, 3)[0]) != second {
 		t.Fatal("same-mode winner was not ranked first")
 	}
 	a.store = new(memoryStore)
@@ -296,24 +296,24 @@ func TestAdaptiveSameModeLearningAndReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := adaptiveForTest(t)
-	b.catalog = a.catalog
+	b.setCatalog(a.catalog)
 	b.store = a.store
 	if err = b.Load(); err != nil {
 		t.Fatal(err)
 	}
 	beforeJSON, _ := json.Marshal(snapshot.Entries)
 	afterJSON, _ := json.Marshal(b.Stats().Entries)
-	if strategyID(b.ranked(keys)[0]) != second || !bytes.Equal(beforeJSON, afterJSON) {
+	if strategyID(b.ranked(keys, 3)[0]) != second || !bytes.Equal(beforeJSON, afterJSON) {
 		t.Fatal("reload lost independent same-mode learning")
 	}
 }
 
 func TestAdaptiveSameModeReplayObservations(t *testing.T) {
 	a := adaptiveForTest(t)
-	a.catalog = []option.DesyncOptions{
+	a.setCatalog([]option.DesyncOptions{
 		strategyForTest(t, `{"mode":"split","split_pos":"1"}`),
 		strategyForTest(t, `{"mode":"split","split_pos":"2"}`),
-	}
+	})
 	first, second := strategyID(a.catalog[0]), strategyID(a.catalog[1])
 	dials := 0
 	conn, err := a.DialContext(context.Background(), M.ParseSocksaddr("example.com:443"), 0,
@@ -371,7 +371,7 @@ func TestAdaptiveLoadIgnoresLegacyModeScores(t *testing.T) {
 	if loaded.Version != 1 || loaded.RouteGeneration != 3 || len(loaded.Entries) != 1 || len(loaded.Entries[keys[0]].Strategies) != 1 {
 		t.Fatalf("legacy snapshot was migrated or misattributed: %+v", loaded)
 	}
-	if strategyID(a.ranked(keys)[0]) != id {
+	if strategyID(a.ranked(keys, 3)[0]) != id {
 		t.Fatal("legacy mode-only score overrode an exact configuration")
 	}
 }

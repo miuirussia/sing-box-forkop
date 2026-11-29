@@ -28,6 +28,9 @@ func TestAdaptiveCatalogRealTLSHandshake(t *testing.T) {
 	o := strategyForTest(t, `{"preset":"auto"}`)
 	for _, candidate := range adaptiveCatalog(o) {
 		t.Run(strategyID(candidate), func(t *testing.T) {
+			if candidate.Mode == "chain" {
+				t.Skip("exact Zapret stages need a routed path: TTL-only fakes must expire before the server; loopback cannot verify these recipes")
+			}
 			rawMode := strings.Contains(candidate.Mode, "disorder") || strings.Contains(candidate.Mode, "fake") || strings.Contains(candidate.Mode, "oob") || candidate.SegmentOrder != ""
 			if rawMode && os.Geteuid() != 0 {
 				t.Skip("raw TCP privileges required")
