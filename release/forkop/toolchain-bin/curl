@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# cronet-go's pinned downloader pipes a bare curl URL into tar. Buffer OpenWrt
+# SDK downloads so an HTTP error or interrupted transfer cannot reach tar, and
+# retry the same release on OpenWrt's official archive when its CDN is unavailable.
+set -euo pipefail
+
+curl_binary="${FORKOP_TOOLCHAIN_CURL:?the toolchain wrapper needs the original curl path}"
+if [ "$#" = 1 ] && [[ "$1" == https://downloads.openwrt.org/releases/* ]]; then
+  download=$(mktemp)
+  trap 'rm -f "$download"' EXIT
+  if ! "$curl_binary" --fail --location --retry 2 "$1" --output "$download"; then
+    archive_url="https://archive.openwrt.org/${1#https://downloads.openwrt.org/}"
+    echo "Retrying OpenWrt toolchain from $archive_url" >&2
+    "$curl_binary" --fail --location --retry 2 "$archive_url" --output "$download"
+  fi
+  cat "$download"
+else
+  exec "$curl_binary" "$@"
+fi

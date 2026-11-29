@@ -347,21 +347,24 @@ ensure_cronet_go() {
 # The C toolchain cronet is built with, as the environment the cgo build needs.
 naive_environment() {
   local arch="$1"
-  (cd "$CRONET_GO_PATH" && go run ./cmd/build-naive --target="linux/$arch" --libc=musl download-toolchain) >&2
+  (cd "$CRONET_GO_PATH" &&
+    FORKOP_TOOLCHAIN_CURL="$(command -v curl)" PATH="$PROJECT/release/forkop/toolchain-bin:$PATH" \
+      go run ./cmd/build-naive --target="linux/$arch" --libc=musl download-toolchain) >&2 || return
   (cd "$CRONET_GO_PATH" && go run ./cmd/build-naive --target="linux/$arch" --libc=musl env) |
     grep -E '^[A-Za-z_][A-Za-z0-9_]*='
 }
 
 build_binary() {
-  local target="$1" build_tags="$2" binary="$3" ldflags variable
+  local target="$1" build_tags="$2" binary="$3" ldflags variable naive_env
   local -a build_env=(GOOS=linux "GOTOOLCHAIN=$GO_TOOLCHAIN") go_env
   read -r -a go_env <<< "$(target_go_env "$target")"
   build_env+=("${go_env[@]}")
   if [[ ",$build_tags," == *,with_naive,* ]]; then
     build_tags="$build_tags,with_musl"
+    naive_env=$(naive_environment "$(naive_arch "$target")") || return
     while IFS= read -r variable; do
       build_env+=("$variable")
-    done < <(naive_environment "$(naive_arch "$target")")
+    done <<< "$naive_env"
     build_env+=(CGO_ENABLED=1)
   else
     build_env+=(CGO_ENABLED=0)
