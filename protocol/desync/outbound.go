@@ -101,6 +101,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	if network == N.NetworkUDP {
+		reportAttempt(ctx, h.options)
 		c, err := h.dialer.DialContext(ctx, network, destination)
 		if err != nil {
 			return nil, err
@@ -117,6 +118,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	return h.dialTCP(ctx, ctx, destination, h.options)
 }
 func (h *Outbound) dialTCP(ctx context.Context, lifetime context.Context, destination M.Socksaddr, opts option.DesyncOptions) (net.Conn, error) {
+	reportAttempt(lifetime, opts)
 	tcpDialer := h.dialer
 	if h.adaptive != nil {
 		// Candidate stages may need a pre-SYN observer even when the base

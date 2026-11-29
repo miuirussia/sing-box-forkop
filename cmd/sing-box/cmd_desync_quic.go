@@ -21,7 +21,7 @@ func probeDesyncQUIC(ctx context.Context, out adapter.Outbound, target, sni stri
 		return err
 	}
 	defer conn.Close()
-	qc, err := quic.DialEarlyConn(ctx, conn, &tls.Config{ServerName: sni, MinVersion: tls.VersionTLS13, NextProtos: []string{"h3"}}, &quic.Config{HandshakeIdleTimeout: 5 * time.Second, MaxIdleTimeout: 5 * time.Second})
+	qc, err := quic.DialEarlyConn(ctx, conn, &tls.Config{ServerName: sni, RootCAs: adapter.RootPoolFromContext(globalCtx), MinVersion: tls.VersionTLS13, NextProtos: []string{"h3"}}, &quic.Config{HandshakeIdleTimeout: 5 * time.Second, MaxIdleTimeout: 5 * time.Second})
 	if err != nil {
 		return err
 	}
