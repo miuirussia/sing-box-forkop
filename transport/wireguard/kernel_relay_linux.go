@@ -111,6 +111,19 @@ func newKernelUDPRelay(endpoint *Endpoint, linkKind string) (_ *kernelUDPRelay, 
 }
 
 func (r *kernelUDPRelay) addKernelLink(link netlink.Link) error {
+	return addKernelRelayLink(link, func() error {
+		for _, peer := range r.peers {
+			var err error
+			peer.local, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				return fmt.Errorf("listen on relay loopback socket: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+func addKernelRelayLink(link netlink.Link, setupLocal func() error) error {
 	outerNamespace, err := netns.Get()
 	if err != nil {
 		return fmt.Errorf("open current network namespace: %w", err)
@@ -118,7 +131,7 @@ func (r *kernelUDPRelay) addKernelLink(link netlink.Link) error {
 	defer outerNamespace.Close()
 	result := make(chan error)
 	setup := func() {
-		result <- r.addKernelLinkInNamespace(link, outerNamespace)
+		result <- addKernelRelayLinkInNamespace(link, outerNamespace, setupLocal)
 	}
 	go func() {
 		runtime.LockOSThread()
@@ -140,7 +153,7 @@ func (r *kernelUDPRelay) addKernelLink(link netlink.Link) error {
 	return <-result
 }
 
-func (r *kernelUDPRelay) addKernelLinkInNamespace(link netlink.Link, outerNamespace netns.NsHandle) error {
+func addKernelRelayLinkInNamespace(link netlink.Link, outerNamespace netns.NsHandle, setupLocal func() error) error {
 	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
 		return fmt.Errorf("%w: create private relay network namespace: %w", errKernelUnavailable, err)
 	}
@@ -151,11 +164,8 @@ func (r *kernelUDPRelay) addKernelLinkInNamespace(link netlink.Link, outerNamesp
 	if err = netlink.LinkSetUp(loopback); err != nil {
 		return fmt.Errorf("bring up relay loopback interface: %w", err)
 	}
-	for _, peer := range r.peers {
-		peer.local, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			return fmt.Errorf("listen on relay loopback socket: %w", err)
-		}
+	if err = setupLocal(); err != nil {
+		return err
 	}
 	// WireGuard keeps its UDP sockets in the namespace where its link was
 	// created. The relay's loopback sockets keep that namespace alive.

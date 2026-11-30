@@ -120,6 +120,12 @@ func TestKernelWireGuardTunnel(t *testing.T) {
 	amnezia31.ContentPaddingAddition = &option.Range[uint32]{From: 1, To: 8}
 	amnezia31.RandomTrailers = true
 	amnezia31.DisableCookies = true
+	none := *obfuscation
+	none.Masking = "NONE"
+	media := *obfuscation
+	media.Masking, media.ObfuscateBytes = "MEDIA", 16
+	mediaZero := media
+	mediaZero.ObfuscateBytes = 0
 	for _, test := range []struct {
 		name             string
 		kind             string
@@ -130,6 +136,8 @@ func TestKernelWireGuardTunnel(t *testing.T) {
 		system           bool
 		multiDNS         bool
 		duplicateAddress bool
+		bindInterface    bool
+		ipv6DNS          bool
 	}{
 		{name: "wireguard", kind: C.TypeWireGuard},
 		{name: "wireguard duplicate IPv4 address", kind: C.TypeWireGuard, duplicateAddress: true},
@@ -137,8 +145,15 @@ func TestKernelWireGuardTunnel(t *testing.T) {
 		{name: "amneziawg 3.1", kind: C.TypeAmneziaWG, amnezia: &amnezia31},
 		{name: "amneziawg system fallback recovers a silent detour", kind: C.TypeAmneziaWG, amnezia: amnezia, detourHost: "192.0.2.1", blackholeFirst: true, system: true},
 		{name: "phobos", kind: C.TypePhobos, phobos: obfuscation},
+		{name: "phobos NONE", kind: C.TypePhobos, phobos: &none},
+		{name: "phobos MEDIA", kind: C.TypePhobos, phobos: &media},
+		{name: "phobos MEDIA explicit zero", kind: C.TypePhobos, phobos: &mediaZero},
+		{name: "phobos IPv6 DNS", kind: C.TypePhobos, phobos: obfuscation, ipv6DNS: true},
+		{name: "phobos interface binding", kind: C.TypePhobos, phobos: obfuscation, bindInterface: true},
 		{name: "phobos detour", kind: C.TypePhobos, phobos: obfuscation, detourHost: "peer.test"},
 		{name: "phobos detour IP", kind: C.TypePhobos, phobos: obfuscation, detourHost: "192.0.2.1"},
+		{name: "phobos NONE reconnects a silent detour", kind: C.TypePhobos, phobos: &none, detourHost: "192.0.2.1", blackholeFirst: true},
+		{name: "phobos MEDIA reconnects a silent detour", kind: C.TypePhobos, phobos: &media, detourHost: "192.0.2.1", blackholeFirst: true},
 		{name: "phobos reconnects a silent detour", kind: C.TypePhobos, phobos: obfuscation, detourHost: "192.0.2.1", blackholeFirst: true},
 		{name: "wireguard system", system: true},
 		{name: "wireguard system fallback with detour", kind: C.TypeWireGuard, detourHost: "192.0.2.1", system: true},
@@ -184,6 +199,9 @@ func TestKernelWireGuardTunnel(t *testing.T) {
 				PrivateKey: clientPrivate, KernelKind: test.kind, Name: "wg-test", Phobos: test.phobos, Amnezia: test.amnezia,
 				ResolvePeer: func(string) ([]netip.Addr, error) {
 					local := netip.MustParseAddr("127.0.0.1")
+					if test.ipv6DNS {
+						return []netip.Addr{netip.IPv6Loopback()}, nil
+					}
 					if test.multiDNS {
 						return []netip.Addr{netip.MustParseAddr("2001:db8::2"), local}, nil
 					}
@@ -193,6 +211,13 @@ func TestKernelWireGuardTunnel(t *testing.T) {
 					PublicKey: serverPublic, Endpoint: M.ParseSocksaddrHostPort("peer.test", serverPort),
 					AllowedIPs: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")},
 				}},
+			}
+			if test.bindInterface {
+				clientOptions.DialerOptions.BindInterface = "lo"
+				clientOptions.Dialer, err = dialer.NewDefault(ctx, clientOptions.DialerOptions)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			if test.detourHost != "" {
 				clientOptions.Dialer = &sessionProxy{blackholeFirst: test.blackholeFirst}
@@ -291,7 +316,14 @@ func TestKernelWireGuardTunnel(t *testing.T) {
 			}
 			device := client.kernelDevice.(*linuxKernelDevice)
 			if test.phobos != nil {
-				testKernelPhobosSocketNamespace(t, device.relay)
+				if device.moduleRelay != nil {
+					testKernelModuleRelayNamespace(t, device.moduleRelay)
+				} else {
+					if os.Getenv("SING_BOX_TEST_FORKOP_RELAY") != "" {
+						t.Fatal("expected forkop-relay offload")
+					}
+					testKernelPhobosSocketNamespace(t, device.relay)
+				}
 			}
 			if slices.ContainsFunc(routes, func(route netlink.Route) bool { return route.LinkIndex == device.link.Attrs().Index }) {
 				t.Fatal("kernel WireGuard interface added routes to the main table")
@@ -311,6 +343,66 @@ func TestKernelWireGuardTunnel(t *testing.T) {
 				t.Fatal("kernel WireGuard policy rule still exists after close")
 			}
 		})
+	}
+}
+
+func testKernelModuleRelayNamespace(t *testing.T, relay *kernelModuleRelay) {
+	t.Helper()
+	outer, err := netns.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outer.Close()
+	process, err := netns.GetFromPath("/proc/self/ns/net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer process.Close()
+	if !outer.Equal(process) || outer.Equal(relay.namespace) {
+		t.Fatal("forkop-relay did not preserve the outer and private network namespaces")
+	}
+	for _, path := range relay.paths {
+		if !path.active {
+			t.Fatal("forkop-relay path is inactive")
+		}
+	}
+}
+
+func TestKernelModuleRelayRollback(t *testing.T) {
+	if os.Getenv("SING_BOX_TEST_FORKOP_RELAY") == "" {
+		t.Skip("set SING_BOX_TEST_FORKOP_RELAY with forkop_relay loaded in an isolated network namespace")
+	}
+	before, err := os.ReadFile(kernelModuleRelayProc + "/list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	occupied, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	private, public := testKeyPair(t)
+	endpoint, err := NewEndpoint(EndpointOptions{
+		Context: context.Background(), Logger: logger.NOP(), Dialer: listenDialer{},
+		KernelKind: C.TypePhobos, Name: "wg-rollback", PrivateKey: private,
+		ListenPort: uint16(occupied.LocalAddr().(*net.UDPAddr).Port),
+		Phobos:     &phobos.Options{Key: "key with spaces", Masking: "STUN", MaxDummy: 4},
+		Peers: []PeerOptions{{PublicKey: public, Endpoint: M.ParseSocksaddr("127.0.0.1:9"),
+			AllowedIPs: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = newKernelModuleRelay(endpoint, C.TypeWireGuard)
+	if !errors.Is(err, errKernelUnavailable) || !errors.Is(err, unix.EADDRINUSE) {
+		t.Fatalf("expected fallback after occupied outer port, got %v", err)
+	}
+	if _, err = netlink.LinkByName("wg-rollback"); err == nil {
+		t.Fatal("failed module startup left its WireGuard link behind")
+	}
+	after, err := os.ReadFile(kernelModuleRelayProc + "/list")
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("failed module startup left a relay behind: %v", err)
 	}
 }
 

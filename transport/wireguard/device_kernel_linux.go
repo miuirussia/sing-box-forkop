@@ -27,12 +27,13 @@ import (
 var kernelSetupAccess sync.Mutex
 
 type linuxKernelDevice struct {
-	link     netlink.Link
-	rules    []*netlink.Rule
-	relay    *kernelUDPRelay
-	dialer   net.Dialer
-	listener net.ListenConfig
-	closed   bool
+	link        netlink.Link
+	rules       []*netlink.Rule
+	relay       *kernelUDPRelay
+	moduleRelay *kernelModuleRelay
+	dialer      net.Dialer
+	listener    net.ListenConfig
+	closed      bool
 }
 
 func startKernelDevice(endpoint *Endpoint) (_ kernelDevice, err error) {
@@ -79,19 +80,31 @@ func startKernelDevice(endpoint *Endpoint) (_ kernelDevice, err error) {
 	}
 
 	var (
-		link  netlink.Link
-		relay *kernelUDPRelay
-		peers []peerConfig
+		link        netlink.Link
+		relay       *kernelUDPRelay
+		moduleRelay *kernelModuleRelay
+		peers       []peerConfig
 	)
 	if useRelay {
-		relay, peers, link, err = newKernelUDPRelay(endpoint, linkKind)
+		if kind == C.TypePhobos {
+			moduleRelay, peers, link, err = newKernelModuleRelay(endpoint, linkKind)
+			if err != nil && !errors.Is(err, errKernelUnavailable) {
+				return nil, err
+			}
+			if err != nil {
+				options.Logger.Debug("forkop-relay unavailable, using Go UDP relay: ", err)
+			}
+		}
+		if moduleRelay == nil {
+			relay, peers, link, err = newKernelUDPRelay(endpoint, linkKind)
+		}
 	} else {
 		link, err = createKernelLink(options.Name, linkKind, options.MTU, netlink.LinkAdd)
 	}
 	if err != nil {
 		return nil, err
 	}
-	device := &linuxKernelDevice{link: link, relay: relay}
+	device := &linuxKernelDevice{link: link, relay: relay, moduleRelay: moduleRelay}
 	defer func() {
 		if err != nil {
 			if closeErr := device.Close(); closeErr != nil {
@@ -105,7 +118,7 @@ func startKernelDevice(endpoint *Endpoint) (_ kernelDevice, err error) {
 	}
 	config := kernelConfig{family: family, index: link.Attrs().Index, amnezia: kind == C.TypeAmneziaWG}
 	listenPort := options.ListenPort
-	if relay != nil {
+	if relay != nil || moduleRelay != nil {
 		listenPort = 0
 	} else {
 		peers, err = resolveKernelPeers(endpoint)
@@ -394,10 +407,16 @@ func (d *linuxKernelDevice) SetUp(up bool) error {
 }
 
 func (d *linuxKernelDevice) BindUpdate() error {
-	if d.closed || d.relay == nil {
+	if d.closed {
 		return nil
 	}
-	return d.relay.rebind()
+	if d.moduleRelay != nil {
+		return d.moduleRelay.rebind()
+	}
+	if d.relay != nil {
+		return d.relay.rebind()
+	}
+	return nil
 }
 
 func (d *linuxKernelDevice) Close() error {
@@ -406,6 +425,9 @@ func (d *linuxKernelDevice) Close() error {
 	}
 	d.closed = true
 	var errs []error
+	if d.moduleRelay != nil {
+		errs = append(errs, d.moduleRelay.Close())
+	}
 	if d.relay != nil {
 		errs = append(errs, d.relay.Close())
 	}
