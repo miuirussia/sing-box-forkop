@@ -223,25 +223,27 @@ func chainFlags(spec string) uint8 {
 // chainPlan constructs the whole first flight before any injection. Stages
 // retain their own packet modifiers and run in source order. Legacy Fake's
 // protected sequence range is deliberately separate from this explicit chain.
-func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspoof.DesyncPacket, error) {
+// The second result is the original prefix replaced by a consuming stage.
+func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspoof.DesyncPacket, int, error) {
 	if err := option.ValidateDesyncChain(stages); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !initialTLSRecord(b) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	v, complete, err := clientHello(b)
 	if err != nil || !complete {
-		return nil, err
+		return nil, 0, err
 	}
 	b = b[:v.end]
 	var packets []tlsspoof.DesyncPacket
+	consumed := 0
 	for _, stage := range stages {
 		data := b
 		if stage.Blob != "" {
 			data, err = chainTLSBlob(b, stage.Blob, stage.TLSMod)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		}
 		mods := &tlsspoof.DesyncPacketModifiers{
@@ -332,7 +334,7 @@ func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspo
 			}
 			host, e := chainHostPart(data, hp, stage.Host)
 			if e != nil {
-				return nil, e
+				return nil, 0, e
 			}
 			add(data[:hp.start], 0, false)
 			add(host, hp.start, true)
@@ -375,14 +377,15 @@ func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspo
 			}
 		}
 		if handled && !stage.NoDrop {
+			consumed = len(b)
 			break
 		}
 	}
-	return packets, nil
+	return packets, consumed, nil
 }
 
 func (c *Conn) flushChain(b []byte) error {
-	packets, err := chainPlan(b, c.opts.Chain, c.incomingTTL)
+	packets, consumed, err := chainPlan(b, c.opts.Chain, c.incomingTTL)
 	if err != nil {
 		return err
 	}
@@ -392,6 +395,14 @@ func (c *Conn) flushChain(b []byte) error {
 	}
 	if len(packets) > 0 {
 		if err = c.raw.Prepare(requireTimestamps); err != nil {
+			return err
+		}
+	}
+	if consumed > 0 {
+		if err = c.check(); err != nil {
+			return err
+		}
+		if err = c.raw.Queue(b[:consumed]); err != nil {
 			return err
 		}
 	}
@@ -406,10 +417,10 @@ func (c *Conn) flushChain(b []byte) error {
 			return err
 		}
 	}
-	// Kernel ACK/loss recovery owns only the original byte stream, including
-	// any application bytes that followed the first complete ClientHello.
+	// Consuming stages replace the ClientHello on the wire. Only the suffix
+	// following it (or the entire flight for non-consuming stages) is sent here.
 	if err = c.check(); err != nil {
 		return err
 	}
-	return writeAll(c.Conn, b)
+	return writeAll(c.Conn, b[consumed:])
 }

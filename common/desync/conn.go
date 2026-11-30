@@ -110,6 +110,14 @@ func (c *Conn) Close() error {
 	}
 	return nil
 }
+
+func (c *Conn) Read(b []byte) (int, error) {
+	if c.raw != nil {
+		return c.raw.Read(b)
+	}
+	return c.Conn.Read(b)
+}
+
 func (c *Conn) Write(b []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -346,15 +354,23 @@ func (c *Conn) flush(transform bool) (err error) {
 		}
 		return nil
 	}
+	sendReal := c.raw != nil && (orderSpec != "" || interleaved || replaceHost || o.IPFrag != 0 || o.SeqOvl != 0 || o.WSize != 0)
+	if sendReal {
+		if err = c.check(); err != nil {
+			return err
+		}
+		if err = c.raw.Queue(b); err != nil {
+			return err
+		}
+	}
 	if o.FakePlacement != "between" {
 		if err = sendFake(); err != nil {
 			return err
 		}
 	}
 	if c.raw != nil {
-		// The kernel is queued only the original stream after raw transmission;
-		// it retains ACK/retransmit ownership for reordered and repeated bytes.
-		sendReal := orderSpec != "" || interleaved || replaceHost || o.IPFrag != 0 || o.SeqOvl != 0 || o.WSize != 0
+		// Original bytes are already queued without network transmission.
+		// Only these raw segments perform the initial send.
 		if sendReal {
 			for step, idx := range order {
 				start, end := bounds[idx], bounds[idx+1]
@@ -387,6 +403,9 @@ func (c *Conn) flush(transform bool) (err error) {
 		if err = c.raw.Close(); err != nil {
 			return err
 		}
+	}
+	if sendReal {
+		return nil
 	}
 	if o.Mode == "fake" || o.Mode == "oob" {
 		return writeAll(c.Conn, b)
@@ -551,8 +570,17 @@ func (c *Conn) CloseWrite() error {
 	}
 	return errors.New("desync: underlying connection does not support CloseWrite")
 }
-func (c *Conn) Upstream() any           { return c.Conn }
-func (c *Conn) ReaderReplaceable() bool { return true }
+func (c *Conn) Upstream() any { return c.Conn }
+func (c *Conn) ReaderReplaceable() bool {
+	if c.raw == nil {
+		return true
+	}
+	if !c.writeMu.TryLock() {
+		return false
+	}
+	defer c.writeMu.Unlock()
+	return c.finished && c.sticky == nil
+}
 func (c *Conn) WriterReplaceable() bool {
 	// finished is set before flushing. Wait until all sends, raw cleanup and
 	// deadline restoration have succeeded before handing the socket to splice.
@@ -566,3 +594,4 @@ func (c *Conn) WriterReplaceable() bool {
 // Let an already-running sing copy recheck and unwrap after the first flight,
 // including a timer flush. Adaptive remains outside this wrapper and owns I/O.
 func (c *Conn) NeedHandshakeForWrite() bool { return !c.WriterReplaceable() }
+func (c *Conn) NeedHandshakeForRead() bool  { return !c.ReaderReplaceable() }

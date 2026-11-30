@@ -2,14 +2,20 @@ package tlsspoof
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
+	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/sys/unix"
 )
 
@@ -18,10 +24,13 @@ var fragmentID atomic.Uint32
 type DesyncSession struct {
 	mu         sync.Mutex
 	s          *linuxSpoofer
+	conn       net.Conn
 	closed     bool
 	opened     bool
 	timestamps bool
 	mtu        int
+	// Odd while a repair operation is in progress, even after it finishes.
+	repairEpoch atomic.Uint64
 }
 
 func newDesyncSession(conn net.Conn) (*DesyncSession, error) {
@@ -29,12 +38,29 @@ func newDesyncSession(conn net.Conn) (*DesyncSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DesyncSession{s: raw.(*linuxSpoofer)}, nil
+	return &DesyncSession{s: raw.(*linuxSpoofer), conn: conn}, nil
 }
 func (d *DesyncSession) Send(p DesyncPacket) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.sendLocked(p)
+}
+
+// Read hides TCP_REPAIR's transient EPERM from a concurrent stream reader.
+func (d *DesyncSession) Read(b []byte) (int, error) {
+	for {
+		epoch := d.repairEpoch.Load()
+		n, err := d.conn.Read(b)
+		if n != 0 || !errors.Is(err, unix.EPERM) {
+			return n, err
+		}
+		d.mu.Lock() // Wait for repair mode to be restored, including on errors.
+		repaired := epoch&1 != 0 || d.repairEpoch.Load() != epoch
+		d.mu.Unlock()
+		if !repaired {
+			return n, err
+		}
+	}
 }
 
 // Prepare checks connection-dependent requirements before the first stage sends.
@@ -44,13 +70,124 @@ func (d *DesyncSession) Prepare(requireTimestamps bool) error {
 	return d.prepareLocked(requireTimestamps)
 }
 
+// Queue records the original stream as already sent, without transmitting it.
+// Call before injecting replacement segments so their ACKs are valid for the
+// kernel. TCP retains the bytes for loss recovery; fake bytes must never enter
+// this queue. The caller must abort the connection on a partial queue/error.
+func (d *DesyncSession) Queue(payload []byte) (err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err = d.prepareLocked(false); err != nil {
+		return err
+	}
+	// Bound the exceptional reservation before accepting any bytes.
+	required := 2*int64(len(payload)) + 64*1024
+	if required > math.MaxInt32 {
+		return fmt.Errorf("desync: original stream exceeds send queue limit")
+	}
+	writer, counters := N.UnwrapCountWriter(d.conn, nil)
+	socket, _ := common.Cast[syscall.Conn](writer)
+	rawConn, err := socket.SyscallConn()
+	if err != nil {
+		return err
+	}
+	d.repairEpoch.Add(1)
+	defer d.repairEpoch.Add(1)
+	err = control.Conn(d.s.tcpConn, func(raw uintptr) error {
+		return unix.SetsockoptInt(int(raw), unix.IPPROTO_TCP, unix.TCP_REPAIR, unix.TCP_REPAIR_ON)
+	})
+	if err != nil {
+		return fmt.Errorf("desync: enter TCP_REPAIR for send queue: %w", err)
+	}
+	queued := 0
+	defer func() {
+		// The direct syscall bypasses ordinary Write counter wrappers.
+		if queued > 0 {
+			for _, counter := range counters {
+				counter(int64(queued))
+			}
+		}
+	}()
+	defer func() {
+		if err != nil && queued > 0 {
+			// Discard a partial queue while still in repair mode. It must
+			// never be transmitted to make space for the remaining bytes.
+			_ = d.s.tcpConn.Close()
+			return
+		}
+		offErr := control.Conn(d.s.tcpConn, func(raw uintptr) error {
+			e := unix.SetsockoptInt(int(raw), unix.IPPROTO_TCP, unix.TCP_REPAIR, unix.TCP_REPAIR_OFF_NO_WP)
+			if errors.Is(e, unix.EINVAL) { // Linux before 4.19.
+				e = unix.SetsockoptInt(int(raw), unix.IPPROTO_TCP, unix.TCP_REPAIR, unix.TCP_REPAIR_OFF)
+			}
+			return e
+		})
+		if offErr != nil {
+			_ = d.s.tcpConn.Close()
+			err = errors.Join(err, fmt.Errorf("desync: leave TCP_REPAIR after send queue: %w", offErr))
+		}
+	}()
+	if err = control.Conn(d.s.tcpConn, func(raw uintptr) error {
+		return unix.SetsockoptInt(int(raw), unix.IPPROTO_TCP, unix.TCP_REPAIR_QUEUE, tcpSendQueue)
+	}); err != nil {
+		return fmt.Errorf("desync: select TCP send queue: %w", err)
+	}
+	var writeErr error
+	err = rawConn.Write(func(fd uintptr) bool {
+		send := func() {
+			for {
+				n, e := unix.SendmsgN(int(fd), payload[queued:], nil, nil, unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
+				queued += max(0, n)
+				writeErr = e
+				if !errors.Is(e, unix.EINTR) {
+					return
+				}
+			}
+		}
+		send()
+		if queued < len(payload) && (writeErr == nil || errors.Is(writeErr, unix.EAGAIN)) {
+			// Only an actual short write changes the buffer policy. Sockets
+			// that accept the flight retain send-buffer autotuning. FORCE
+			// uses the CAP_NET_ADMIN already needed for TCP_REPAIR and avoids
+			// wmem_max clamping; Linux doubles the requested size.
+			var size int
+			size, writeErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
+			if writeErr == nil && int64(size) < required {
+				writeErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, int((required+1)/2))
+				if writeErr == nil {
+					size, writeErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
+				}
+				if writeErr == nil && int64(size) < required {
+					writeErr = fmt.Errorf("send buffer %d is smaller than reservation %d", size, required)
+				}
+			}
+			if writeErr == nil {
+				send()
+			}
+		}
+		// Never poll for writability: that could require ACKs, with an
+		// ordinary retransmission preceding all replacement raw segments.
+		return true
+	})
+	if err = errors.Join(err, writeErr); err != nil {
+		return fmt.Errorf("desync: queue original stream: %w", err)
+	}
+	if queued != len(payload) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
 func (d *DesyncSession) prepareLocked(requireTimestamps bool) error {
 	if d.closed {
 		return net.ErrClosed
 	}
 	s := d.s
 	if !d.opened {
-		if err := s.open(); err != nil {
+		d.repairEpoch.Add(1)
+		err := s.open()
+		d.repairEpoch.Add(1)
+		if err != nil {
 			s.closeRaw()
 			return fmt.Errorf("desync: open raw TCP: %w", err)
 		}

@@ -11,9 +11,11 @@ Zapret2 stages. Select `preset: zapret-N` or inspect `desync profiles [N]`.
 The stage planner resolves markers and TLS blobs before any sends; each stage
 keeps its own sequence/ACK/timestamp/flags/TTL. Unlike legacy protected fakes,
 chain packets use the profile's exact sequence offsets and checksum policy.
-The kernel still owns the original stream, ACK and recovery, so wire duplicates
-can differ from an NFQUEUE deployment. See `DESYNC.md` for the full contract and
-`ZAPRET_LICENSE` for upstream attribution.
+Consuming stages replace the original ClientHello on the wire. The original
+bytes are queued in TCP_REPAIR mode without an ordinary duplicate transmission;
+the kernel still owns ACK and loss recovery. Non-consuming stages (`fake`,
+`tcpseg`, `nodrop` or skipped markers) retain the ordinary send. See `DESYNC.md`
+for the full contract and `ZAPRET_LICENSE` for upstream attribution.
 
 TCP mode `none` passes through. `split`/`multi_split` write ordered segments;
 `tlsrec` adds TLS record headers without changing handshake bytes; disorder modes
@@ -58,11 +60,23 @@ payload; splitting inside an existing record header is an error. SNI offsets
 remain correct when the handshake already spans multiple records.
 
 Raw TCP requires Linux, an established owned socket, CAP_NET_RAW and
-CAP_NET_ADMIN (TCP_REPAIR sequence snapshot). Real raw bytes are subsequently
-queued through ordinary TCP writes so the kernel owns ACK and loss recovery.
-Duplicates can exist on the wire; the server stream contains one copy. Fake
-bytes are never queued on the TCP socket. Every fake sequence range ends before
+CAP_NET_ADMIN (TCP_REPAIR sequence snapshot and send queue). Before replacement
+raw segments are sent, the original bytes are queued as already sent using
+TCP_REPAIR, without network transmission. ACKs and loss recovery stay with the
+kernel; missing raw bytes may still be retransmitted by TCP. Intentional profile
+repeats and overlaps can also duplicate bytes on the wire. Fake bytes are never
+queued on the TCP socket. Every legacy fake sequence range ends before
 or at the initial snd_nxt, independently of TTL/checksum/ACK/MD5/timestamp fooling.
+Repair queue writes are nonblocking and never wait for network ACKs. Only an
+actual short write enlarges the socket's send buffer, using SO_SNDBUFFORCE with
+the already required CAP_NET_ADMIN. The reservation is twice the flight size
+plus 64 KiB for kernel accounting and can exceed `net.core.wmem_max`. That
+exceptional socket retains the enlarged buffer and Linux's manual-buffer lock,
+disabling further send-buffer autotuning and potentially limiting throughput on
+high-bandwidth, high-latency paths. Restoring the old size would not restore
+autotuning. Sockets that accept the flight keep their buffer policy.
+If reservation or the immediate retry fails, a partially queued socket is closed
+in repair mode without waiting for ACKs or transmitting bytes to free space.
 Fake segments respect path MTU. The raw socket inherits source address,
 SO_BINDTODEVICE and SO_MARK. Combined fooling and IPv6 Hop-by-Hop/Destination
 Options work; timestamp fooling requires negotiated timestamps. `seqovl` repeats

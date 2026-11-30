@@ -14,7 +14,7 @@ func TestZapretAllProfilePlans(t *testing.T) {
 	before := bytes.Clone(real)
 	for _, profile := range option.DesyncZapretProfiles() {
 		t.Run(profile.Preset, func(t *testing.T) {
-			packets, err := chainPlan(real, profile.Chain, 52)
+			packets, _, err := chainPlan(real, profile.Chain, 52)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -37,7 +37,7 @@ func TestZapretSNILessProfilePlans(t *testing.T) {
 	real := testHello(t, "")
 	before := bytes.Clone(real)
 	for _, profile := range option.DesyncZapretProfiles() {
-		if _, err := chainPlan(real, profile.Chain, 52); err != nil {
+		if _, _, err := chainPlan(real, profile.Chain, 52); err != nil {
 			t.Errorf("%s rejected a valid SNI-less ClientHello: %v", profile.Preset, err)
 		}
 	}
@@ -46,11 +46,39 @@ func TestZapretSNILessProfilePlans(t *testing.T) {
 	}
 }
 
+func TestChainConsumedFlight(t *testing.T) {
+	hello := testHello(t, "www.example.com")
+	flight := append(bytes.Clone(hello), []byte("following application bytes")...)
+	for _, tc := range []struct {
+		name   string
+		stages []option.DesyncStage
+		want   int
+	}{
+		{"split", []option.DesyncStage{{Kind: "multisplit", Pos: "1"}}, len(hello)},
+		{"disorder", []option.DesyncStage{{Kind: "multidisorder", Pos: "1"}}, len(hello)},
+		{"fake only", []option.DesyncStage{{Kind: "fake", Blob: "fake_default_tls", BadSum: true}}, 0},
+		{"additional range", []option.DesyncStage{{Kind: "tcpseg", Pos: "0,1"}}, 0},
+		{"nodrop", []option.DesyncStage{{Kind: "multisplit", Pos: "1", NoDrop: true}}, 0},
+		{"unresolved marker", []option.DesyncStage{{Kind: "multisplit", Pos: "9999"}}, 0},
+		{"nodrop then consuming", []option.DesyncStage{{Kind: "multisplit", Pos: "1", NoDrop: true}, {Kind: "multidisorder", Pos: "2"}}, len(hello)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, consumed, err := chainPlan(flight, tc.stages, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if consumed != tc.want {
+				t.Fatalf("consumed %d bytes, want %d", consumed, tc.want)
+			}
+		})
+	}
+}
+
 func TestChainFakedPacketOrder(t *testing.T) {
 	real := testHello(t, "www.example.com")
 	for _, kind := range []string{"fakedsplit", "fakeddisorder"} {
 		t.Run(kind, func(t *testing.T) {
-			packets, err := chainPlan(real, []option.DesyncStage{{Kind: kind, Pos: "1,midsld", TCPSeq: 1000000, TCPTSUp: true}}, 0)
+			packets, _, err := chainPlan(real, []option.DesyncStage{{Kind: kind, Pos: "1,midsld", TCPSeq: 1000000, TCPTSUp: true}}, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -87,7 +115,7 @@ func TestChainHostFakeOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	packets, err := chainPlan(real, []option.DesyncStage{{Kind: "hostfakesplit", Host: "vk.com", MidHost: "midsld", NoFake2: true, DisorderAfter: true, TCPMD5: true, Repeats: 2}}, 0)
+	packets, _, err := chainPlan(real, []option.DesyncStage{{Kind: "hostfakesplit", Host: "vk.com", MidHost: "midsld", NoFake2: true, DisorderAfter: true, TCPMD5: true, Repeats: 2}}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +138,7 @@ func TestChainHostFakeOrder(t *testing.T) {
 
 func TestChainPrefixOverlapAndTCPRange(t *testing.T) {
 	real := testHello(t, "www.example.com")
-	packets, err := chainPlan(real, []option.DesyncStage{{Kind: "multisplit", Pos: "1,midsld", SeqOvl: 2048}}, 0)
+	packets, _, err := chainPlan(real, []option.DesyncStage{{Kind: "multisplit", Pos: "1,midsld", SeqOvl: 2048}}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +148,7 @@ func TestChainPrefixOverlapAndTCPRange(t *testing.T) {
 	if packets[1].Offset != 1 {
 		t.Fatal("multisplit overlap leaked into subsequent segments")
 	}
-	packets, err = chainPlan(real, []option.DesyncStage{{Kind: "tcpseg", Pos: "0,1", IPID: "rnd"}}, 0)
+	packets, _, err = chainPlan(real, []option.DesyncStage{{Kind: "tcpseg", Pos: "0,1", IPID: "rnd"}}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +169,7 @@ func TestChainMarkersAndUnrelatedTraffic(t *testing.T) {
 		}
 	}
 	for _, input := range [][]byte{[]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), {1, 2, 3}} {
-		packets, err := chainPlan(input, []option.DesyncStage{{Kind: "fake", Blob: "fake_default_tls"}}, 0)
+		packets, _, err := chainPlan(input, []option.DesyncStage{{Kind: "fake", Blob: "fake_default_tls"}}, 0)
 		if err != nil || len(packets) != 0 {
 			t.Fatal("TLS-only chain injected into another protocol")
 		}
@@ -173,7 +201,7 @@ func TestChainExtlenWithoutSNI(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			packets, err := chainPlan(real, []option.DesyncStage{{Kind: "multisplit", Pos: "extlen"}}, 0)
+			packets, _, err := chainPlan(real, []option.DesyncStage{{Kind: "multisplit", Pos: "extlen"}}, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -202,7 +230,7 @@ func TestChainStagesAndApplicationTail(t *testing.T) {
 		{Kind: "multisplit", Pos: "1"},
 		{Kind: "fake", Blob: "0x00000000", TCPSeq: 42},
 	}
-	packets, err := chainPlan(input, stages, 0)
+	packets, _, err := chainPlan(input, stages, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

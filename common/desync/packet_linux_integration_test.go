@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"github.com/sagernet/sing/common/control"
+	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/sys/unix"
 	"io"
 	"net"
@@ -221,6 +222,115 @@ func runCapturedHTTP(t *testing.T, host string, o option.DesyncOptions) ([]captu
 		}
 	})
 	return packets, real, port
+}
+
+// Stream integrity alone cannot detect a second, ordinary ClientHello at the
+// same sequence numbers after the strategy's raw segments.
+func TestLinuxFirstFlightNoKernelDuplicate(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		for _, mode := range []string{"disorder", "fake_disorder", "multisplit", "multidisorder", "fakedsplit", "fakeddisorder", "hostfakesplit"} {
+			t.Run(host+"/"+mode, func(t *testing.T) {
+				o := option.DesyncOptions{Mode: mode, SplitPos: "1,midsld"}
+				if mode == "fake_disorder" {
+					o.FakeSNI, o.Fooling = "cover.example.net", "badseq"
+				}
+				if mode != "disorder" && mode != "fake_disorder" {
+					o = option.DesyncOptions{Mode: "chain", Chain: []option.DesyncStage{{Kind: mode, Pos: "1,midsld"}}}
+					if mode == "fakedsplit" || mode == "fakeddisorder" || mode == "hostfakesplit" {
+						o.Chain[0].TCPSeq = 1000000
+					}
+					if mode == "hostfakesplit" {
+						o.Chain[0].Pos = ""
+					}
+				}
+				listener, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer listener.Close()
+				port := uint16(listener.Addr().(*net.TCPAddr).Port)
+				hello := testHello(t, "www.example.com")
+				flight := append(bytes.Clone(hello), []byte("trailing bytes")...)
+				want := append(bytes.Clone(flight), []byte("later write")...)
+				received := make(chan []byte, 1)
+				go func() {
+					peer, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					defer peer.Close()
+					_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+					got, _ := io.ReadAll(peer)
+					received <- got
+					_, _ = peer.Write([]byte("ok"))
+				}()
+				packets := capturePackets(t, func() {
+					raw, err := net.DialTimeout("tcp", listener.Addr().String(), time.Second)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer raw.Close()
+					_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+					conn, err := NewConn(context.Background(), raw, o)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer conn.Close()
+					if N.UnwrapReader(conn) != conn {
+						t.Fatal("raw reader can bypass repair protection before first flight")
+					}
+					if _, err = conn.Write(flight); err != nil {
+						t.Fatal(err)
+					}
+					if _, err = conn.Write([]byte("later write")); err != nil {
+						t.Fatal(err)
+					}
+					if N.UnwrapReader(conn) == conn {
+						t.Fatal("raw reader cannot upgrade after first flight")
+					}
+					if err = conn.(*Conn).CloseWrite(); err != nil {
+						t.Fatal(err)
+					}
+					if got := <-received; !bytes.Equal(got, want) {
+						t.Fatalf("server stream: %q, want %q", got, want)
+					}
+					reply, err := io.ReadAll(conn)
+					if err != nil || string(reply) != "ok" {
+						t.Fatalf("reply: %q, %v", reply, err)
+					}
+				})
+				var initial uint32
+				for _, packet := range packets {
+					if packet.dst == port && packet.flags&2 != 0 {
+						initial = packet.seq + 1
+						break
+					}
+				}
+				counts := make([]int, len(want))
+				for _, packet := range packets {
+					if packet.dst != port || len(packet.payload) == 0 {
+						continue
+					}
+					distance := packet.seq - initial
+					if distance > uint32(len(want)) {
+						continue
+					}
+					offset := int(distance)
+					if len(packet.payload) > len(want)-offset || !bytes.Equal(packet.payload, want[offset:offset+len(packet.payload)]) {
+						continue // Profile's deliberately invalid fake.
+					}
+					for i := offset; i < offset+len(packet.payload); i++ {
+						counts[i]++
+					}
+				}
+				for offset, count := range counts {
+					if count != 1 {
+						t.Fatalf("original byte at offset %d transmitted %d times, want once", offset, count)
+					}
+				}
+			})
+		}
+	}
 }
 func TestLinuxPacketDisorderOverlapAndWindow(t *testing.T) {
 	for _, host := range []string{"127.0.0.1", "::1"} {
