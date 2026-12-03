@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -59,6 +61,30 @@ func NewCoordinator() *Coordinator {
 	}
 }
 
+// Invalidate prevents new callers from joining or reusing measurements of an
+// exit's previous detour. Existing callers still own their results and must
+// discard them when their detour generation changes.
+func (c *Coordinator) Invalidate(tags map[string]bool) {
+	c.InvalidateNetworks(tags, tags)
+}
+
+// InvalidateNetworks preserves measurements and in-flight sharing on an
+// unchanged payload probe path.
+func (c *Coordinator) InvalidateNetworks(tcp, udp map[string]bool) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	for key := range c.checks {
+		if tcp[key.tag] {
+			delete(c.checks, key)
+		}
+	}
+	for key := range c.udpChecks {
+		if udp[key.tag] {
+			delete(c.udpChecks, key)
+		}
+	}
+}
+
 // Check runs a URL test for tag with the given timeout, unless an identical
 // test is already running or finished less than maxAge ago; pass maxAge 0 to
 // force a fresh test. It returns the delay and the time the returned result was
@@ -67,10 +93,31 @@ func (c *Coordinator) Check(ctx context.Context, link string, expectedStatus Exp
 	return c.checkHTTP(ctx, link, expectedStatus, tag, detour, timeout, maxAge, nil)
 }
 
-// CheckOutbound shares results only for the same detour. Providers can replace
-// an outbound while keeping its tag.
+// ProbeOutbound resolves single-selection groups, stopping at a fallback whose
+// actual exit depends on the destination. Its result belongs to that path,
+// rather than to the primary it happens to advertise.
+func ProbeOutbound(outbound adapter.Outbound) adapter.Outbound {
+	for {
+		group, ok := outbound.(adapter.OutboundGroup)
+		if !ok || outbound.Type() == C.TypeFallback {
+			return outbound
+		}
+		exit := group.Selected(N.NetworkTCP)
+		if exit == nil {
+			return outbound
+		}
+		outbound = exit
+	}
+}
+
+// CheckOutbound shares identical questions about the same actual probe path.
+// A provider replacement with the same tag has a different identity.
 func (c *Coordinator) CheckOutbound(ctx context.Context, link string, expectedStatus ExpectedStatus, tag string, detour N.Dialer, timeout time.Duration, maxAge time.Duration) (uint16, time.Time, error) {
-	return c.checkHTTP(ctx, link, expectedStatus, tag, detour, timeout, maxAge, detour)
+	identity := detour
+	if outbound, ok := detour.(adapter.Outbound); ok {
+		identity = ProbeOutbound(outbound)
+	}
+	return c.checkHTTP(ctx, link, expectedStatus, tag, detour, timeout, maxAge, identity)
 }
 
 func (c *Coordinator) checkHTTP(ctx context.Context, link string, expectedStatus ExpectedStatus, tag string, detour N.Dialer, timeout time.Duration, maxAge time.Duration, identity any) (uint16, time.Time, error) {

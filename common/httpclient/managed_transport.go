@@ -30,6 +30,7 @@ type ManagedTransport struct {
 	host            string
 	tag             string
 	detour          string
+	detourNetworks  []string
 	defaultOutbound bool
 }
 
@@ -209,3 +210,12 @@ func (r *sharedRef) CloseIdleConnections() {
 func (r *sharedRef) Reset() {
 	r.managed.Reset()
 }
+
+func (t *ManagedTransport) Detours() map[string][]string {
+	if t.detour == "" {
+		return nil
+	}
+	return map[string][]string{t.detour: t.detourNetworks}
+}
+
+func (r *sharedRef) Detours() map[string][]string { return r.managed.Detours() }

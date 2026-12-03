@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,9 +15,12 @@ import (
 	outboundAdapter "github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/interrupt"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/experimental/cachefile"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/x/list"
+	"github.com/sagernet/sing/service"
 )
 
 type testSelectorOutbound struct {
@@ -57,6 +61,14 @@ type testOutboundManager struct {
 func (m *testOutboundManager) Outbound(tag string) (adapter.Outbound, bool) {
 	outbound, loaded := m.outbounds[tag]
 	return outbound, loaded
+}
+
+func (m *testOutboundManager) Outbounds() []adapter.Outbound {
+	var outbounds []adapter.Outbound
+	for _, outbound := range m.outbounds {
+		outbounds = append(outbounds, outbound)
+	}
+	return outbounds
 }
 
 type testProvider struct {
@@ -383,5 +395,104 @@ func TestURLTestInterruptsAfterProviderSelectionChanges(t *testing.T) {
 	}
 	if _, err = peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("connection survived a provider selection change: %v", err)
+	}
+}
+
+type heldSelectionCache struct {
+	adapter.CacheFile
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (c *heldSelectionCache) StoreSelected(group, selected string) error {
+	close(c.started)
+	<-c.release
+	return c.CacheFile.StoreSelected(group, selected)
+}
+
+func TestSelectorProviderRefreshDuringSelectionPersistence(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		name := "retained_member"
+		if replace {
+			name = "replaced_member"
+		}
+		t.Run(name, func(t *testing.T) {
+			logger := log.NewNOPFactory().NewLogger("test")
+			cache := cachefile.New(t.Context(), logger, option.CacheFileOptions{Path: filepath.Join(t.TempDir(), "cache.db")})
+			scope := adapter.NewScope(t.Context(), logger)
+			t.Cleanup(func() { scope.Close() })
+			if err := cache.Start(adapter.StartStateInitialize, scope); err != nil {
+				t.Fatal(err)
+			}
+			if err := cache.StoreSelected("External", "a"); err != nil {
+				t.Fatal(err)
+			}
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			resume := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(resume)
+			held := &heldSelectionCache{CacheFile: cache, started: make(chan struct{}), release: release}
+			manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
+			a, b := newTestOutbound("a"), newTestOutbound("b")
+			selector := newDependencyTestSelector(t, manager, "External", a, b)
+			selector.ctx = service.ContextWith[adapter.CacheFile](t.Context(), held)
+			provider := &testProvider{tag: "provider", outbounds: []adapter.Outbound{a, b}}
+			selector.providers, selector.providerTags = map[string]adapter.Provider{provider.Tag(): provider}, []string{provider.Tag()}
+			selector.outboundsCache = make(map[string][]adapter.Outbound)
+			oldClient, oldPeer := net.Pipe()
+			defer oldPeer.Close()
+			old := selector.interruptGroup.NewConn(oldClient, false)
+			defer old.Close()
+			selected := make(chan bool, 1)
+			go func() { selected <- selector.SelectOutbound(b.Tag()) }()
+			select {
+			case <-held.started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("manual choice did not reach persistence")
+			}
+			if cache.LoadSelected(selector.Tag()) != a.Tag() || selector.Selected("tcp") != b {
+				t.Fatal("fixture did not leave the new choice pending over the old cache entry")
+			}
+			if !interrupt.IsRetired(old) {
+				t.Error("pending persistence delayed retirement of the previous choice")
+			}
+			want := b
+			if replace {
+				want = newTestOutbound(b.Tag())
+				provider.outbounds = []adapter.Outbound{a, want}
+			}
+			updated := make(chan error, 1)
+			go func() { updated <- selector.onProviderUpdated(provider.Tag()) }()
+			select {
+			case err := <-updated:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("provider refresh waited for cache persistence")
+			}
+			if selector.Selected("tcp") != want {
+				t.Error("provider refresh undid the pending manual choice")
+			}
+			freshClient, freshPeer := net.Pipe()
+			defer freshPeer.Close()
+			fresh := selector.interruptGroup.NewConn(freshClient, false)
+			defer fresh.Close()
+			resume()
+			select {
+			case ok := <-selected:
+				if !ok {
+					t.Fatal("manual choice failed")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("manual choice did not finish after persistence resumed")
+			}
+			if cache.LoadSelected(selector.Tag()) != b.Tag() || selector.Selected("tcp") != want {
+				t.Error("persisted and active choices diverged after provider refresh")
+			}
+			if interrupt.IsRetired(fresh) {
+				t.Error("old selection cleanup retired a new-generation connection")
+			}
+		})
 	}
 }

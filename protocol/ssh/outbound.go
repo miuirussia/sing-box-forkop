@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/interrupt"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -64,7 +65,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	outbound := &Outbound{
-		Adapter:           outbound.NewAdapterWithDialerOptions(C.TypeSSH, tag, []string{N.NetworkTCP}, options.DialerOptions),
+		Adapter:           outbound.NewAdapterWithDialerOptions(C.TypeSSH, tag, []string{N.NetworkTCP}, options.DialerOptions, N.NetworkTCP),
 		logger:            logger,
 		dialer:            outboundDialer,
 		serverAddr:        options.ServerOptions.Build(),
@@ -137,8 +138,14 @@ func (s *Outbound) connect(ctx context.Context) (client *ssh.Client, err error) 
 	defer s.clientAccess.Unlock()
 
 	if s.client != nil {
-		s.streams++
-		return s.client, nil
+		if !interrupt.IsRetired(s.clientConn) {
+			s.streams++
+			return s.client, nil
+		}
+		// The detour already owns this session's Close, which may be blocked.
+		// New streams must use the current path instead of crediting that session
+		// to a newer probe generation. Its waiter releases the retired client.
+		s.client, s.clientConn = nil, nil
 	}
 
 	conn, err := s.dialer.DialContext(adapter.ContextForMultiplexSession(ctx), N.NetworkTCP, s.serverAddr)

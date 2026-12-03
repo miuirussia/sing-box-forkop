@@ -4,12 +4,58 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 type closeBarrierConn struct {
 	net.Conn
 	barrier *sync.WaitGroup
+}
+
+type retirementGateConn struct {
+	net.Conn
+	release <-chan struct{}
+}
+
+func (c *retirementGateConn) Close() error {
+	<-c.release
+	return c.Conn.Close()
+}
+
+func TestRetirementPrecedesCloseAndFollowsNestedGroups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		inner, outer := NewGroup(), NewGroup()
+		client, peer := net.Pipe()
+		defer peer.Close()
+		release := make(chan struct{})
+		old := inner.NewConn(&retirementGateConn{Conn: client, release: release}, false)
+		nested := outer.NewConn(old, false)
+		retained, retainedPeer := net.Pipe()
+		defer retainedPeer.Close()
+		external := inner.NewConn(retained, true)
+		if IsRetired(nested) || IsRetired(external) {
+			t.Fatal("an active transport was marked retired")
+		}
+		inner.InterruptAsync(false)
+		synctest.Wait()
+		if !IsRetired(nested) || IsRetired(external) {
+			t.Error("retirement missed the nested path or included a retained external connection")
+		}
+		freshClient, freshPeer := net.Pipe()
+		defer freshPeer.Close()
+		fresh := inner.NewConn(freshClient, false)
+		close(release)
+		synctest.Wait()
+		if IsRetired(fresh) || IsRetired(external) {
+			t.Error("old cleanup retired a new or retained transport")
+		}
+		fresh.Close()
+		external.Close()
+		if !IsRetired(fresh) || !IsRetired(external) {
+			t.Error("a closed transport could still be reused")
+		}
+	})
 }
 
 func (c *closeBarrierConn) Close() error {

@@ -65,6 +65,11 @@ func (k tunnelKeys) client(tag string, extra string) string {
 // that logs warnings to the returned file.
 func startTunnelBox(t *testing.T, finalOutbound string, clients func(tunnelKeys) []string) (*box.Box, string) {
 	t.Helper()
+	return startTunnelBoxWithOptions(t, finalOutbound, clients, nil)
+}
+
+func startTunnelBoxWithOptions(t *testing.T, finalOutbound string, clients func(tunnelKeys) []string, configure func(context.Context, *option.Options)) (*box.Box, string) {
+	t.Helper()
 	serverPrivate, serverPublic := newKeyPair(t)
 	clientPrivate, clientPublic := newKeyPair(t)
 	keys := tunnelKeys{clientPrivate: clientPrivate, serverPublic: serverPublic, port: freeUDPPort(t)}
@@ -81,6 +86,9 @@ func startTunnelBox(t *testing.T, finalOutbound string, clients func(tunnelKeys)
 	ctx := include.Context(context.Background())
 	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(content))
 	require.NoError(t, err)
+	if configure != nil {
+		configure(ctx, &options)
+	}
 	instance, err := box.New(box.Options{Context: ctx, Options: options})
 	require.NoError(t, err)
 	require.NoError(t, instance.Start())

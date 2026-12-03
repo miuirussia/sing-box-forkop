@@ -60,3 +60,10 @@ type IdleConnectionKeeper interface {
 type Referrer interface {
 	References() []string
 }
+
+// DetourNetwork reports the outer networks used to reach a dependency for a
+// payload network. A nil result means either TCP or UDP may be used; a non-nil
+// empty result means the dependency is inactive. Network describes payloads only.
+type DetourNetwork interface {
+	DetourNetworks(detour, network string) []string
+}

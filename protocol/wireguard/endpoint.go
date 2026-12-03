@@ -143,7 +143,7 @@ func newEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	options := config.Options
 	endpointType := config.Type
 	ep := &Endpoint{
-		Adapter:        endpoint.NewAdapterWithDialerOptions(endpointType, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
+		Adapter:        endpoint.NewAdapterWithDialerOptions(endpointType, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions, N.NetworkUDP),
 		ctx:            ctx,
 		router:         router,
 		dnsRouter:      service.FromContext[adapter.DNSRouter](ctx),

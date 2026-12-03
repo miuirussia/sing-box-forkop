@@ -100,10 +100,14 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 	}
 	options.UDPBindPort = options.DTLSLocalPort
+	detourNetworks := []string{N.NetworkTCP}
+	if !options.NoUDP {
+		detourNetworks = append(detourNetworks, N.NetworkUDP)
+	}
 	loopContext, cancelLoop := context.WithCancel(ctx)
 	openConnectEndpoint := &Endpoint{
 		endpointBase: endpointBase{
-			Adapter: endpoint.NewAdapterWithDialerOptions(C.TypeOpenConnect, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
+			Adapter: endpoint.NewAdapterWithDialerOptions(C.TypeOpenConnect, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions, detourNetworks...),
 			router:  router,
 			logger:  logger,
 		},

@@ -78,8 +78,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, E.New("unknown quic_congestion_control: ", options.QUICCongestionControl)
 	}
 	protocol := trusttunnel.ProtocolHTTP2
+	detourNetwork := N.NetworkTCP
 	if options.QUIC {
 		protocol = trusttunnel.ProtocolHTTP3
+		detourNetwork = N.NetworkUDP
 	}
 	if len(tlsOptions.ALPN) == 0 {
 		tlsOptions.ALPN = badoption.Listable[string]{protocol}
@@ -123,7 +125,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	return &Outbound{
-		Adapter:      outbound.NewAdapterWithDialerOptions(C.TypeTrustTunnel, tag, networkList, options.DialerOptions),
+		Adapter:      outbound.NewAdapterWithDialerOptions(C.TypeTrustTunnel, tag, networkList, options.DialerOptions, detourNetwork),
 		logger:       logger,
 		client:       client,
 		dnsRouter:    service.FromContext[adapter.DNSRouter](ctx),

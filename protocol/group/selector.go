@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -82,11 +83,14 @@ var (
 
 type Selector struct {
 	outbound.Adapter
+	initialized                  atomic.Bool
+	cleanupEpoch                 detourCleanupEpoch
 	ctx                          context.Context
 	outbound                     adapter.OutboundManager
 	logger                       logger.ContextLogger
 	tags                         []string
 	defaultTag                   string
+	manualTag                    string
 	outbounds                    map[string]adapter.Outbound
 	selected                     common.TypedValue[adapter.Outbound]
 	history                      *urltest.HistoryStorage
@@ -146,6 +150,10 @@ func (s *Selector) Network() []string {
 }
 
 func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) (err error) {
+	if stage == adapter.StartStateStarted {
+		s.initialized.Store(true)
+		return nil
+	}
 	if stage != adapter.StartStateStart {
 		return nil
 	}
@@ -199,6 +207,8 @@ func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) (err er
 }
 
 func (s *Selector) Close() error {
+	s.initialized.Store(false)
+	s.cleanupEpoch.closed.Store(true)
 	unregisterProviderCallbacks(s.providerCallbacks)
 	s.providerCallbacks = nil
 	return nil
@@ -215,6 +225,8 @@ func (s *Selector) Selected(network string) adapter.Outbound {
 }
 
 func (s *Selector) AttachConnection(closer io.Closer) func() {
+	s.access.RLock()
+	defer s.access.RUnlock()
 	return s.interruptGroup.Add(closer, true)
 }
 
@@ -247,15 +259,25 @@ func providerDependencies(manager adapter.ProviderManager, tags []string, all bo
 }
 
 func (s *Selector) SelectOutbound(tag string) bool {
-	s.access.RLock()
-	defer s.access.RUnlock()
+	s.access.Lock()
 	detour, loaded := s.outbounds[tag]
 	if !loaded {
+		s.access.Unlock()
 		return false
 	}
+	s.manualTag = tag
 	if s.selected.Swap(detour) == detour {
+		s.access.Unlock()
 		return true
 	}
+	stamp := s.cleanupEpoch.advance(true, true)
+	previous := s.interruptGroup
+	s.interruptGroup = interrupt.NewGroup()
+	s.access.Unlock()
+	cleanup := notifyDetourChanged(s.outbound, s.Tag())
+	// Capture this choice's connections before persistence can yield to a
+	// provider replacement or another choice that starts new connections.
+	finishInterrupt := previous.InterruptDeferred(s.interruptExternalConnections, stamp.after(cleanup, s.ctx))
 	if s.Tag() != "" {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
 		if cacheFile != nil {
@@ -265,7 +287,9 @@ func (s *Selector) SelectOutbound(tag string) bool {
 			}
 		}
 	}
-	s.interruptGroup.Interrupt(s.interruptExternalConnections)
+	if finishInterrupt != nil {
+		finishInterrupt()
+	}
 	if s.history != nil {
 		s.history.NotifyUpdated()
 	}
@@ -273,27 +297,51 @@ func (s *Selector) SelectOutbound(tag string) bool {
 }
 
 func (s *Selector) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	selected := s.selected.Load()
-	if selected == nil {
-		return nil, E.New("no available outbounds")
-	}
-	conn, err := dialGroupMember(ctx, selected, network, destination)
-	if err != nil {
-		return nil, err
-	}
-	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	return openSelectorConnection(ctx, s, N.NetworkName(network), func(selected adapter.Outbound) (net.Conn, error) {
+		return dialGroupMember(ctx, selected, network, destination)
+	}, (*interrupt.Group).NewConn)
 }
 
 func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return openSelectorConnection(ctx, s, N.NetworkUDP, func(selected adapter.Outbound) (net.PacketConn, error) {
+		return listenPacketGroupMember(ctx, selected, destination)
+	}, (*interrupt.Group).NewPacketConn)
+}
+
+func openSelectorConnection[T io.Closer](ctx context.Context, s *Selector, network string, open func(adapter.Outbound) (T, error), track func(*interrupt.Group, T, bool) T) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	s.access.RLock()
 	selected := s.selected.Load()
+	stamp := s.cleanupEpoch.snapshot()
+	s.access.RUnlock()
 	if selected == nil {
-		return nil, E.New("no available outbounds")
+		return zero, E.New("no available outbounds")
 	}
-	conn, err := listenPacketGroupMember(ctx, selected, destination)
+	conn, err := open(selected)
 	if err != nil {
-		return nil, err
+		return zero, err
 	}
-	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	isExternal := interrupt.IsExternalConnectionFromContext(ctx)
+	s.access.RLock()
+	err = ctx.Err()
+	if err == nil && (s.cleanupEpoch.closed.Load() || (!isExternal || s.interruptExternalConnections) && !stamp.current(network)) {
+		err = E.Cause(net.ErrClosed, "selector path changed during dial")
+	}
+	if err == nil {
+		// Registration and selection publication share the lock. A dial that
+		// finishes on A after A -> B (including same-tag replacement) cannot
+		// enter B's group and become a reusable current transport.
+		conn = track(s.interruptGroup, conn, isExternal)
+	}
+	s.access.RUnlock()
+	if err != nil {
+		go conn.Close()
+		return zero, err
+	}
+	return conn, nil
 }
 
 func RealTag(detour adapter.Outbound, network string) string {
@@ -306,7 +354,10 @@ func RealTag(detour adapter.Outbound, network string) string {
 func realOutbound(detour adapter.Outbound, network string) adapter.Outbound {
 	for detour != nil {
 		group, isGroup := detour.(adapter.OutboundGroup)
-		if !isGroup {
+		// A fallback can use a backup for this destination even while its
+		// general health check still prefers the primary. Test and identify
+		// that dialable path itself instead of crediting its advertised exit.
+		if !isGroup || detour.Type() == C.TypeFallback {
 			return detour
 		}
 		detour = group.Selected(network)
@@ -325,9 +376,9 @@ func MemberTag(member adapter.Outbound) string {
 
 func (s *Selector) onProviderUpdated(tag string) error {
 	s.access.Lock()
-	defer s.access.Unlock()
 	_, loaded := s.providers[tag]
 	if !loaded {
+		s.access.Unlock()
 		return E.New(s.Tag(), ": ", "outbound provider not found: ", tag)
 	}
 	var (
@@ -367,8 +418,19 @@ func (s *Selector) onProviderUpdated(tag string) error {
 	}
 	s.tags, s.outbounds = tags, outboundByTag
 	detour, err := s.outboundSelect()
-	if s.selected.Swap(detour) != detour {
-		s.interruptGroup.Interrupt(s.interruptExternalConnections)
+	changed := s.selected.Swap(detour) != detour
+	stamp := s.cleanupEpoch.advance(changed, changed)
+	previous := s.interruptGroup
+	if changed {
+		s.interruptGroup = interrupt.NewGroup()
+	}
+	s.access.Unlock()
+	if changed {
+		var cleanup detourCleanup
+		if s.initialized.Load() && s.ctx.Err() == nil {
+			cleanup = notifyDetourChanged(s.outbound, s.Tag())
+		}
+		previous.InterruptAsync(s.interruptExternalConnections, stamp.after(cleanup, s.ctx))
 	}
 	return err
 }
@@ -376,6 +438,11 @@ func (s *Selector) onProviderUpdated(tag string) error {
 func (s *Selector) outboundSelect() (adapter.Outbound, error) {
 	if len(s.tags) == 0 {
 		return nil, nil
+	}
+	// The current manual choice is authoritative while its cache write is
+	// pending. Provider refreshes must also resolve it to the latest identity.
+	if detour, loaded := s.outbounds[s.manualTag]; loaded {
+		return detour, nil
 	}
 	if s.Tag() != "" {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)

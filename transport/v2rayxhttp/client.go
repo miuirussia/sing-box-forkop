@@ -59,6 +59,7 @@ type Client struct {
 	getHTTPClient2  func() (DialerClient, *XmuxClient)
 	xmuxManager     *XmuxManager
 	xmuxManager2    *XmuxManager
+	detours         map[string][]string
 	multiplex       bool
 	closeIdle       atomic.Bool
 }
@@ -75,6 +76,8 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 			return nil, err
 		}
 	}
+	mode := resolveMode(options.Mode, tlsConfig, options.Download != nil)
+	detours := map[string][]string{"": {carrierNetwork(tlsConfig)}}
 	dest := serverAddr
 	baseRequestURL, err := getBaseRequestURL(&options.V2RayXHTTPBaseOptions, dest, tlsConfig)
 	if err != nil {
@@ -119,6 +122,10 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		if err = checkHTTP3(tlsConfig2); err != nil {
 			return nil, E.Cause(err, "download")
 		}
+		carrier := carrierNetwork(tlsConfig2)
+		if mode != "stream-one" && !common.Contains(detours[options2.Detour], carrier) {
+			detours[options2.Detour] = append(detours[options2.Detour], carrier)
+		}
 		multiplex = multiplex && decideHTTPVersion(tlsConfig2) != "1.1"
 		baseRequestURL2, err = getBaseRequestURL(&options2.V2RayXHTTPBaseOptions, dest2, tlsConfig2)
 		if err != nil {
@@ -138,8 +145,9 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	}
 	return &Client{
 		ctx:             ctx,
+		detours:         detours,
 		options:         &options,
-		mode:            resolveMode(options.Mode, tlsConfig, options.Download != nil),
+		mode:            mode,
 		getHTTPClient:   getHTTPClient,
 		getHTTPClient2:  getHTTPClient2,
 		baseRequestURL:  baseRequestURL,
@@ -527,4 +535,14 @@ func createHTTPClient(ctx context.Context, dest M.Socksaddr, dialer N.Dialer, op
 		dialUploadConn: dialContext,
 	}
 	return client
+}
+
+// Detours describes the dialers actually used by the upload and download legs.
+func (c *Client) Detours() map[string][]string { return c.detours }
+
+func carrierNetwork(config tls.Config) string {
+	if decideHTTPVersion(config) == "3" {
+		return N.NetworkUDP
+	}
+	return N.NetworkTCP
 }

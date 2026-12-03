@@ -3,6 +3,7 @@ package warp
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -264,6 +265,47 @@ func TestWARPEndpointReportsWireGuardSession(t *testing.T) {
 type interfaceUpdateTestEndpoint struct {
 	adapter.Endpoint
 	updateContext context.Context
+}
+
+func TestWARPDetourNetworksFollowActiveDependency(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		shared, ready bool
+		data, profile []string
+	}{
+		{name: "separate/provisioning", data: []string{"udp"}, profile: []string{"tcp"}},
+		{name: "separate/ready", ready: true, data: []string{"udp"}, profile: []string{}},
+		{name: "shared/provisioning", shared: true, data: []string{"udp", "tcp"}, profile: []string{}},
+		{name: "shared/ready", shared: true, ready: true, data: []string{"udp"}, profile: []string{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			options := option.WARPEndpointOptions{Profile: option.CloudflareProfile{Detour: "profile"}}
+			options.Detour = "data"
+			if test.shared {
+				options.Profile.Detour = options.Detour
+			}
+			outbound, err := NewEndpoint(t.Context(), nil, log.NewNOPFactory().NewLogger("warp"), "warp", options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			endpoint := outbound.(*Endpoint)
+			defer endpoint.cancel()
+			dependencies := append([]string(nil), endpoint.Dependencies()...)
+			if test.ready {
+				endpoint.endpoint = new(interfaceUpdateTestEndpoint)
+			}
+			for dependency, want := range map[string][]string{"data": test.data, "profile": test.profile} {
+				for _, payload := range []string{"tcp", "udp"} {
+					if got := endpoint.DetourNetworks(dependency, payload); !reflect.DeepEqual(got, want) {
+						t.Errorf("dependency=%s payload=%s: carriers=%v (nil=%t), want %v", dependency, payload, got, got == nil, want)
+					}
+				}
+			}
+			if !reflect.DeepEqual(endpoint.Dependencies(), dependencies) {
+				t.Fatal("runtime carrier metadata changed startup dependencies")
+			}
+		})
+	}
 }
 
 func (e *interfaceUpdateTestEndpoint) InterfaceUpdated(ctx context.Context) {

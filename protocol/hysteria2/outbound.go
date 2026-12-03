@@ -89,6 +89,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	var realmOptions *realm.Options
+	var controlDetours map[string][]string
 	if options.Realm != nil {
 		var queryOptions adapter.DNSQueryOptions
 		if realmSTUNServersIsDomain {
@@ -98,6 +99,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		httpClientTransport, err = service.FromContext[adapter.HTTPClientManager](ctx).ResolveTransport(ctx, logger, common.PtrValueOrDefault(options.Realm.HTTPClient))
 		if err != nil {
 			return nil, E.Cause(err, "create realm http client")
+		}
+		if transport, ok := httpClientTransport.(interface{ Detours() map[string][]string }); ok {
+			controlDetours = transport.Detours()
 		}
 		dnsRouter := service.FromContext[adapter.DNSRouter](ctx)
 		realmOptions = &realm.Options{
@@ -161,8 +165,15 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	outboundAdapter := outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions, N.NetworkUDP)
+	for detour, networks := range controlDetours {
+		if detour == options.Detour {
+			networks = append(append([]string(nil), networks...), N.NetworkUDP)
+		}
+		outboundAdapter = outboundAdapter.WithDetours("", map[string][]string{detour: networks})
+	}
 	return &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeHysteria2, tag, networkList, options.DialerOptions),
+		Adapter: outboundAdapter,
 		logger:  logger,
 		client:  client,
 	}, nil

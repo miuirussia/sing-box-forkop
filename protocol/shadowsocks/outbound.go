@@ -43,6 +43,22 @@ type Outbound struct {
 	multiplexDialer *mux.Client
 }
 
+// Native UDP keeps its own datagram carrier. UoT and multiplexing send UDP
+// payloads through the same stream transport as TCP (possibly a SIP003 plugin).
+func (h *Outbound) DetourNetworks(_ string, network string) []string {
+	if network == N.NetworkUDP && h.uotClient == nil && h.multiplexDialer == nil {
+		return []string{N.NetworkUDP}
+	}
+	if h.plugin != nil {
+		if carrier, ok := h.plugin.(interface{ CarrierNetworks() []string }); ok {
+			return carrier.CarrierNetworks()
+		}
+		// Registered third-party plugins can choose their own transport.
+		return nil
+	}
+	return []string{N.NetworkTCP}
+}
+
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.ShadowsocksOutboundOptions) (adapter.Outbound, error) {
 	method, err := shadowsocks.CreateMethod(ctx, options.Method, shadowsocks.MethodOptions{
 		Password: options.Password,

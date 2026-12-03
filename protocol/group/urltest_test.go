@@ -22,6 +22,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -485,8 +486,18 @@ func TestURLTestRetriesUDPConnectionOpenedDuringSwitch(t *testing.T) {
 			if oldConn == nil {
 				t.Fatal("the old member did not finish opening its connection")
 			}
-			if err = oldConn.SetReadDeadline(time.Now()); !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
-				t.Errorf("old connection is still open: setting a deadline returned %v", err)
+			// Stale results are closed asynchronously so a slow transport cannot
+			// hold the new selection. The discarded connection must still close.
+			for {
+				err = oldConn.SetReadDeadline(time.Now())
+				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+					break
+				}
+				if ctx.Err() != nil {
+					t.Errorf("discarded connection never closed: %v", err)
+					break
+				}
+				time.Sleep(time.Millisecond)
 			}
 			if err = conn.SetReadDeadline(time.Now()); err != nil {
 				t.Errorf("replacement connection is unusable: %v", err)
@@ -677,6 +688,33 @@ func TestURLTestUDPFailureWhenNestedGroupCannotSelect(t *testing.T) {
 	}
 }
 
+func TestURLTestUDPProbeMeasuresFallbackPath(t *testing.T) {
+	first := &udpProbeTestOutbound{
+		fallbackHealthTestOutbound: newFallbackHealthTestOutbound("first", true),
+		beforeUDP:                  func(context.Context, M.Socksaddr) error { return errors.New("primary UDP path failed") },
+	}
+	backup := &udpProbeTestOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("backup", true)}
+	fallback := newTestFallback(
+		fallbackCandidate{tag: first.Tag(), outbound: first},
+		fallbackCandidate{tag: backup.Tag(), outbound: backup},
+	)
+	fallback.Adapter = outboundAdapter.NewAdapter(C.TypeFallback, "fallback", []string{N.NetworkTCP, N.NetworkUDP}, nil)
+	outbound := newDialTestURLTest(t, fallback)
+	enableTestUDPProbe(t, outbound.group)
+	outbound.group.checkUDPOutbounds(t.Context(), true)
+	if outbound.group.udpHistory.LoadURLTestHistory(fallback.Tag()) == nil {
+		t.Fatal("the fallback's successful DNS probe was not stored under its actual path")
+	}
+	for _, candidate := range []adapter.Outbound{first, backup} {
+		if outbound.group.udpHistory.LoadURLTestHistory(candidate.Tag()) != nil {
+			t.Fatalf("fallback success was attributed to concrete exit %s", candidate.Tag())
+		}
+	}
+	if outbound.Selected(N.NetworkUDP) != fallback || fallback.Selected(N.NetworkUDP) != first {
+		t.Fatal("the parent must use the tested fallback even while it advertises the failing primary")
+	}
+}
+
 func TestURLTestUDPFailureInvalidatesFallbackExits(t *testing.T) {
 	destination := M.ParseSocksaddr("192.0.2.1:51820")
 	for _, test := range []struct {
@@ -684,11 +722,13 @@ func TestURLTestUDPFailureInvalidatesFallbackExits(t *testing.T) {
 		backupProbed bool
 		backupWorks  bool
 		nested       bool
+		refreshPath  bool
 	}{
 		{name: "unprobed backup fails"},
 		{name: "probed backup fails", backupProbed: true},
 		{name: "backup succeeds", backupProbed: true, backupWorks: true},
 		{name: "nested URLTest fails", nested: true},
+		{name: "newer fallback probe survives", backupProbed: true, refreshPath: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			first := &udpProbeTestOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("first", true)}
@@ -705,6 +745,7 @@ func TestURLTestUDPFailureInvalidatesFallbackExits(t *testing.T) {
 				defer nested.group.Close()
 				enableTestUDPProbe(t, nested.group)
 				nested.group.udpHistory.StoreURLTestHistory(first.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
+				nested.group.udpHistory.StoreURLTestHistory(fallback.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
 				nested.group.performUpdateCheck()
 				member = nested
 			}
@@ -715,6 +756,8 @@ func TestURLTestUDPFailureInvalidatesFallbackExits(t *testing.T) {
 			enableTestUDPProbe(t, group)
 			firstProbe := &adapter.URLTestHistory{Time: time.Now(), Delay: 10}
 			secondProbe := &adapter.URLTestHistory{Time: time.Now(), Delay: 20}
+			fallbackProbe := &adapter.URLTestHistory{Time: time.Now(), Delay: 10}
+			group.udpHistory.StoreURLTestHistory(fallback.Tag(), fallbackProbe)
 			group.udpHistory.StoreURLTestHistory(first.Tag(), firstProbe)
 			if test.backupProbed {
 				group.udpHistory.StoreURLTestHistory(second.Tag(), secondProbe)
@@ -725,7 +768,13 @@ func TestURLTestUDPFailureInvalidatesFallbackExits(t *testing.T) {
 				t.Fatalf("initial UDP outbound = %v, want %v", selected, member)
 			}
 
-			first.beforeUDP = func(context.Context, M.Socksaddr) error { return errors.New("first exit failed") }
+			freshProbe := &adapter.URLTestHistory{Time: time.Now(), Delay: 15}
+			first.beforeUDP = func(context.Context, M.Socksaddr) error {
+				if test.refreshPath {
+					group.udpHistory.StoreURLTestHistory(fallback.Tag(), freshProbe)
+				}
+				return errors.New("first exit failed")
+			}
 			var dialErr error
 			if !test.backupWorks {
 				dialErr = errors.New("last exit failed")
@@ -739,6 +788,9 @@ func TestURLTestUDPFailureInvalidatesFallbackExits(t *testing.T) {
 				t.Fatalf("UDP listen returned %v, want %v", err, dialErr)
 			}
 			if test.backupWorks {
+				if history := group.udpHistory.LoadURLTestHistory(fallback.Tag()); history != fallbackProbe {
+					t.Errorf("successful fallback changed its path's UDP probe to %v", history)
+				}
 				if history := group.udpHistory.LoadURLTestHistory(first.Tag()); history != firstProbe {
 					t.Errorf("successful fallback changed the first exit's UDP probe to %v", history)
 				}
@@ -754,6 +806,15 @@ func TestURLTestUDPFailureInvalidatesFallbackExits(t *testing.T) {
 			}
 			if nested != nil && nested.group.udpHistory.LoadURLTestHistory(first.Tag()) != nil {
 				t.Error("nested URLTest kept the failed exit's UDP probe")
+			}
+			if test.refreshPath {
+				if group.udpHistory.LoadURLTestHistory(fallback.Tag()) != freshProbe {
+					t.Error("a failed dial erased the fallback path's newer probe")
+				}
+				return
+			}
+			if group.udpHistory.LoadURLTestHistory(fallback.Tag()) != nil || nested != nil && nested.group.udpHistory.LoadURLTestHistory(fallback.Tag()) != nil {
+				t.Error("failed fallback path kept its UDP probe")
 			}
 			nextConn, err := outbound.ListenPacket(t.Context(), destination)
 			if err != nil {
@@ -1820,6 +1881,8 @@ func newDialTestURLTest(t *testing.T, outbounds ...adapter.Outbound) *URLTest {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { group.Close() })
+	group.tag = "urltest"
 	for index, detour := range outbounds {
 		group.storeHistory(detour.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: uint16(100 * (index + 1))})
 	}
@@ -1827,13 +1890,15 @@ func newDialTestURLTest(t *testing.T, outbounds ...adapter.Outbound) *URLTest {
 	if selected, _ := group.Select(N.NetworkTCP); selected != outbounds[0] {
 		t.Fatalf("unexpected initial selection: %v", selected.Tag())
 	}
-	return &URLTest{
+	result := &URLTest{
 		Adapter:  outboundAdapter.NewAdapter(C.TypeURLTest, "urltest", []string{"tcp", "udp"}, nil),
 		ctx:      context.Background(),
 		outbound: manager,
 		logger:   logger,
 		group:    group,
 	}
+	result.initialized.Store(true)
+	return result
 }
 
 func waitForURLTestSelection(t *testing.T, urlTest *URLTest, want adapter.Outbound) {
@@ -1853,22 +1918,21 @@ func waitForURLTestSelection(t *testing.T, urlTest *URLTest, want adapter.Outbou
 	}
 }
 
-// A selected member whose dials fail is checked at the fifth failure, as Mihomo does, instead
-// of failing every connection until the next periodic test.
+// A tested alternative is selected after a failed dial without waiting for five failures.
 func TestURLTestChecksAMemberWhoseDialsFail(t *testing.T) {
 	first := newFallbackHealthTestOutbound("first", true)
 	second := newFallbackHealthTestOutbound("second", true)
 	urlTest := newDialTestURLTest(t, first, second)
 	first.setAvailable(false)
-	for attempt := 0; attempt < maxDialFailures; attempt++ {
-		if attempt == maxDialFailures-1 && second.dialCount != 0 {
-			t.Fatalf("the group checked its members before the fifth failure")
-		}
-		if _, err := urlTest.DialContext(context.Background(), N.NetworkTCP, M.Socksaddr{}); err == nil {
-			t.Fatal("a dial through an unavailable member succeeded")
-		}
+	if _, err := urlTest.DialContext(context.Background(), N.NetworkTCP, M.Socksaddr{}); err == nil {
+		t.Fatal("a dial through an unavailable member succeeded")
 	}
 	waitForURLTestSelection(t, urlTest, second)
+	conn, err := urlTest.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
 }
 
 func TestURLTestChecksAMemberThatRefusedAConnection(t *testing.T) {
@@ -1910,7 +1974,7 @@ func TestURLTestStartsTheCountAgainAfterADial(t *testing.T) {
 	urlTest := newDialTestURLTest(t, first, second)
 	fail := func() {
 		for attempt := 0; attempt < maxDialFailures-1; attempt++ {
-			_, _ = urlTest.DialContext(context.Background(), N.NetworkTCP, M.Socksaddr{})
+			urlTest.group.dialFailed(t.Context(), first, errors.New("unavailable"), 0, N.NetworkTCP)
 		}
 	}
 	fail()
@@ -1951,5 +2015,202 @@ func TestURLTestDialErrorNamesTheMember(t *testing.T) {
 	}
 	if logger.errors != 0 {
 		t.Fatalf("the group logged the failure itself %d times", logger.errors)
+	}
+}
+
+func TestURLTestSlowFailureUsesTestedAlternative(t *testing.T) {
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		t.Run(network, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first := newFallbackHealthTestOutbound("first", true)
+				second := newFallbackHealthTestOutbound("second", true)
+				outbound := newDialTestURLTest(t, first, second)
+				defer outbound.group.Close()
+				first.setAvailable(false)
+				_, err := openURLTestConnection(t.Context(), outbound, network, func(context.Context, adapter.Outbound) (net.Conn, error) {
+					time.Sleep(10 * time.Second)
+					return nil, context.DeadlineExceeded
+				}, (*interrupt.Group).NewConn)
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("dial returned %v, want deadline exceeded", err)
+				}
+				selection, err := outbound.group.selectForDial(t.Context(), network)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if selection.outbound != second {
+					t.Fatalf("next dial selects %s, want tested alternative %s", selection.outbound.Tag(), second.Tag())
+				}
+			})
+		})
+	}
+}
+
+func TestURLTestFailedDialDoesNotWaitForOldConnectionsToClose(t *testing.T) {
+	for _, interruptExternal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interrupt_external_%t", interruptExternal), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first := newFallbackHealthTestOutbound("first", false)
+				second := newFallbackHealthTestOutbound("second", true)
+				outbound := newDialTestURLTest(t, first, second)
+				group := outbound.group
+				group.interruptExternalConnections = interruptExternal
+				external := &urlTestTrackedCloser{}
+				remove := group.interruptGroup.Add(external, true)
+				defer remove()
+				client, server := net.Pipe()
+				defer server.Close()
+				release := make(chan struct{})
+				group.interruptGroup.NewConn(&slowCloseConn{Conn: client, release: release}, false)
+				done := make(chan error, 1)
+				go func() {
+					_, err := openURLTestConnection(t.Context(), outbound, N.NetworkTCP, func(context.Context, adapter.Outbound) (net.Conn, error) {
+						return nil, context.DeadlineExceeded
+					}, (*interrupt.Group).NewConn)
+					done <- err
+				}()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("failed dial returned %v", err)
+					}
+				default:
+					close(release)
+					t.Fatal("failed dial waited for old connection Close")
+				}
+				if outbound.Selected(N.NetworkTCP) != second {
+					close(release)
+					t.Fatal("the tested backup was not published before cleanup")
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if group.history.LoadURLTestHistory(second.Tag()) == nil || second.dialCount == 0 {
+					close(release)
+					t.Fatal("old connection Close delayed the recovery check")
+				}
+				close(release)
+				synctest.Wait()
+				if external.closed != interruptExternal {
+					t.Fatalf("external connection closed=%t, want %t", external.closed, interruptExternal)
+				}
+			})
+		})
+	}
+}
+
+type urlTestReadSignalConn struct {
+	net.Conn
+	started chan struct{}
+}
+
+func (c *urlTestReadSignalConn) Read(p []byte) (int, error) {
+	close(c.started)
+	return c.Conn.Read(p)
+}
+
+func TestURLTestRetiresBothNetworksBeforeSlowClose(t *testing.T) {
+	for _, path := range []string{"provider", "selection", "recovery"} {
+		for _, interruptExternal := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/interrupt_external_%t", path, interruptExternal), func(t *testing.T) {
+				manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
+				first := &udpProbeTestOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("first", true)}
+				second := &udpProbeTestOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("second", true)}
+				source := newDependencyTestURLTest(t, manager, "External", first, second)
+				g := source.group
+				enableTestUDPProbe(t, g)
+				g.selectedOutboundTCP, g.selectedOutboundUDP = first, first
+				g.initialTCPReady, g.initialUDPReady = true, true
+				g.interruptExternalConnections = interruptExternal
+				started, release, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var releaseOnce sync.Once
+				resume := func() { releaseOnce.Do(func() { close(release) }) }
+				t.Cleanup(resume)
+				client, peer := net.Pipe()
+				defer peer.Close()
+				oldTCP := g.interruptGroup.NewConn(client, false)
+				g.interruptGroup.Add(cleanupCloseHook(func() {
+					close(started)
+					<-release
+					close(closed)
+				}), false)
+				packet := func(group *interrupt.Group, external bool) (net.PacketConn, *net.UDPConn) {
+					t.Helper()
+					raw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					conn := group.NewPacketConn(raw, external)
+					t.Cleanup(func() { conn.Close() })
+					return conn, raw
+				}
+				oldUDP, oldSocket := packet(g.udpInterruptGroup, false)
+				_, retainedSocket := packet(g.udpInterruptGroup, true)
+				udpClient, udpPeer := net.Pipe()
+				defer udpPeer.Close()
+				readStarted := make(chan struct{})
+				opaqueUDP := g.udpInterruptGroup.NewConn(&urlTestReadSignalConn{Conn: udpClient, started: readStarted}, false)
+				readDone := make(chan error, 1)
+				go func() { _, err := opaqueUDP.Read(make([]byte, 1)); readDone <- err }()
+				<-readStarted
+				if _, ok := bufio.CreatePacketReadWaiter(oldUDP.(N.PacketConn)); !ok {
+					t.Fatal("old packet path lost its optimized reader")
+				}
+				done := make(chan error, 1)
+				if path == "provider" {
+					provider := &testProvider{tag: "provider", outbounds: []adapter.Outbound{second}}
+					source.providers, source.providerTags = map[string]adapter.Provider{provider.Tag(): provider}, []string{provider.Tag()}
+					source.outboundsCache = make(map[string][]adapter.Outbound)
+					go func() { done <- source.onProviderUpdated(provider.Tag()) }()
+				} else {
+					g.history.DeleteURLTestHistory(first.Tag())
+					g.udpHistory.StoreURLTestHistory(second.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 1})
+					go func() { g.updateSelectionWithInterrupt(true, true, nil, path == "recovery"); done <- nil }()
+				}
+				select {
+				case <-started:
+				case <-time.After(3 * time.Second):
+					t.Fatal("old TCP cleanup did not start")
+				}
+				if !interrupt.IsRetired(oldTCP) {
+					t.Error("old TCP path was not logically retired")
+				}
+				if err := oldSocket.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
+					t.Errorf("old UDP socket survived while TCP Close was blocked: %v", err)
+				}
+				if err := retainedSocket.SetDeadline(time.Time{}); (err != nil) != interruptExternal {
+					t.Errorf("UDP external interruption policy changed: %v", err)
+				}
+				select {
+				case err := <-readDone:
+					if !errors.Is(err, net.ErrClosed) {
+						t.Errorf("opaque UDP read after retirement: %v", err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Error("opaque UDP I/O waited for TCP physical cleanup")
+				}
+				g.access.RLock()
+				currentUDP := g.udpInterruptGroup
+				g.access.RUnlock()
+				_, freshSocket := packet(currentUDP, false)
+				resume()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("replacement did not finish")
+				}
+				select {
+				case <-closed:
+				case <-time.After(3 * time.Second):
+					t.Fatal("old TCP cleanup did not finish")
+				}
+				if err := freshSocket.SetDeadline(time.Time{}); err != nil {
+					t.Errorf("old cleanup closed a new-generation packet socket: %v", err)
+				}
+			})
+		}
 	}
 }

@@ -3,10 +3,11 @@ package endpoint
 import "github.com/sagernet/sing-box/option"
 
 type Adapter struct {
-	endpointType string
-	endpointTag  string
-	network      []string
-	dependencies []string
+	endpointType   string
+	endpointTag    string
+	network        []string
+	dependencies   []string
+	detourNetworks []string
 }
 
 func NewAdapter(endpointType string, endpointTag string, network []string, dependencies []string) Adapter {
@@ -18,12 +19,18 @@ func NewAdapter(endpointType string, endpointTag string, network []string, depen
 	}
 }
 
-func NewAdapterWithDialerOptions(endpointType string, endpointTag string, network []string, dialOptions option.DialerOptions) Adapter {
+func NewAdapterWithDialerOptions(endpointType string, endpointTag string, network []string, dialOptions option.DialerOptions, detourNetworks ...string) Adapter {
 	var dependencies []string
 	if dialOptions.Detour != "" {
 		dependencies = []string{dialOptions.Detour}
 	}
-	return NewAdapter(endpointType, endpointTag, network, dependencies)
+	a := NewAdapter(endpointType, endpointTag, network, dependencies)
+	a.detourNetworks = detourNetworks
+	return a
+}
+
+func (a *Adapter) DetourNetworks(string, string) []string {
+	return a.detourNetworks
 }
 
 func (a *Adapter) Type() string {

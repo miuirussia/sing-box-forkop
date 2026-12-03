@@ -292,6 +292,20 @@ func (w *Endpoint) DialContext(ctx context.Context, network string, destination 
 	return endpoint.DialContext(ctx, network, destination)
 }
 
+func (w *Endpoint) DetourNetworks(detour, _ string) []string {
+	w.access.RLock()
+	ready := w.endpoint != nil
+	w.access.RUnlock()
+	networks := []string{}
+	if detour != "" && detour == w.options.Detour {
+		networks = append(networks, N.NetworkUDP)
+	}
+	if !ready && detour != "" && detour == w.options.Profile.Detour {
+		networks = append(networks, N.NetworkTCP)
+	}
+	return networks
+}
+
 func (w *Endpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	endpoint, err := w.initializedEndpoint(ctx)
 	if err != nil {

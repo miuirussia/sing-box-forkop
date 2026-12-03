@@ -249,6 +249,12 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	}, nil
 }
 
+// Tailnet traffic uses UDP peer paths and TCP control/DERP connections,
+// independently of the payload network inside the tunnel.
+func (t *Endpoint) DetourNetworks(string, string) []string {
+	return []string{N.NetworkTCP, N.NetworkUDP}
+}
+
 func (t *Endpoint) References() []string {
 	if t.detour == "" {
 		return nil

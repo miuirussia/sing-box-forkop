@@ -37,6 +37,18 @@ func New(ctx context.Context, options option.DialerOptions, remoteIsDomain bool)
 	})
 }
 
+// V2RayTransportNetworks describes the default carrier. XHTTP replaces this
+// metadata with the actual carriers of its constructed upload/download legs.
+func V2RayTransportNetworks(transport *option.V2RayTransportOptions) []string {
+	if transport != nil {
+		switch transport.Type {
+		case C.V2RayTransportTypeQUIC:
+			return []string{N.NetworkUDP}
+		}
+	}
+	return []string{N.NetworkTCP}
+}
+
 func NewWithOptions(options Options) (N.Dialer, error) {
 	dialOptions := options.Options
 	var (

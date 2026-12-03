@@ -214,8 +214,12 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	} else {
 		networks = []string{N.NetworkTCP}
 	}
+	detourNetwork := N.NetworkTCP
+	if options.QUIC {
+		detourNetwork = N.NetworkUDP
+	}
 	return &Outbound{
-		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeNaive, tag, networks, options.DialerOptions),
+		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeNaive, tag, networks, options.DialerOptions, detourNetwork),
 		ctx:       ctx,
 		logger:    logger,
 		client:    client,

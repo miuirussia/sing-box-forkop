@@ -71,10 +71,18 @@ type clientState struct {
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.OpenVPNClientEndpointOptions) (adapter.Endpoint, error) {
+	_, remotes := buildClientRemoteOptions(options)
+	var detourNetworks []string
+	for _, remote := range remotes {
+		network := N.NetworkName(remote.Protocol)
+		if !slices.Contains(detourNetworks, network) {
+			detourNetworks = append(detourNetworks, network)
+		}
+	}
 	loopContext, cancelLoop := context.WithCancel(ctx)
 	clientEndpoint := &ClientEndpoint{
 		endpointBase: endpointBase{
-			Adapter: endpoint.NewAdapterWithDialerOptions(C.TypeOpenVPNClient, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
+			Adapter: endpoint.NewAdapterWithDialerOptions(C.TypeOpenVPNClient, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions, detourNetworks...),
 			router:  router,
 			logger:  logger,
 		},

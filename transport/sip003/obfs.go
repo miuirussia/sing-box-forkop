@@ -60,3 +60,5 @@ func (o *ObfsLocal) DialContext(ctx context.Context) (net.Conn, error) {
 		return obfs.NewTLSObfs(conn, o.host), nil
 	}
 }
+
+func (o *ObfsLocal) CarrierNetworks() []string { return []string{N.NetworkTCP} }

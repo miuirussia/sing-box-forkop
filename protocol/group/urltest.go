@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"net"
@@ -59,6 +60,7 @@ type URLTest struct {
 	tolerance                    uint16
 	idleTimeout                  time.Duration
 	group                        *URLTestGroup
+	initialized                  atomic.Bool
 	checkAccess                  sync.Mutex
 	interruptExternalConnections bool
 	access                       sync.RWMutex
@@ -135,6 +137,7 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		scope.Add(s.Close)
 		return s.start()
 	case adapter.StartStateStarted:
+		s.initialized.Store(true)
 		s.group.PostStart()
 	}
 	return nil
@@ -193,6 +196,7 @@ func (s *URLTest) start() (err error) {
 	if s.udpProbe != nil {
 		group.setUDPProbe(s.udpProbe)
 	}
+	group.tag = s.Tag()
 	s.group = group
 	if len(s.providerTags) > 0 {
 		return s.onProviderUpdated(s.providerTags[0])
@@ -201,6 +205,10 @@ func (s *URLTest) start() (err error) {
 }
 
 func (s *URLTest) Close() error {
+	s.initialized.Store(false)
+	if s.group != nil {
+		s.group.cleanupEpoch.closed.Store(true)
+	}
 	s.access.Lock()
 	if s.cancel != nil {
 		s.cancel()
@@ -360,8 +368,18 @@ func openURLTestConnection[T io.Closer](ctx context.Context, urlTest *URLTest, n
 			localHistory = group.history.LoadURLTestHistory(failedTag)
 			sharedHistory = group.sharedHistory.LoadURLTestHistory(failedTag)
 		}
+		var fallbackProbes []udpProbeSnapshot
+		if probeUDP {
+			if path := realOutbound(selection.outbound, network); path != nil && path.Type() == C.TypeFallback {
+				// The fallback's probe belongs to the whole destination-dependent
+				// path, in addition to any concrete exits its failed attempts report.
+				fallbackProbes = dialHistory.snapshotProbes(path.Tag(), singleProbe[:0])
+			}
+		}
+		dialStarted := time.Now()
 		conn, err := open(dialContext, selection.outbound)
-		failedProbes := dialHistory.failedProbes
+		dialDuration := time.Since(dialStarted)
+		failedProbes := append(dialHistory.failedProbes, fallbackProbes...)
 		dialHistory.failedProbes = nil
 		// Apply the dial result while the selection is still protected by the
 		// read lock.
@@ -373,9 +391,14 @@ func openURLTestConnection[T io.Closer](ctx context.Context, urlTest *URLTest, n
 		if selection.selected != selected || selection.generation != generation {
 			group.access.RUnlock()
 			if err == nil {
-				conn.Close()
+				go conn.Close()
 			}
 			continue
+		}
+		if err == nil && ctx.Err() != nil {
+			group.access.RUnlock()
+			go conn.Close()
+			return zero, ctx.Err()
 		}
 		if err == nil {
 			conn = track(group.connectionsForNetwork(network), conn, isExternal)
@@ -383,13 +406,19 @@ func openURLTestConnection[T io.Closer](ctx context.Context, urlTest *URLTest, n
 			group.access.RUnlock()
 			return conn, nil
 		}
-		if !probeUDP && ctx.Err() == nil {
+		failed := ctx.Err() == nil && countableDialFailure(selection.outbound, err)
+		if !probeUDP && failed {
 			group.history.DeleteURLTestHistoryIfCurrent(failedTag, localHistory)
 			group.sharedHistory.DeleteURLTestHistoryIfCurrent(failedTag, sharedHistory)
 		}
 		dialHistory.reportFailures(ctx, failedProbes)
-		group.dialFailed(ctx, selection.outbound, err)
 		group.access.RUnlock()
+		if failed {
+			// Removing a failed measurement must also reconsider the selection.
+			// Slow failures may never reach the burst-failure threshold.
+			group.dialFailed(ctx, selection.outbound, err, dialDuration, network)
+			group.updateSelectionWithInterrupt(network == N.NetworkTCP, network == N.NetworkUDP, nil, true)
+		}
 		return zero, memberError(selection.outbound, err)
 	}
 }
@@ -477,6 +506,10 @@ func openGroupMember[T io.Closer](ctx context.Context, network string, member ad
 
 func (s *URLTest) onProviderUpdated(tag string) error {
 	s.access.Lock()
+	if s.group.ctx.Err() != nil {
+		s.access.Unlock()
+		return nil
+	}
 	_, loaded := s.providers[tag]
 	if !loaded {
 		s.access.Unlock()
@@ -522,6 +555,13 @@ func (s *URLTest) onProviderUpdated(tag string) error {
 		s.logger.Warn("urltest has no members, connections will fail until a member appears")
 	}
 	s.tags = tags
+	changedMembers := changedRecoveryMembers(s.group.snapshotOutbounds(), outbounds)
+	s.group.recoveryCheck.refresh(s.group.ctx, s.group.checkRecovery, s.group.hasUsableOutbound, func(scope *recoveryScope) *recoveryScope {
+		if !scope.matches(s.outbound, changedMembers, false) {
+			return nil
+		}
+		return s.group.resolveRecoveryMembers(scope, outbounds)
+	})
 	s.group.access.Lock()
 	previousMembers := make(map[string]adapter.Outbound, len(s.group.outbounds))
 	for _, detour := range s.group.outbounds {
@@ -534,12 +574,39 @@ func (s *URLTest) onProviderUpdated(tag string) error {
 		}
 	}
 	s.group.outbounds = outbounds
+	for path := range s.group.probeEpochs {
+		if _, loaded := s.outbound.Outbound(path.tag); !loaded {
+			delete(s.group.probeEpochs, path)
+		}
+	}
+	previousTCP, previousUDP := s.group.selectedOutboundTCP, s.group.selectedOutboundUDP
 	if s.group.selectedOutboundTCP != nil {
 		s.group.selectedOutboundTCP = outboundByTag(outbounds, s.group.selectedOutboundTCP.Tag(), N.NetworkTCP)
 	}
 	if s.group.selectedOutboundUDP != nil {
 		s.group.selectedOutboundUDP = outboundByTag(outbounds, s.group.selectedOutboundUDP.Tag(), N.NetworkUDP)
 	}
+	if s.group.selectedOutboundTCP == nil {
+		s.group.initialTCPReady = false
+	}
+	if s.group.selectedOutboundUDP == nil {
+		s.group.initialUDPReady = false
+	}
+	tcpChanged := previousTCP != s.group.selectedOutboundTCP
+	udpChanged := previousUDP != s.group.selectedOutboundUDP
+	if tcpChanged {
+		s.group.tcpSwitchGeneration++
+	}
+	if udpChanged {
+		s.group.udpSwitchGeneration++
+	}
+	previous, previousUDPConnections := s.group.rotateInterruptGroupsLocked(tcpChanged, udpChanged)
+	stamp := s.group.cleanupEpoch.snapshot()
+	previousNetworks := []string{N.NetworkTCP}
+	if s.group.udpInterruptGroup == nil {
+		previousNetworks = append(previousNetworks, N.NetworkUDP)
+	}
+	s.group.notifyHistoryChangedLocked()
 	if s.group.ticker != nil {
 		s.group.ticker.Reset(s.group.interval)
 	}
@@ -550,11 +617,18 @@ func (s *URLTest) onProviderUpdated(tag string) error {
 	}
 	s.cancel = cancel
 	s.access.Unlock()
+	cleanup := s.group.notifyDetourChanged(tcpChanged, udpChanged)
+	finishInterrupt := s.group.retirePreviousConnections(previous, previousUDPConnections, stamp, cleanup, previousNetworks)
 	go s.group.CheckOutbounds(ctx, true)
+	if finishInterrupt != nil {
+		go finishInterrupt()
+	}
 	return nil
 }
 
 type URLTestGroup struct {
+	cleanupEpoch                 detourCleanupEpoch
+	tag                          string
 	ctx                          context.Context
 	cancel                       context.CancelFunc
 	outbound                     adapter.OutboundManager
@@ -576,6 +650,8 @@ type URLTestGroup struct {
 	probeOutbounds               map[string]adapter.Outbound
 	sharedHistory                *urltest.HistoryStorage
 	coordinator                  *urltest.Coordinator
+	probeGeneration              uint64
+	probeEpochs                  map[detourPath]uint64
 	checkingTCP                  atomic.Bool
 	checkingUDP                  atomic.Bool
 	refreshingUDP                atomic.Bool
@@ -599,7 +675,7 @@ type URLTestGroup struct {
 	lastActive                   common.TypedValue[time.Time]
 	failureAccess                sync.Mutex
 	failures                     dialFailures
-	failureCheck                 atomic.Bool
+	recoveryCheck
 }
 
 type udpProbeChecks struct {
@@ -645,6 +721,7 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		historyChanged:               make(chan struct{}),
 		pause:                        service.FromContext[pause.Manager](ctx),
 		interruptGroup:               interrupt.NewGroup(),
+		udpInterruptGroup:            interrupt.NewGroup(),
 		interruptExternalConnections: interruptExternalConnections,
 	}, nil
 }
@@ -653,7 +730,6 @@ func (g *URLTestGroup) setUDPProbe(probe *urltest.UDPProbe) {
 	g.udpProbe = probe
 	g.udpHistory = urltest.NewHistoryStorageWithSmoothing()
 	g.udpChecks = make(map[string]*udpProbeChecks)
-	g.udpInterruptGroup = interrupt.NewGroup()
 }
 
 // connectionsForNetwork requires g.access to be held.
@@ -752,18 +828,33 @@ func (g *URLTestGroup) selectForDial(ctx context.Context, network string) (urlTe
 			return urlTestDialSelection{}, E.New("missing supported outbound")
 		}
 		if tested || (*ready && !requiresUDPProbe) {
-			udpChanged := requiresUDPProbe && *selected != nil && (*selected).Tag() != outbound.Tag()
+			wasReady := *ready
+			changed := *selected != nil && *selected != outbound
 			*selected, *ready = outbound, true
 			var previous *interrupt.Group
-			if udpChanged {
-				g.udpSwitchGeneration++
-				previous = g.udpInterruptGroup
-				g.udpInterruptGroup = interrupt.NewGroup()
+			if changed {
+				*generation++
+				g.cleanupEpoch.advance(network == N.NetworkTCP, network == N.NetworkUDP)
+				if network == N.NetworkUDP && g.udpInterruptGroup != nil {
+					previous = g.udpInterruptGroup
+					g.udpInterruptGroup = interrupt.NewGroup()
+				} else {
+					previous = g.interruptGroup
+					g.interruptGroup = interrupt.NewGroup()
+				}
 			}
 			picked := selection(outbound)
+			if !wasReady && !changed {
+				g.cleanupEpoch.advance(network == N.NetworkTCP, network == N.NetworkUDP)
+			}
+			stamp := g.cleanupEpoch.snapshot()
 			g.access.Unlock()
+			var cleanup detourCleanup
+			if changed || !wasReady {
+				cleanup = g.notifyDetourChanged(network == N.NetworkTCP, network == N.NetworkUDP)
+			}
 			if previous != nil {
-				previous.Interrupt(g.interruptExternalConnections)
+				previous.Interrupt(g.interruptExternalConnections, stamp.after(cleanup, g.ctx))
 			}
 			return picked, nil
 		}
@@ -827,20 +918,20 @@ func (g *URLTestGroup) dialSucceeded() {
 
 // dialFailed checks the members at once when failed dials call for it, instead of leaving the
 // group on a dead member until the next periodic check; one such check runs at a time.
-func (g *URLTestGroup) dialFailed(ctx context.Context, detour adapter.Outbound, err error) {
+func (g *URLTestGroup) dialFailed(ctx context.Context, detour adapter.Outbound, err error, duration time.Duration, network string) {
 	if ctx.Err() != nil || !countableDialFailure(detour, err) {
 		return
 	}
 	g.failureAccess.Lock()
 	check := g.failures.add(time.Now(), err)
 	g.failureAccess.Unlock()
-	if !check || !g.failureCheck.CompareAndSwap(false, true) {
-		return
+	var timeout net.Error
+	// Slow sequential dials cannot accumulate a burst within the failure window.
+	if check || duration >= dialFailureWindow/maxDialFailures || errors.As(err, &timeout) && timeout.Timeout() {
+		g.recoveryCheck.request(g.ctx, false, &recoveryScope{
+			tcp: make(map[string]bool), udp: make(map[string]bool), dialNetworks: map[string]bool{network: true},
+		}, g.checkRecovery, g.hasUsableOutbound)
 	}
-	go func() {
-		defer g.failureCheck.Store(false)
-		g.CheckOutbounds(g.ctx, true)
-	}()
 }
 
 func (g *URLTestGroup) PostStart() {
@@ -869,6 +960,8 @@ func (g *URLTestGroup) Touch() {
 
 func (g *URLTestGroup) Close() error {
 	g.cancel()
+	g.cleanupEpoch.closed.Store(true)
+	g.recoveryCheck.close()
 	g.access.Lock()
 	defer g.access.Unlock()
 	if g.ticker == nil {
@@ -997,11 +1090,15 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker) {
 }
 
 func (g *URLTestGroup) CheckOutbounds(ctx context.Context, force bool) {
+	g.checkOutbounds(ctx, force, false)
+}
+
+func (g *URLTestGroup) checkOutbounds(ctx context.Context, force, asyncInterrupt bool) {
 	var udp sync.WaitGroup
 	if g.udpProbe != nil {
-		udp.Go(func() { g.checkUDPOutbounds(ctx, force) })
+		udp.Go(func() { g.checkUDPOutboundsWithInterrupt(ctx, force, asyncInterrupt) })
 	}
-	g.checkHTTPOutbounds(ctx, force)
+	g.checkHTTPOutboundsWithInterrupt(ctx, force, asyncInterrupt)
 	udp.Wait()
 }
 
@@ -1030,6 +1127,14 @@ func (g *URLTestGroup) snapshotOutbounds() []adapter.Outbound {
 }
 
 func (g *URLTestGroup) checkHTTPOutbounds(ctx context.Context, force bool) map[string]uint16 {
+	return g.checkHTTPOutboundsWithInterrupt(ctx, force, false)
+}
+
+func (g *URLTestGroup) checkHTTPOutboundsWithInterrupt(ctx context.Context, force, asyncInterrupt bool) map[string]uint16 {
+	return g.checkHTTPOutboundsScoped(ctx, force, asyncInterrupt, nil)
+}
+
+func (g *URLTestGroup) checkHTTPOutboundsScoped(ctx context.Context, force, asyncInterrupt bool, only map[string]bool) map[string]uint16 {
 	result := make(map[string]uint16)
 	if !force {
 		if !g.checkingTCP.CompareAndSwap(false, true) {
@@ -1044,7 +1149,19 @@ func (g *URLTestGroup) checkHTTPOutbounds(ctx context.Context, force bool) map[s
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](g.probeConcurrency))
 	checked := make(map[string]bool)
 	sweep := &urlTestSweep{outbounds: g.snapshotOutbounds()}
-	for _, detour := range sweep.outbounds {
+	g.access.RLock()
+	generation, coordinator := g.probeGeneration, g.coordinator
+	g.access.RUnlock()
+	members := sweep.outbounds
+	if only != nil {
+		members = nil
+		for tag := range only {
+			if p, loaded := g.outbound.Outbound(tag); loaded {
+				members = append(members, p)
+			}
+		}
+	}
+	for _, detour := range members {
 		tag := detour.Tag()
 		exit := realOutbound(detour, N.NetworkTCP)
 		if _, nested := detour.(adapter.OutboundGroup); nested {
@@ -1071,13 +1188,16 @@ func (g *URLTestGroup) checkHTTPOutbounds(ctx context.Context, force bool) map[s
 		if !loaded {
 			continue
 		}
+		g.access.RLock()
+		epoch := g.probeEpochs[detourPath{realTag, N.NetworkTCP}]
+		g.access.RUnlock()
 		b.Go(realTag, func() (any, error) {
 			g.history.BeginProbe(realTag)
 			defer g.history.EndProbe(realTag)
 			g.sharedHistory.BeginProbe(realTag)
 			defer g.sharedHistory.EndProbe(realTag)
 
-			t, at, err := g.coordinator.CheckOutbound(ctx, g.link, g.expectedStatus, realTag, p, g.probeTimeout, maxAge)
+			t, at, err := coordinator.CheckOutbound(ctx, g.link, g.expectedStatus, realTag, p, g.probeTimeout, maxAge)
 			if err != nil && ctx.Err() != nil {
 				// Running out of the caller's time says nothing about the member,
 				// so its history stays.
@@ -1089,7 +1209,15 @@ func (g *URLTestGroup) checkHTTPOutbounds(ctx context.Context, force bool) map[s
 				g.logger.Debug("outbound ", tag, " available: ", t, "ms")
 			}
 			g.access.Lock()
-			defer g.access.Unlock()
+			defer func() {
+				g.access.Unlock()
+				if only != nil && ctx.Err() == nil && g.ctx.Err() == nil {
+					g.updateSelectionWithInterrupt(true, g.udpProbe == nil, nil, true)
+				}
+			}()
+			if epoch != g.probeEpochs[detourPath{realTag, N.NetworkTCP}] {
+				return nil, nil
+			}
 			// The result belongs to the outbound that was actually tested.
 			if current, loaded := g.outbound.Outbound(realTag); !loaded || (reflect.ValueOf(p).Comparable() && current != p) {
 				return nil, nil
@@ -1109,16 +1237,27 @@ func (g *URLTestGroup) checkHTTPOutbounds(ctx context.Context, force bool) map[s
 		})
 	}
 	b.Wait()
+	g.access.RLock()
+	current := generation == g.probeGeneration
+	g.access.RUnlock()
 	if g.ctx.Err() == nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !current || only != nil {
 			sweep = nil
 		}
-		g.updateSelection(true, g.udpProbe == nil, sweep)
+		g.updateSelectionWithInterrupt(true, g.udpProbe == nil, sweep, asyncInterrupt)
 	}
 	return result
 }
 
 func (g *URLTestGroup) checkUDPOutbounds(ctx context.Context, force bool) {
+	g.checkUDPOutboundsWithInterrupt(ctx, force, false)
+}
+
+func (g *URLTestGroup) checkUDPOutboundsWithInterrupt(ctx context.Context, force, asyncInterrupt bool) {
+	g.checkUDPOutboundsScoped(ctx, force, asyncInterrupt, nil)
+}
+
+func (g *URLTestGroup) checkUDPOutboundsScoped(ctx context.Context, force, asyncInterrupt bool, only map[string]bool) {
 	if !force {
 		if !g.checkingUDP.CompareAndSwap(false, true) {
 			return
@@ -1129,7 +1268,16 @@ func (g *URLTestGroup) checkUDPOutbounds(ctx context.Context, force bool) {
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](g.probeConcurrency))
 	checked := make(map[string]bool)
 	sweep := &urlTestSweep{outbounds: g.snapshotOutbounds()}
-	for _, detour := range sweep.outbounds {
+	members := sweep.outbounds
+	if only != nil {
+		members = nil
+		for tag := range only {
+			if p, loaded := g.outbound.Outbound(tag); loaded {
+				members = append(members, p)
+			}
+		}
+	}
+	for _, detour := range members {
 		if !common.Contains(detour.Network(), N.NetworkUDP) {
 			continue
 		}
@@ -1158,16 +1306,19 @@ func (g *URLTestGroup) checkUDPOutbounds(ctx context.Context, force bool) {
 			}
 			b.Go(tag, func() (any, error) {
 				g.checkUDP(ctx, tag, outbound)
+				if only != nil && ctx.Err() == nil && g.ctx.Err() == nil {
+					g.updateSelectionWithInterrupt(false, true, nil, true)
+				}
 				return nil, nil
 			})
 		}
 	}
 	b.Wait()
 	if g.ctx.Err() == nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || only != nil {
 			sweep = nil
 		}
-		g.updateSelection(false, true, sweep)
+		g.updateSelectionWithInterrupt(false, true, sweep, asyncInterrupt)
 	}
 }
 
@@ -1176,6 +1327,7 @@ func (g *URLTestGroup) checkUDP(ctx context.Context, tag string, detour adapter.
 		return
 	}
 	g.access.Lock()
+	generation, coordinator := g.probeEpochs[detourPath{tag, N.NetworkUDP}], g.coordinator
 	checks := g.udpChecks[tag]
 	if checks == nil {
 		checks = new(udpProbeChecks)
@@ -1186,7 +1338,7 @@ func (g *URLTestGroup) checkUDP(ctx context.Context, tag string, detour adapter.
 	sequence := checks.started
 	g.access.Unlock()
 
-	delay, at, err := g.coordinator.CheckUDP(ctx, g.udpProbe, tag, detour, g.probeTimeout)
+	delay, at, err := coordinator.CheckUDP(ctx, g.udpProbe, tag, detour, g.probeTimeout)
 	g.access.Lock()
 	defer g.access.Unlock()
 	checks.active--
@@ -1194,7 +1346,7 @@ func (g *URLTestGroup) checkUDP(ctx context.Context, tag string, detour adapter.
 		delete(g.udpChecks, tag)
 	}
 	// A forced check can finish before an already running scheduled check.
-	if ctx.Err() != nil || sequence < checks.applied {
+	if ctx.Err() != nil || sequence < checks.applied || generation != g.probeEpochs[detourPath{tag, N.NetworkUDP}] {
 		return
 	}
 	if current, loaded := g.outbound.Outbound(tag); !loaded || (reflect.ValueOf(detour).Comparable() && current != detour) {
@@ -1319,21 +1471,27 @@ func (g *URLTestGroup) performUpdateCheck() {
 }
 
 func (g *URLTestGroup) updateSelection(tcp, udp bool, sweep *urlTestSweep) {
+	g.updateSelectionWithInterrupt(tcp, udp, sweep, false)
+}
+
+func (g *URLTestGroup) updateSelectionWithInterrupt(tcp, udp bool, sweep *urlTestSweep, asyncInterrupt bool) {
 	g.access.Lock()
 	var (
 		tcpChanged bool
 		udpChanged bool
 		selected   bool
+		tcpReady   = g.initialTCPReady
+		udpReady   = g.initialUDPReady
 	)
 	if tcp {
 		outbound, exists, completeSweep := g.selectOutbound(N.NetworkTCP, true, sweep)
 		g.initialTCPSweepDone = g.initialTCPSweepDone || (completeSweep && exists)
 		if outbound != nil && (g.selectedOutboundTCP == nil || (exists && outbound != g.selectedOutboundTCP)) {
-			tcpChanged = g.selectedOutboundTCP != nil && g.selectedOutboundTCP.Tag() != outbound.Tag()
+			tcpChanged = g.selectedOutboundTCP != nil && g.selectedOutboundTCP != outbound
 			g.selectedOutboundTCP = outbound
-			g.initialTCPReady = g.initialTCPReady || exists
 			selected = true
 		}
+		g.initialTCPReady = g.initialTCPReady || exists
 	}
 	if udp {
 		outbound, exists, completeSweep := g.selectOutbound(N.NetworkUDP, true, sweep)
@@ -1343,11 +1501,11 @@ func (g *URLTestGroup) updateSelection(tcp, udp bool, sweep *urlTestSweep) {
 			g.selectedOutboundUDP = nil
 			g.initialUDPReady = false
 		} else if outbound != nil && (g.selectedOutboundUDP == nil || (exists && outbound != g.selectedOutboundUDP)) {
-			udpChanged = g.selectedOutboundUDP != nil && g.selectedOutboundUDP.Tag() != outbound.Tag()
+			udpChanged = g.selectedOutboundUDP != nil && g.selectedOutboundUDP != outbound
 			g.selectedOutboundUDP = outbound
-			g.initialUDPReady = g.initialUDPReady || exists
 			selected = true
 		}
+		g.initialUDPReady = g.initialUDPReady || exists
 	}
 	// Track switches per network even when both networks share an interrupt group.
 	if tcpChanged {
@@ -1358,25 +1516,69 @@ func (g *URLTestGroup) updateSelection(tcp, udp bool, sweep *urlTestSweep) {
 	}
 	// Publish the new connection groups with the selection. Closing old
 	// connections can block, so interrupt them after releasing the lock.
-	var previous, previousUDP *interrupt.Group
-	if tcpChanged || (udpChanged && g.udpInterruptGroup == nil) {
+	previous, previousUDP := g.rotateInterruptGroupsLocked(tcpChanged, udpChanged)
+	tcpBecameReady, udpBecameReady := !tcpReady && g.initialTCPReady, !udpReady && g.initialUDPReady
+	g.cleanupEpoch.advance(tcpBecameReady && !tcpChanged, udpBecameReady && !udpChanged)
+	stamp := g.cleanupEpoch.snapshot()
+	previousNetworks := []string{N.NetworkTCP}
+	if g.udpInterruptGroup == nil {
+		previousNetworks = append(previousNetworks, N.NetworkUDP)
+	}
+	g.access.Unlock()
+	cleanup := g.notifyDetourChanged(tcpChanged || tcpBecameReady, udpChanged || udpBecameReady)
+	finishInterrupt := g.retirePreviousConnections(previous, previousUDP, stamp, cleanup, previousNetworks)
+	finishUpdate := func() {
+		if finishInterrupt != nil {
+			finishInterrupt()
+		}
+		if selected {
+			g.history.NotifyUpdated()
+		}
+	}
+	if asyncInterrupt && finishInterrupt != nil {
+		go finishUpdate()
+	} else {
+		finishUpdate()
+	}
+}
+
+func (g *URLTestGroup) retirePreviousConnections(tcp, udp *interrupt.Group, stamp detourCleanupStamp, cleanup detourCleanup, tcpNetworks []string) func() {
+	var closeTCP, closeUDP func()
+	if tcp != nil {
+		closeTCP = tcp.InterruptDeferred(g.interruptExternalConnections, stamp.after(cleanup, g.ctx, tcpNetworks...))
+	}
+	if udp != nil {
+		closeUDP = udp.InterruptDeferred(g.interruptExternalConnections, stamp.after(cleanup, g.ctx, N.NetworkUDP))
+	}
+	if closeTCP == nil {
+		return closeUDP
+	}
+	if closeUDP == nil {
+		return closeTCP
+	}
+	// Retire both batches before any physical Close starts. Clean them up
+	// independently so a slow TCP Close cannot delay UDP I/O wakeups or readiness.
+	return func() {
+		var pending sync.WaitGroup
+		pending.Go(closeTCP)
+		closeUDP()
+		pending.Wait()
+	}
+}
+
+// rotateInterruptGroupsLocked publishes connection groups for a new selection.
+// The caller closes the returned groups after unlocking and notifying dependents.
+func (g *URLTestGroup) rotateInterruptGroupsLocked(tcp, udp bool) (previous, previousUDP *interrupt.Group) {
+	g.cleanupEpoch.advance(tcp, udp)
+	if tcp || (udp && g.udpInterruptGroup == nil) {
 		previous = g.interruptGroup
 		g.interruptGroup = interrupt.NewGroup()
 	}
-	if udpChanged && g.udpInterruptGroup != nil {
+	if udp && g.udpInterruptGroup != nil {
 		previousUDP = g.udpInterruptGroup
 		g.udpInterruptGroup = interrupt.NewGroup()
 	}
-	g.access.Unlock()
-	if previous != nil {
-		previous.Interrupt(g.interruptExternalConnections)
-	}
-	if previousUDP != nil {
-		previousUDP.Interrupt(g.interruptExternalConnections)
-	}
-	if selected {
-		g.history.NotifyUpdated()
-	}
+	return
 }
 
 func outboundByTag(outbounds []adapter.Outbound, tag string, network string) adapter.Outbound {

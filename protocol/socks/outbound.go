@@ -35,6 +35,14 @@ type Outbound struct {
 	uotClient *uot.Client
 }
 
+func (h *Outbound) DetourNetworks(_ string, network string) []string {
+	if network == N.NetworkTCP || h.uotClient != nil {
+		return []string{N.NetworkTCP}
+	}
+	// SOCKS5 UDP uses both a TCP control connection and the UDP relay.
+	return []string{N.NetworkTCP, N.NetworkUDP}
+}
+
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SOCKSOutboundOptions) (adapter.Outbound, error) {
 	var version socks.Version
 	var err error

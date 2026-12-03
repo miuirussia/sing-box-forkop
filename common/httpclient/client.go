@@ -45,6 +45,7 @@ func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, 
 			host:            host,
 			tag:             tag,
 			detour:          options.Detour,
+			detourNetworks:  transportNetworks(options),
 			defaultOutbound: options.DefaultOutbound,
 			factory: func() (innerTransport, error) {
 				return newAppleTransport(ctx, logger, rawDialer, options)
@@ -77,6 +78,7 @@ func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, 
 		host:            host,
 		tag:             tag,
 		detour:          options.Detour,
+		detourNetworks:  transportNetworks(options),
 		defaultOutbound: options.DefaultOutbound,
 		factory: func() (innerTransport, error) {
 			return newTransport(rawDialer, baseTLSConfig, options)
@@ -130,4 +132,14 @@ func newTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, options option.H
 		return nil, err
 	}
 	return transport, nil
+}
+
+func transportNetworks(options option.HTTPClientOptions) []string {
+	if options.Version != 3 {
+		return []string{N.NetworkTCP}
+	}
+	if options.DisableVersionFallback {
+		return []string{N.NetworkUDP}
+	}
+	return []string{N.NetworkUDP, N.NetworkTCP}
 }

@@ -114,6 +114,13 @@ func (s *HistoryStorage) EndProbe(tag string) {
 	}
 }
 
+// ProbeActive includes measurements that have not yet published their result.
+func (s *HistoryStorage) ProbeActive(tag string) bool {
+	s.access.RLock()
+	defer s.access.RUnlock()
+	return s.activeProbes[tag].count > 0
+}
+
 // DeleteURLTestHistoryAt applies a failed probe unless a newer delay is stored.
 func (s *HistoryStorage) DeleteURLTestHistoryAt(tag string, at time.Time) {
 	s.access.Lock()

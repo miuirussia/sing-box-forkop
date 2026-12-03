@@ -97,11 +97,15 @@ func newV2RayPlugin(ctx context.Context, pluginOpts Args, router adapter.Router,
 		return nil, err
 	}
 
+	var plugin Plugin = transport
 	if mux > 0 {
-		return &v2rayMuxWrapper{transport}, nil
+		plugin = &v2rayMuxWrapper{transport}
 	}
-
-	return transport, nil
+	network := N.NetworkTCP
+	if mode == "quic" {
+		network = N.NetworkUDP
+	}
+	return &v2rayPlugin{Plugin: plugin, network: network}, nil
 }
 
 var _ Plugin = (*v2rayMuxWrapper)(nil)
@@ -117,3 +121,11 @@ func (w *v2rayMuxWrapper) DialContext(ctx context.Context) (net.Conn, error) {
 	}
 	return vmess.NewMuxConnWrapper(conn, vmess.MuxDestination), nil
 }
+
+// v2ray-plugin may carry the Shadowsocks stream over WebSocket or QUIC.
+type v2rayPlugin struct {
+	Plugin
+	network string
+}
+
+func (p *v2rayPlugin) CarrierNetworks() []string { return []string{p.network} }

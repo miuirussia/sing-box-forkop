@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"reflect"
 	"regexp"
 	"slices"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/batch"
+	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -59,17 +61,23 @@ type fallbackCandidate struct {
 }
 
 type fallbackHealth struct {
-	outbound adapter.Outbound
-	checked  bool
-	alive    bool
-	failures dialFailures
+	outbound    adapter.Outbound
+	checked     bool
+	alive       bool
+	invalidated bool
+	generation  uint64
+	at          time.Time
+	failures    dialFailures
 }
 
 type fallbackCheckResult struct {
-	candidate fallbackCandidate
-	delay     uint16
-	at        time.Time
-	err       error
+	generation uint64
+	tag        string
+	exit       adapter.Outbound
+	candidate  fallbackCandidate
+	delay      uint16
+	at         time.Time
+	err        error
 }
 
 type FallbackGroup struct {
@@ -77,6 +85,9 @@ type FallbackGroup struct {
 }
 
 type Fallback struct {
+	initialized  atomic.Bool
+	cleanupEpoch detourCleanupEpoch
+	recoveryCheck
 	outbound.Adapter
 	ctx                          context.Context
 	outbound                     adapter.OutboundManager
@@ -99,6 +110,7 @@ type Fallback struct {
 	idleTimeout                  time.Duration
 	interruptExternalConnections bool
 	interruptGroup               *interrupt.Group
+	switchGeneration             [2]uint64
 	lastActive                   time.Time
 	access                       sync.RWMutex
 	rebuildAccess                sync.Mutex
@@ -171,9 +183,11 @@ func NewFallback(ctx context.Context, router adapter.Router, logger log.ContextL
 	if coordinator == nil {
 		coordinator = urltest.NewCoordinator()
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	return &Fallback{
 		Adapter:                      outbound.NewAdapter(C.TypeFallback, tag, []string{N.NetworkTCP, N.NetworkUDP}, dependencies),
 		ctx:                          ctx,
+		cancel:                       cancel,
 		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
 		provider:                     service.FromContext[adapter.ProviderManager](ctx),
 		logger:                       logger,
@@ -201,6 +215,8 @@ func (s *Fallback) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		return s.start()
 	case adapter.StartStatePostStart:
 		s.postStart()
+	case adapter.StartStateStarted:
+		s.initialized.Store(true)
 	}
 	return nil
 }
@@ -256,15 +272,16 @@ func (s *Fallback) start() (err error) {
 }
 
 func (s *Fallback) postStart() {
-	healthContext, cancel := context.WithCancel(s.ctx)
-	s.cancel = cancel
-	go s.loopCheck(healthContext)
+	go s.loopCheck(s.ctx)
 }
 
 func (s *Fallback) Close() error {
+	s.initialized.Store(false)
+	s.cleanupEpoch.closed.Store(true)
 	if s.cancel != nil {
 		s.cancel()
 	}
+	s.recoveryCheck.close()
 	unregisterProviderCallbacks(s.providerCallbacks)
 	s.providerCallbacks = nil
 	return nil
@@ -281,7 +298,15 @@ func (s *Fallback) Selected(network string) adapter.Outbound {
 }
 
 func (s *Fallback) AttachConnection(closer io.Closer) func() {
-	return s.interruptGroup.Add(closer, true)
+	return s.AttachConnectionForNetwork(N.NetworkTCP, closer)
+}
+
+func (s *Fallback) AttachConnectionForNetwork(network string, closer io.Closer) func() {
+	// The router attaches the incoming side before dialing. Only the outgoing
+	// connection can identify a retired member, including destination backups.
+	s.access.RLock()
+	defer s.access.RUnlock()
+	return s.interruptGroup.Add(&fallbackAttachedConnection{Closer: closer, network: N.NetworkName(network), generation: s.switchGeneration[networkIndex(network)]}, true)
 }
 
 func (s *Fallback) DialsMembers() {}
@@ -364,8 +389,19 @@ func (s *Fallback) rebuildCandidates() error {
 		}
 	}
 
+	s.access.RLock()
+	previousMembers := common.Map(s.candidates, func(it fallbackCandidate) adapter.Outbound { return it.outbound })
+	s.access.RUnlock()
+	changedMembers := changedRecoveryMembers(previousMembers, common.Map(candidates, func(it fallbackCandidate) adapter.Outbound { return it.outbound }))
+	s.recoveryCheck.refresh(s.ctx, s.checkRecovery, s.hasUsableOutbound, func(scope *recoveryScope) *recoveryScope {
+		if !scope.matches(s.outbound, changedMembers, true) {
+			return nil
+		}
+		return s.resolveRecoveryMembers(scope, candidates)
+	})
 	s.access.Lock()
 	oldSelected := s.selected
+	previousPaths := s.snapshotPathsLocked()
 	oldHealth := s.health
 	health := make(map[string]fallbackHealth, len(candidates))
 	for _, candidate := range candidates {
@@ -379,8 +415,60 @@ func (s *Fallback) rebuildCandidates() error {
 	s.health = health
 	s.selected = s.selectAvailableLocked()
 	newSelected := s.selected
+	currentPaths := s.snapshotPathsLocked()
+	networks, _ := previousPaths.changes(currentPaths)
+	var reprioritized []string
+	for index, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		before, after := previousPaths[index], currentPaths[index]
+		// A retained preferred member can lose priority without being retired.
+		// Identity replacement still retires only its actual outgoing paths.
+		if len(before) > 0 && len(after) > 0 && before[0].tag != after[0].tag && s.candidateActiveLocked(before[0].fallbackCandidate) {
+			reprioritized = append(reprioritized, network)
+		}
+	}
+	stamp := s.cleanupEpoch.advance(slices.Contains(networks, N.NetworkTCP), slices.Contains(networks, N.NetworkUDP))
+	s.advanceSwitchesLocked(reprioritized)
+	// Attach successful dials under the same lock. A retiring provider cannot
+	// miss a connection that finished while the replacement was being published.
+	selectedReplaced := oldHealth[oldSelected].outbound != s.health[oldSelected].outbound
+	retired := false
+	for tag, state := range oldHealth {
+		if state.outbound != health[tag].outbound {
+			retired = true
+			break
+		}
+	}
+	var cleanup detourCleanup
+	// Notification traverses other groups and must run after releasing access.
 	s.access.Unlock()
-	s.interruptSelection(oldSelected, newSelected)
+	if len(networks) > 0 {
+		cleanup = s.notifyDetourChanged(networks...)
+	}
+	if (retired || len(reprioritized) > 0) && oldSelected != "" {
+		s.access.RLock()
+		s.interruptGroup.InterruptWhereAsync(s.interruptExternalConnections, func(closer io.Closer) bool {
+			switch conn := closer.(type) {
+			case *fallbackTrackedConn:
+				candidate := conn.path.Load()
+				return slices.Contains(reprioritized, conn.network) && conn.generation != s.switchGeneration[networkIndex(conn.network)] || candidate != nil && !s.candidateActiveLocked(*candidate)
+			case *fallbackTrackedPacketConn:
+				return slices.Contains(reprioritized, N.NetworkUDP) && conn.generation != s.switchGeneration[1] || !s.candidateActiveLocked(conn.candidate)
+			case *fallbackAttachedConnection:
+				// Closing the actual retired outgoing side ends its router relay.
+				// This incoming attachment may instead be using an unchanged backup.
+				return false
+			default:
+				// Unclassified internal attachments predate path tracking.
+				return selectedReplaced || len(reprioritized) > 0
+			}
+		}, stamp.after(cleanup, s.ctx, networks...))
+		s.access.RUnlock()
+	}
+
+	if oldSelected != "" && oldSelected != newSelected {
+		s.logger.Info("fallback switched from ", oldSelected, " to ", newSelected)
+	}
+
 	return nil
 }
 
@@ -403,7 +491,7 @@ func (s *Fallback) selectAvailableLocked() string {
 			if s.usableLocked(candidate) {
 				return candidate.tag
 			}
-			if common.Any(s.candidates, s.usableLocked) {
+			if !s.health[candidate.tag].invalidated && common.Any(s.candidates, s.usableLocked) {
 				s.clearFixedLocked()
 			}
 			break
@@ -472,12 +560,16 @@ func (s *Fallback) SelectOutbound(tag string) bool {
 		return true
 	}
 	oldSelected := s.selected
+	previousPaths := s.snapshotPathsLocked()
 	s.fixed = tag
 	s.storeFixed(tag)
 	s.selected = s.selectAvailableLocked()
 	newSelected := s.selected
+	networks, switched := previousPaths.changes(s.snapshotPathsLocked())
+	stamp := s.cleanupEpoch.advance(slices.Contains(networks, N.NetworkTCP), slices.Contains(networks, N.NetworkUDP))
+	s.advanceSwitchesLocked(switched)
 	s.access.Unlock()
-	s.interruptSelection(oldSelected, newSelected)
+	s.interruptSelectionWithCleanup(oldSelected, newSelected, false, stamp, networks, switched)
 	return true
 }
 
@@ -496,6 +588,10 @@ func (s *Fallback) Fixed() string {
 func (s *Fallback) candidatesForNetwork(network string) []fallbackCandidate {
 	s.access.RLock()
 	defer s.access.RUnlock()
+	return s.candidatesForNetworkLocked(network)
+}
+
+func (s *Fallback) candidatesForNetworkLocked(network string) []fallbackCandidate {
 	var (
 		pinned     []fallbackCandidate
 		usable     []fallbackCandidate
@@ -522,9 +618,43 @@ func (s *Fallback) candidatesForNetwork(network string) []fallbackCandidate {
 	return append(candidates, lastResort...)
 }
 
+type fallbackPathState struct {
+	fallbackCandidate
+	ready bool
+}
+
+type fallbackPaths [2][]fallbackPathState
+
+func (s *Fallback) snapshotPathsLocked() (paths fallbackPaths) {
+	for index, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		for _, candidate := range s.candidatesForNetworkLocked(network) {
+			state := s.health[candidate.tag]
+			paths[index] = append(paths[index], fallbackPathState{candidate, state.checked && state.alive})
+		}
+	}
+	return
+}
+
+func (previous fallbackPaths) changes(current fallbackPaths) (networks, switched []string) {
+	for index, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		before, after := previous[index], current[index]
+		if !slices.Equal(before, after) {
+			networks = append(networks, network)
+		}
+		if len(before) > 0 && (len(after) == 0 || before[0].fallbackCandidate != after[0].fallbackCandidate) {
+			switched = append(switched, network)
+		}
+	}
+	return
+}
+
 func (s *Fallback) candidateActive(candidate fallbackCandidate) bool {
 	s.access.RLock()
 	defer s.access.RUnlock()
+	return s.candidateActiveLocked(candidate)
+}
+
+func (s *Fallback) candidateActiveLocked(candidate fallbackCandidate) bool {
 	state, loaded := s.health[candidate.tag]
 	return loaded && state.outbound == candidate.outbound
 }
@@ -541,16 +671,21 @@ func (s *Fallback) touch() {
 
 func (s *Fallback) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	s.touch()
-	candidates := s.candidatesForNetwork(network)
+	s.access.RLock()
+	candidates := s.candidatesForNetworkLocked(network)
+	generation := s.switchGeneration[networkIndex(network)]
+	s.access.RUnlock()
 	connectionContext, closeCancel := context.WithCancel(ctx)
-	conn, candidate, remaining, attempt, err := s.dialCandidates(connectionContext, network, destination, candidates)
+	tracked := &fallbackTrackedConn{network: N.NetworkName(network), generation: generation}
+	conn, candidate, remaining, attempt, err := s.dialCandidates(connectionContext, network, destination, candidates, &tracked.path)
 	if err != nil {
 		closeCancel()
 		return nil, err
 	}
 	if N.NeedHandshakeForWrite(conn) {
 		conn = &fallbackEarlyConn{
-			Conn:        conn,
+			path:        &tracked.path,
+			transport:   conn,
 			fallback:    s,
 			ctx:         withoutUDPDialHistory(connectionContext),
 			network:     network,
@@ -564,16 +699,31 @@ func (s *Fallback) DialContext(ctx context.Context, network string, destination 
 	} else {
 		closeCancel()
 	}
-	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	tracked.Conn = conn
+	s.access.RLock()
+	if err := s.validateDialLocked(ctx, network, generation, candidate); err != nil {
+		s.access.RUnlock()
+		go conn.Close()
+		return nil, err
+	}
+	result := s.interruptGroup.NewConn(tracked, interrupt.IsExternalConnectionFromContext(ctx))
+	s.access.RUnlock()
+	return result, nil
 }
 
 // dialCandidates dials candidates in order and returns the first connection. A
 // connection that still has to complete its handshake comes with its attempt
 // running, any other with its attempt kept.
-func (s *Fallback) dialCandidates(ctx context.Context, network string, destination M.Socksaddr, candidates []fallbackCandidate) (net.Conn, fallbackCandidate, []fallbackCandidate, *fallbackAttempt, error) {
+func (s *Fallback) dialCandidates(ctx context.Context, network string, destination M.Socksaddr, candidates []fallbackCandidate, path *atomic.Pointer[fallbackCandidate]) (net.Conn, fallbackCandidate, []fallbackCandidate, *fallbackAttempt, error) {
 	var lastError error
 	for index, candidate := range candidates {
-		if !s.candidateActive(candidate) {
+		s.access.RLock()
+		active := s.candidateActiveLocked(candidate)
+		if active && path != nil {
+			path.Store(&candidate)
+		}
+		s.access.RUnlock()
+		if !active {
 			continue
 		}
 		attempt := s.newAttempt(ctx, len(candidates)-index)
@@ -654,7 +804,10 @@ func (a *fallbackAttempt) fail(err error) error {
 func (s *Fallback) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	s.touch()
 	var lastError error
-	candidates := s.candidatesForNetwork(N.NetworkUDP)
+	s.access.RLock()
+	candidates := s.candidatesForNetworkLocked(N.NetworkUDP)
+	generation := s.switchGeneration[1]
+	s.access.RUnlock()
 	for index, candidate := range candidates {
 		if !s.candidateActive(candidate) {
 			continue
@@ -664,7 +817,15 @@ func (s *Fallback) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		if err == nil {
 			attempt.keep()
 			s.recordDialSuccess(candidate)
-			return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+			s.access.RLock()
+			if err := s.validateDialLocked(ctx, N.NetworkUDP, generation, candidate); err != nil {
+				s.access.RUnlock()
+				go conn.Close()
+				return nil, err
+			}
+			result := s.interruptGroup.NewPacketConn(&fallbackTrackedPacketConn{NetPacketConn: bufio.NewPacketConn(conn), candidate: candidate, generation: generation}, interrupt.IsExternalConnectionFromContext(ctx))
+			s.access.RUnlock()
+			return result, nil
 		}
 		err = attempt.fail(err)
 		lastError = err
@@ -680,12 +841,70 @@ func (s *Fallback) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	return nil, lastError
 }
 
-func (s *Fallback) interruptSelection(oldSelected string, newSelected string) {
-	if oldSelected == "" || oldSelected == newSelected {
+func networkIndex(network string) int {
+	if N.NetworkName(network) == N.NetworkUDP {
+		return 1
+	}
+	return 0
+}
+
+// Only transitions that interrupt established paths fence in-flight dials.
+// A backup becoming ready must not discard an unchanged preferred carrier.
+func (s *Fallback) advanceSwitchesLocked(networks []string) {
+	for _, network := range networks {
+		s.switchGeneration[networkIndex(network)]++
+	}
+}
+
+func (s *Fallback) validateDialLocked(ctx context.Context, network string, generation uint64, candidate fallbackCandidate) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.cleanupEpoch.closed.Load() || (!interrupt.IsExternalConnectionFromContext(ctx) || s.interruptExternalConnections) && (generation != s.switchGeneration[networkIndex(network)] || !s.candidateActiveLocked(candidate)) {
+		return E.Cause(net.ErrClosed, "fallback path changed during dial")
+	}
+	return nil
+}
+
+func (s *Fallback) notifyDetourChanged(networks ...string) detourCleanup {
+	if s.initialized.Load() && s.ctx.Err() == nil {
+		return notifyDetourChanged(s.outbound, s.Tag(), networks...)
+	}
+	return nil
+}
+
+func (s *Fallback) interruptSelectionWithCleanup(oldSelected, newSelected string, async bool, stamp detourCleanupStamp, networks, switched []string) {
+	if len(networks) == 0 {
 		return
 	}
-	s.logger.Info("fallback switched from ", oldSelected, " to ", newSelected)
-	s.interruptGroup.Interrupt(s.interruptExternalConnections)
+	cleanup := s.notifyDetourChanged(networks...)
+	if oldSelected != "" && oldSelected != newSelected {
+		s.logger.Info("fallback switched from ", oldSelected, " to ", newSelected)
+	}
+	if len(switched) == 0 {
+		return
+	}
+	s.access.RLock()
+	generations := s.switchGeneration
+	s.access.RUnlock()
+	match := func(closer io.Closer) bool {
+		switch conn := closer.(type) {
+		case *fallbackTrackedConn:
+			return slices.Contains(switched, conn.network) && conn.generation < generations[networkIndex(conn.network)]
+		case *fallbackTrackedPacketConn:
+			return slices.Contains(switched, N.NetworkUDP) && conn.generation < generations[1]
+		case *fallbackAttachedConnection:
+			return slices.Contains(switched, conn.network) && conn.generation < generations[networkIndex(conn.network)]
+		default:
+			return true
+		}
+	}
+	onClosed := stamp.after(cleanup, s.ctx, switched...)
+	if async {
+		s.interruptGroup.InterruptWhereAsync(s.interruptExternalConnections, match, onClosed)
+	} else {
+		s.interruptGroup.InterruptWhere(s.interruptExternalConnections, match, onClosed)
+	}
 }
 
 func (s *Fallback) recordDialSuccess(candidate fallbackCandidate) {
@@ -829,49 +1048,90 @@ func (s *Fallback) PerformUpdateCheck() {
 // ago by another group testing the same member with the same URL are reused;
 // pass maxAge 0 to force a fresh test.
 func (s *Fallback) checkCandidates(ctx context.Context, candidates []fallbackCandidate, maxAge time.Duration) (map[string]uint16, error) {
+	return s.checkCandidatesWithCleanup(ctx, candidates, maxAge, false)
+}
+
+func (s *Fallback) checkCandidatesWithCleanup(ctx context.Context, candidates []fallbackCandidate, maxAge time.Duration, async bool) (map[string]uint16, error) {
 	candidates = common.Filter(candidates, func(it fallbackCandidate) bool { return selectedByTest(it.outbound) })
 	resultMap := make(map[string]uint16)
 	results := make([]fallbackCheckResult, len(candidates))
 	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
 	for index, candidate := range candidates {
-		results[index].candidate = candidate
+		s.access.RLock()
+		generation := s.health[candidate.tag].generation
+		s.access.RUnlock()
+		exit := urltest.ProbeOutbound(candidate.outbound)
+		tag := candidate.outbound.Tag()
+		if exit != nil && exit.Tag() != "" {
+			tag = exit.Tag()
+		}
+		results[index] = fallbackCheckResult{candidate: candidate, generation: generation, tag: tag, exit: exit}
 		b.Go(candidate.tag, func() (any, error) {
-			results[index].delay, results[index].at, results[index].err = s.coordinator.Check(ctx, s.link, s.expectedStatus, MemberTag(candidate.outbound), candidate.outbound, s.timeout, maxAge)
+			result := &results[index]
+			s.history.BeginProbe(result.tag)
+			defer s.history.EndProbe(result.tag)
+			result.delay, result.at, result.err = s.coordinator.CheckOutbound(ctx, s.link, s.expectedStatus, result.tag, candidate.outbound, s.timeout, maxAge)
+			if async {
+				s.applyCheckResults(ctx, results[index:index+1], resultMap, true)
+			}
 			return nil, nil
 		})
 	}
 	b.Wait()
+	// A regular sweep judges every candidate before releasing a pin. During
+	// scoped recovery, publish each changed result without waiting for slow peers.
+	if !async {
+		s.applyCheckResults(ctx, results, resultMap, false)
+	}
+	return resultMap, nil
+}
 
+func (s *Fallback) applyCheckResults(ctx context.Context, results []fallbackCheckResult, resultMap map[string]uint16, async bool) {
+	if async && ctx.Err() != nil {
+		return
+	}
 	s.access.Lock()
 	oldSelected := s.selected
+	var previousPaths fallbackPaths
+	var healthChanged bool
 	for _, result := range results {
-		// A failure after the caller's deadline says nothing about the member,
-		// so its health and delay stay as they were.
 		if result.err != nil && ctx.Err() != nil {
 			continue
 		}
 		state, loaded := s.health[result.candidate.tag]
-		if !loaded || state.outbound != result.candidate.outbound {
+		if !loaded || state.outbound != result.candidate.outbound || result.generation != state.generation || result.at.Before(state.at) || result.tag != urltest.ProbeOutbound(result.candidate.outbound).Tag() {
 			continue
 		}
-		state.checked = true
-		state.alive = result.err == nil
+		if result.exit != nil && reflect.ValueOf(result.exit).Comparable() && result.exit != urltest.ProbeOutbound(result.candidate.outbound) {
+			continue
+		}
+		if !healthChanged && (!state.checked || state.alive != (result.err == nil)) {
+			previousPaths = s.snapshotPathsLocked()
+			healthChanged = true
+		}
+		state.checked, state.alive, state.at = true, result.err == nil, result.at
+		state.invalidated = false
 		state.failures = dialFailures{}
 		s.health[result.candidate.tag] = state
 		if result.err == nil {
 			resultMap[result.candidate.tag] = result.delay
-			s.history.StoreURLTestHistory(MemberTag(result.candidate.outbound), &adapter.URLTestHistory{Time: result.at, Delay: result.delay})
+			s.history.StoreURLTestHistory(result.tag, &adapter.URLTestHistory{Time: result.at, Delay: result.delay})
 			s.logger.Debug("fallback outbound ", result.candidate.tag, " available: ", result.delay, "ms")
 		} else {
-			s.history.DeleteURLTestHistory(MemberTag(result.candidate.outbound))
+			s.history.DeleteURLTestHistoryAt(result.tag, result.at)
 			s.logger.Debug("fallback outbound ", result.candidate.tag, " unavailable: ", result.err)
 		}
 	}
 	s.selected = s.selectAvailableLocked()
 	newSelected := s.selected
+	var networks, switched []string
+	if healthChanged {
+		networks, switched = previousPaths.changes(s.snapshotPathsLocked())
+	}
+	stamp := s.cleanupEpoch.advance(slices.Contains(networks, N.NetworkTCP), slices.Contains(networks, N.NetworkUDP))
+	s.advanceSwitchesLocked(switched)
 	s.access.Unlock()
-	s.interruptSelection(oldSelected, newSelected)
-	return resultMap, nil
+	s.interruptSelectionWithCleanup(oldSelected, newSelected, async, stamp, networks, switched)
 }
 
 // selectedByTest reports whether member dials what a test chose: a URLTest that has not tested
@@ -890,29 +1150,102 @@ func selectedByTest(member adapter.Outbound) bool {
 	return group.selectedOutboundTCP != nil
 }
 
-type fallbackEarlyConn struct {
+// These wrappers retain the actual member rather than the group's advertised
+// selection. Early handshakes can fail over to another member before first use.
+type fallbackTrackedConn struct {
 	net.Conn
-	fallback    *Fallback
-	ctx         context.Context
-	network     string
-	destination M.Socksaddr
-	candidate   fallbackCandidate
-	remaining   []fallbackCandidate
-	attempt     *fallbackAttempt
-	closeCancel context.CancelFunc
-	pending     bool
-	closed      bool
-	access      sync.Mutex
+	path       atomic.Pointer[fallbackCandidate]
+	network    string
+	generation uint64
+}
+
+func (c *fallbackTrackedConn) Upstream() any           { return c.Conn }
+func (c *fallbackTrackedConn) ReaderReplaceable() bool { return true }
+func (c *fallbackTrackedConn) WriterReplaceable() bool { return true }
+
+type fallbackAttachedConnection struct {
+	io.Closer
+	network    string
+	generation uint64
+}
+
+type fallbackTrackedPacketConn struct {
+	N.NetPacketConn
+	candidate  fallbackCandidate
+	generation uint64
+}
+
+func (c *fallbackTrackedPacketConn) Upstream() any           { return c.NetPacketConn }
+func (c *fallbackTrackedPacketConn) ReaderReplaceable() bool { return true }
+func (c *fallbackTrackedPacketConn) WriterReplaceable() bool { return true }
+
+type fallbackEarlyConn struct {
+	transport       net.Conn
+	transportAccess sync.Mutex
+	closed          bool
+	path            *atomic.Pointer[fallbackCandidate]
+	fallback        *Fallback
+	ctx             context.Context
+	network         string
+	destination     M.Socksaddr
+	candidate       fallbackCandidate
+	remaining       []fallbackCandidate
+	attempt         *fallbackAttempt
+	closeCancel     context.CancelFunc
+	pending         bool
+	access          sync.Mutex
+}
+
+// Transport publication never shares the first Write's lock. Deadlines and
+// Close must reach the current connection while that Write is still blocked.
+func (c *fallbackEarlyConn) currentTransport() net.Conn {
+	c.transportAccess.Lock()
+	defer c.transportAccess.Unlock()
+	return c.transport
+}
+
+func (c *fallbackEarlyConn) replaceTransport(conn net.Conn) error {
+	c.transportAccess.Lock()
+	defer c.transportAccess.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	c.transport = conn
+	return nil
+}
+
+func (c *fallbackEarlyConn) Read(buffer []byte) (int, error) {
+	return c.currentTransport().Read(buffer)
+}
+
+func (c *fallbackEarlyConn) LocalAddr() net.Addr { return c.currentTransport().LocalAddr() }
+
+func (c *fallbackEarlyConn) RemoteAddr() net.Addr { return c.currentTransport().RemoteAddr() }
+
+func (c *fallbackEarlyConn) SetDeadline(deadline time.Time) error {
+	return c.currentTransport().SetDeadline(deadline)
+}
+
+func (c *fallbackEarlyConn) SetReadDeadline(deadline time.Time) error {
+	return c.currentTransport().SetReadDeadline(deadline)
+}
+
+func (c *fallbackEarlyConn) SetWriteDeadline(deadline time.Time) error {
+	return c.currentTransport().SetWriteDeadline(deadline)
 }
 
 func (c *fallbackEarlyConn) Write(buffer []byte) (int, error) {
 	c.access.Lock()
 	defer c.access.Unlock()
+	transport := c.currentTransport()
 	if !c.pending {
-		return c.Conn.Write(buffer)
+		return transport.Write(buffer)
 	}
 	for {
-		n, err := c.Conn.Write(buffer)
+		n, err := transport.Write(buffer)
 		if err == nil {
 			c.attempt.keep()
 			c.closeCancel()
@@ -921,18 +1254,36 @@ func (c *fallbackEarlyConn) Write(buffer []byte) (int, error) {
 			return n, nil
 		}
 		err = c.attempt.fail(err)
-		_ = c.Conn.Close()
+		_ = transport.Close()
 		c.fallback.recordDialFailure(c.candidate, err)
 		if n > 0 || c.ctx.Err() != nil || len(c.remaining) == 0 {
 			c.pending = false
 			return n, err
 		}
-		conn, candidate, remaining, attempt, dialErr := c.fallback.dialCandidates(c.ctx, c.network, c.destination, c.remaining)
+		conn, candidate, remaining, attempt, dialErr := c.fallback.dialCandidates(c.ctx, c.network, c.destination, c.remaining, c.path)
 		if dialErr != nil {
 			c.pending = false
 			return 0, dialErr
 		}
-		c.Conn = conn
+		c.fallback.access.RLock()
+		active := c.fallback.candidateActiveLocked(candidate)
+		if active && c.path != nil {
+			c.path.Store(&candidate)
+		}
+		c.fallback.access.RUnlock()
+		if !active {
+			attempt.fail(E.New("fallback outbound replaced during handshake"))
+			go conn.Close()
+			c.pending = false
+			return 0, E.New("fallback outbound replaced during handshake: ", candidate.tag)
+		}
+		if err := c.replaceTransport(conn); err != nil {
+			attempt.fail(err)
+			go conn.Close()
+			c.pending = false
+			return 0, err
+		}
+		transport = conn
 		c.candidate = candidate
 		c.remaining = remaining
 		c.attempt = attempt
@@ -941,19 +1292,21 @@ func (c *fallbackEarlyConn) Write(buffer []byte) (int, error) {
 
 func (c *fallbackEarlyConn) Close() error {
 	c.closeCancel()
-	c.access.Lock()
-	defer c.access.Unlock()
+	c.transportAccess.Lock()
 	if c.closed {
+		c.transportAccess.Unlock()
 		return nil
 	}
 	c.closed = true
-	return c.Conn.Close()
+	transport := c.transport
+	c.transportAccess.Unlock()
+	return transport.Close()
 }
 
 func (c *fallbackEarlyConn) NeedHandshake() bool {
 	c.access.Lock()
 	defer c.access.Unlock()
-	return c.pending && N.NeedHandshakeForWrite(c.Conn)
+	return c.pending && N.NeedHandshakeForWrite(c.currentTransport())
 }
 
 func (c *fallbackEarlyConn) ReaderReplaceable() bool {
@@ -969,7 +1322,5 @@ func (c *fallbackEarlyConn) WriterReplaceable() bool {
 }
 
 func (c *fallbackEarlyConn) Upstream() any {
-	c.access.Lock()
-	defer c.access.Unlock()
-	return c.Conn
+	return c.currentTransport()
 }

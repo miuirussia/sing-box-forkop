@@ -23,6 +23,153 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
+func TestFallbackConcurrentCloseDuringEarlyFailover(t *testing.T) {
+	for _, operation := range []string{"close", "interrupt"} {
+		t.Run(operation, func(t *testing.T) {
+			// Match a timeout closing the connection while its first Write is
+			// moving from a failed early handshake to a just-completed dial.
+			for range 100 {
+				started, release := make(chan struct{}), make(chan struct{})
+				first := &fallbackBrokenWriteOutbound{Adapter: outboundAdapter.NewAdapter("test", "first", []string{N.NetworkTCP}, nil), early: true}
+				backup := &dependencyProbeOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("backup", true), beforeTCP: func(context.Context) error {
+					close(started)
+					<-release // A successful dial can arrive after cancellation.
+					return nil
+				}}
+				fallback := newTestFallback(fallbackCandidate{tag: first.Tag(), outbound: first}, fallbackCandidate{tag: backup.Tag(), outbound: backup})
+				fallback.attemptTimeout = time.Minute
+				conn, err := fallback.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				written := make(chan struct{})
+				go func() { _, _ = conn.Write([]byte("request")); close(written) }()
+				<-started
+				closed := make(chan struct{})
+				go func() {
+					if operation == "close" {
+						_ = conn.Close()
+					} else {
+						fallback.interruptGroup.Interrupt(false)
+					}
+					close(closed)
+				}()
+				close(release)
+				for _, done := range []<-chan struct{}{written, closed} {
+					select {
+					case <-done:
+					case <-time.After(time.Second):
+						t.Fatal("retirement did not finish")
+					}
+				}
+				fallback.Close()
+			}
+		})
+	}
+}
+
+func TestFallbackRetirementDoesNotWaitForEarlyWrite(t *testing.T) {
+	for _, operation := range []string{"close", "interrupt"} {
+		t.Run(operation, func(t *testing.T) {
+			client, peer := net.Pipe()
+			defer peer.Close()
+			physical := &lateSelectorConn{Conn: client, closing: make(chan struct{}), release: make(chan struct{})}
+			defer close(physical.release)
+			backup := &lateSelectorCarrier{Adapter: outboundAdapter.NewAdapter("test", "p/backup", []string{N.NetworkTCP}, nil), entered: make(chan struct{}), release: make(chan struct{}), conn: physical}
+			first := &fallbackBrokenWriteOutbound{Adapter: outboundAdapter.NewAdapter("test", "first", []string{N.NetworkTCP}, nil), early: true}
+			fallback := newTestFallback(fallbackCandidate{tag: first.Tag(), outbound: first}, fallbackCandidate{tag: backup.Tag(), outbound: backup})
+			defer fallback.Close()
+			fallback.attemptTimeout = time.Minute
+			conn, err := fallback.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			written := make(chan error, 1)
+			go func() { _, err := conn.Write([]byte("obsolete")); written <- err }()
+			<-backup.entered
+			closed := make(chan struct{})
+			go func() {
+				if operation == "close" {
+					_ = conn.Close()
+				} else {
+					fallback.interruptGroup.Interrupt(false)
+				}
+				close(closed)
+			}()
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+				t.Error("Close waited behind the blocked first Write")
+			}
+			fresh := &fallbackContextBoundOutbound{Adapter: backup.Adapter}
+			provider := &testProvider{tag: "p", outbounds: []adapter.Outbound{fresh}}
+			fallback.providers = map[string]adapter.Provider{provider.Tag(): provider}
+			fallback.groups = []fallbackGroup{{outboundTags: []string{first.Tag()}, providerTags: []string{provider.Tag()}}}
+			fallback.outbound = &testOutboundManager{outbounds: map[string]adapter.Outbound{first.Tag(): first, fresh.Tag(): fresh}}
+			if err := fallback.onProviderUpdated(provider.Tag()); err != nil {
+				t.Fatal(err)
+			}
+			if !fallback.SelectOutbound(fresh.Tag()) {
+				t.Fatal("could not select replacement")
+			}
+			current, err := fallback.DialContext(t.Context(), N.NetworkTCP, M.Socksaddr{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer current.Close()
+			echoesThrough(t, current)
+			close(backup.release)
+			select {
+			case err := <-written:
+				if err == nil {
+					t.Error("late backup escaped retirement")
+				}
+			case <-time.After(time.Second):
+				t.Error("late result waited for its physical Close")
+			}
+			select {
+			case <-physical.closing:
+			case <-time.After(time.Second):
+				t.Error("late backup lost its physical Close owner")
+			}
+			echoesThrough(t, current)
+		})
+	}
+}
+
+func TestFallbackCancelledEarlyFailoverRejectsLateTransport(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	first := &fallbackBrokenWriteOutbound{Adapter: outboundAdapter.NewAdapter("test", "first", []string{N.NetworkTCP}, nil), early: true}
+	backup := &dependencyProbeOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("backup", true), beforeTCP: func(context.Context) error {
+		close(started)
+		<-release
+		return nil
+	}}
+	fallback := newTestFallback(fallbackCandidate{tag: first.Tag(), outbound: first}, fallbackCandidate{tag: backup.Tag(), outbound: backup})
+	defer fallback.Close()
+	fallback.attemptTimeout = time.Minute
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	conn, err := fallback.DialContext(ctx, N.NetworkTCP, M.Socksaddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	written := make(chan error, 1)
+	go func() { _, err := conn.Write([]byte("cancelled")); written <- err }()
+	<-started
+	cancel()
+	close(release)
+	select {
+	case err := <-written:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled failover returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled failover did not return")
+	}
+}
+
 type fallbackHealthTestOutbound struct {
 	outboundAdapter.Adapter
 	access    sync.Mutex

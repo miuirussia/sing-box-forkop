@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
@@ -75,6 +76,81 @@ func TestCoordinatorReusesFreshResults(t *testing.T) {
 	if dialer.dialCount() != 3 {
 		t.Fatalf("results are shared between different outbounds: %d", dialer.dialCount())
 	}
+}
+
+func TestCoordinatorInvalidatesOnlyChangedExits(t *testing.T) {
+	c := NewCoordinator()
+	changed, independent := &coordinatorTestDialer{}, &coordinatorTestDialer{}
+	check := func(tag string, dialer *coordinatorTestDialer) {
+		t.Helper()
+		if _, _, err := c.CheckOutbound(t.Context(), "http://health.test/", nil, tag, dialer, time.Second, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("changed", changed)
+	check("independent", independent)
+	c.Invalidate(map[string]bool{"changed": true})
+	check("independent", independent)
+	check("changed", changed)
+	if changed.dialCount() != 2 || independent.dialCount() != 1 {
+		t.Fatal("detour invalidation did not retain the independent exit's cached result")
+	}
+}
+
+func TestCoordinatorUDPInvalidationKeepsHTTPMeasurement(t *testing.T) {
+	c := NewCoordinator()
+	dialer := &coordinatorTestDialer{}
+	check := func() {
+		t.Helper()
+		if _, _, err := c.CheckOutbound(t.Context(), "http://health.test/", nil, "exit", dialer, time.Second, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	c.InvalidateNetworks(nil, map[string]bool{"exit": true})
+	check()
+	if dialer.dialCount() != 1 {
+		t.Fatal("a UDP-only path change discarded the shared HTTP measurement")
+	}
+	c.InvalidateNetworks(map[string]bool{"exit": true}, nil)
+	check()
+	if dialer.dialCount() != 2 {
+		t.Fatal("the changed HTTP path was not invalidated")
+	}
+}
+
+func TestCoordinatorSharesNewGenerationBeforeOldProbeEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewCoordinator()
+		oldRelease, newRelease := make(chan struct{}), make(chan struct{})
+		dialer := &coordinatorTestDialer{block: oldRelease}
+		check := func() {
+			if _, _, err := c.CheckOutbound(t.Context(), "http://health.test/", nil, "exit", dialer, time.Minute, time.Minute); err != nil {
+				t.Error(err)
+			}
+		}
+		var old, fresh sync.WaitGroup
+		old.Go(check)
+		synctest.Wait()
+		c.Invalidate(map[string]bool{"exit": true})
+		dialer.access.Lock()
+		dialer.block = newRelease
+		dialer.access.Unlock()
+		fresh.Go(check)
+		fresh.Go(check)
+		synctest.Wait()
+		if dialer.dialCount() != 2 {
+			t.Errorf("new generation made %d probes, want one old and one shared new probe", dialer.dialCount())
+		}
+		close(newRelease)
+		fresh.Wait()
+		close(oldRelease)
+		old.Wait()
+		check()
+		if dialer.dialCount() != 2 {
+			t.Fatal("old completion replaced the shared new-generation result")
+		}
+	})
 }
 
 func TestCoordinatorProbesReplacementWithSameTag(t *testing.T) {
