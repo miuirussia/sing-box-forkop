@@ -325,3 +325,14 @@ third_party/sing-vmess/.gitignore
 third_party/sing-vmess/.golangci.yml
 third_party/sing-vmess/Makefile
 third_party/sing-vmess/.github
+
+# third_party/cronet-go: retain the runtime package and native headers only.
+third_party/cronet-go/.gitignore
+third_party/cronet-go/.gitmodules
+third_party/cronet-go/.golangci.yml
+third_party/cronet-go/.github
+third_party/cronet-go/cmd
+third_party/cronet-go/Makefile
+third_party/cronet-go/README.md
+third_party/cronet-go/dummy.go
+third_party/cronet-go/include/dummy.go

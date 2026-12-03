@@ -170,3 +170,5 @@ replace github.com/sagernet/gvisor => ./third_party/gvisor
 replace github.com/sagernet/sing-openvpn => ./third_party/sing-openvpn
 
 replace github.com/sagernet/sing-vmess => ./third_party/sing-vmess
+
+replace github.com/sagernet/cronet-go => ./third_party/cronet-go

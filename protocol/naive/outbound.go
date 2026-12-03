@@ -188,7 +188,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		ExtraHeaders:             extraHeaders,
 		ReceiveWindow:            options.ReceiveWindow.Value(),
 		TrustedRootCertificates:  trustedRootCertificates,
-		Dialer:                   outboundDialer,
+		Dialer:                   &cronetDialer{outboundDialer},
 		DNSResolver:              dnsResolver,
 		ECHEnabled:               echEnabled,
 		ECHConfigList:            echConfigList,

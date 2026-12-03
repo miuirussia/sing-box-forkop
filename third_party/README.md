@@ -13,3 +13,11 @@ upstream's `require` line and replaces the module with the directory;
 | gvisor | github.com/sagernet/gvisor | v0.0.0-20260727.0-sing-box-mod.1 | h1:IdQ7yTKkB2wv8txwshxUroPlO4npOYAV71xb7xQ7Lys= |
 | sing-openvpn | github.com/sagernet/sing-openvpn | v0.1.1-0.20261020061838-432d37b47c92 | h1:bMFGGGy7Kp+3ffTfPshTN3vmcyiDJP+ZTNCdP8B4KYo= |
 | sing-vmess | github.com/sagernet/sing-vmess | v0.2.9-0.20261019223527-a0c58542bd9d | h1:K93710Sq6/TFl3GVs+NclQ3I+KPXFLluSsUFC0Sm0N8= |
+| cronet-go | github.com/sagernet/cronet-go | v0.0.0-20260912104727-0d28acc44093 | h1:CsvsLVIli53L6nzgEpyRjjWnRRhTds4D3eh5sEnF5Sw= |
+
+cronet-go's Unix UDP transport relay uses the native library's existing
+two-byte length framing over a stream socket pair. This delivers EOF to the
+specific retired QUIC session even when it is quiet; a client-wide reset could
+also close sessions already opened on a newer detour. The public Go client has
+no per-session invalidation or relay socket factory hook, so this runtime package
+is carried locally. The separately versioned native libraries remain upstream.
