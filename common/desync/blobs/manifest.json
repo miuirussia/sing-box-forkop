@@ -1,0 +1,42 @@
+{
+  "tls_google": {
+    "source": "tls_clienthello_www_google_com.bin",
+    "size": 681,
+    "sha256": "936c2bee4cfb80aa3c426b2dcbcc834b3fbcd1adb17172959dc569c73a14275c"
+  },
+  "tls_4pda": {
+    "source": "tls_clienthello_4pda_to.bin",
+    "size": 284,
+    "sha256": "eefeaf09dde8d69b1f176212541f63c68b314a33a335eced99a8a29f17254da8"
+  },
+  "tls_sferum": {
+    "source": "tls_clienthello_www_sferum_ru.bin",
+    "size": 661,
+    "sha256": "e6dd8d724eecc6a7340bf64e2ebec81c60bc4e078c6f702b4b6ba9bf184180ad"
+  },
+  "quic_google": {
+    "source": "quic_initial_www_google_com.bin",
+    "size": 1200,
+    "sha256": "f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a"
+  },
+  "quic_google2": {
+    "source": "quic_initial_www_google_com_2.bin",
+    "size": 1250,
+    "sha256": "0a396c1cc4114927e543a708cb674cffcf8d88147df5f4871fd7d83d4a3fc1cd"
+  },
+  "quic_google3": {
+    "source": "quic_initial_www_google_com_3.bin",
+    "size": 1200,
+    "sha256": "790ebc8b60f2cf0c84ba6ed3c8ab2573353e4771fb44cb43185b7ef9ba372ce8"
+  },
+  "discord": {
+    "source": "ACTIVE_DISCORD_UDP.bin",
+    "size": 1200,
+    "sha256": "2fe18b3bd20807d36704d0b072092ee49ae84edca907a4420ab9a0f0f28fddcf"
+  },
+  "stun": {
+    "source": "stun.bin",
+    "size": 100,
+    "sha256": "9cd5469309780ca56c0bd97266524a48c7ee529d02c3179cfecb20b260a59641"
+  }
+}

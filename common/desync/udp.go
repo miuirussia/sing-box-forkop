@@ -2,44 +2,79 @@ package desync
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
-	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"net"
 	"os"
 	"sync"
 	"time"
 
-	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/sniff"
-	"github.com/sagernet/sing-box/common/tlsspoof"
 	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
 const maxDestinations = 1024
-const maxQUICConnections = 1024
 
-// Client SCID stays stable across server DCID changes and Retry. Empty SCIDs
-// retain a single connection slot per destination for legacy callers/fixtures.
-type initialConnectionKey struct {
-	destination string
-	scid        string
+type udpAction struct {
+	data    []byte
+	ttl     int
+	repeats int
+}
+
+// UDP programs operate on datagram payloads, just like Zapret2's fake/udplen.
+// udplen appends pattern bytes outside QUIC authentication; it does not rewrite
+// packet numbers, CRYPTO frames or endpoint-authenticated application data.
+func planUDP(b []byte, stages []option.DesyncStage) ([]udpAction, []byte, error) {
+	actions := make([]udpAction, 0, len(stages))
+	wire := b
+	for _, stage := range stages {
+		switch stage.Kind {
+		case "fake":
+			var fake []byte
+			var err error
+			if stage.Blob == "reasm_data" {
+				fake = append([]byte(nil), wire...)
+			} else {
+				fake, err = resolveBlob(wire, stage.Blob, "")
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(fake) > 65507 {
+				return nil, nil, fmt.Errorf("desync: fake exceeds UDP payload size")
+			}
+			actions = append(actions, udpAction{data: fake, ttl: stage.IPTTL, repeats: max(1, stage.Repeats)})
+		case "udplen":
+			if len(wire) < stage.Min || stage.Max > 0 && len(wire) > stage.Max {
+				continue
+			}
+			size := len(wire) + stage.Increment
+			if size < 1 {
+				continue
+			}
+			if size > 65507 {
+				return nil, nil, fmt.Errorf("desync: udplen exceeds UDP payload size")
+			}
+			if stage.Increment < 0 {
+				wire = wire[:size]
+				continue
+			}
+			pattern, err := stagePattern(wire, stage.Pattern)
+			if err != nil {
+				return nil, nil, err
+			}
+			wire = append(append([]byte(nil), wire...), repeatPattern(pattern, stage.Increment)...)
+		}
+	}
+	return actions, wire, nil
 }
 
 type udpState struct {
 	deadlineMu    sync.Mutex
 	writeDeadline time.Time
 	closed        chan struct{}
-	socket        any
 	mu            sync.Mutex
 	opts          option.DesyncOptions
 	counts        map[string]uint64
-	quic          map[initialConnectionKey]initialState
-	first, last   uint64
-	fake          []byte
 	ctx           context.Context
 	stop          func() bool
 	closeOnce     sync.Once
@@ -54,16 +89,7 @@ func newUDPState(ctx context.Context, o option.DesyncOptions, closeConn func() e
 	if err := Validate(o); err != nil {
 		return nil, err
 	}
-	if o.QUICDesync != nil {
-		enabled := *o.QUICDesync
-		o.QUICDesync = &enabled
-	}
-	first, last, err := packetRange(o.UDPOutRange)
-	if err != nil {
-		return nil, err
-	}
-	fake, _ := base64.StdEncoding.DecodeString(o.UDPFakePayload)
-	s := &udpState{ctx: ctx, opts: o, first: first, last: last, fake: fake, counts: make(map[string]uint64), closed: make(chan struct{}), quic: make(map[initialConnectionKey]initialState), close: closeConn}
+	s := &udpState{ctx: ctx, opts: o, counts: make(map[string]uint64), closed: make(chan struct{}), close: closeConn}
 	s.stop = context.AfterFunc(ctx, func() { s.Close() })
 	return s, nil
 }
@@ -73,117 +99,56 @@ func (s *udpState) Close() error {
 	s.mu.Unlock()
 	return s.closeErr
 }
+
 func (s *udpState) write(b []byte, key string, addr net.Addr, send func([]byte) (int, error), ttl func(int, func([]byte) (int, error), func(func([]byte) (int, error)) error) error) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.writeError(); err != nil {
 		return 0, err
 	}
-	if s.opts.UDPMode == "" || s.opts.UDPMode == "none" {
+	// The range counts outgoing datagrams, including earlier payloads that did
+	// not match a stage. Ports outside every UDP profile need no flow state.
+	if selectProfile(s.opts, "udp", addr, "") == nil {
 		return send(b)
 	}
-	count, ok := s.counts[key]
-	if !ok && len(s.counts) >= maxDestinations {
+	count, exists := s.counts[key]
+	if !exists && len(s.counts) >= maxDestinations {
 		return 0, fmt.Errorf("desync: UDP destination limit (%d) reached", maxDestinations)
 	}
 	count++
 	s.counts[key] = count
-	kind := ""
-	var metadata adapter.InboundContext
-	if (s.opts.UDPMode == "stun" || s.opts.UDPMode == "auto") && sniff.STUNMessage(s.ctx, &metadata, b) == nil {
-		kind = "stun"
+	p := selectProfile(s.opts, "udp", addr, udpPayloadType(b))
+	if p == nil {
+		return send(b)
 	}
-	var h initialHeader
-	if kind == "" && (s.opts.QUICDesync == nil || *s.opts.QUICDesync) && (s.opts.UDPMode == "quic" || s.opts.UDPMode == "auto") {
-		var err error
-		h, err = initialPacket(b)
-		if err == nil {
-			kind = "quic"
-		}
+	first, last, _ := option.ParseDesyncUDPRange(p.OutRange)
+	if count < uint64(first) || count > uint64(last) {
+		return send(b)
 	}
-	wire := b
-	var nextState initialState
-	var connection initialConnectionKey
-	transformQUIC := kind == "quic" && (s.opts.UDPLen != 0 || s.opts.QUICSplitPos != "" || s.opts.QUICOrder != "")
-	if kind == "stun" && s.opts.UDPLen != 0 {
-		var err error
-		wire, err = padSTUN(b, s.opts.UDPLen)
-		if err != nil {
-			return 0, err
-		}
-	} else if transformQUIC {
-		connection = initialConnectionKey{destination: key, scid: string(h.scid)}
-		state, exists := s.quic[connection]
-		// Never evict a live connection's original Initial keys to admit another.
-		if !exists && len(s.quic) >= maxQUICConnections {
-			return 0, fmt.Errorf("desync: QUIC connection limit (%d) reached", maxQUICConnections)
-		}
-		var err error
-		wire, nextState, err = transformQUICInitial(b, s.opts.UDPLen, s.opts.QUICSplitPos, s.opts.QUICOrder, state)
-		if err != nil {
-			return 0, err
-		}
+	actions, wire, err := planUDP(b, matchingStages(p.Stages, udpPayloadType(b)))
+	if err != nil {
+		return 0, err
 	}
-	if kind != "" && count >= s.first && count <= s.last {
-		fake := s.fake
-		if len(fake) == 0 {
-			if kind == "stun" {
-				fake = append([]byte(nil), b...)
-				fake[0] = 0x01
-				fake[1] = 0x11
-				_, _ = rand.Read(fake[8:20])
-			} else {
-				fake = fakeQUICInitial(b)
-			}
-		}
-		repeats := s.opts.UDPRepeats
-		if kind == "quic" && s.opts.QUICRepeats > 0 {
-			repeats = s.opts.QUICRepeats
-		}
-		if repeats == 0 {
-			repeats = 1
-		}
-		run := func(write func([]byte) (int, error)) error {
-			for i := 0; i < repeats; i++ {
+	for _, action := range actions {
+		err = ttl(action.ttl, send, func(write func([]byte) (int, error)) error {
+			for range action.repeats {
 				if err := s.writeError(); err != nil {
 					return err
 				}
-				n, err := write(fake)
+				n, err := write(action.data)
 				if err != nil {
 					return err
 				}
-				if n != len(fake) {
+				if n != len(action.data) {
 					return fmt.Errorf("desync: partial fake UDP datagram")
 				}
 			}
-
 			return nil
-		}
-		var err error
-		if !s.opts.UDPKeepSocket && s.opts.IsExplicit("udp_keep_socket") {
-			injector, e := tlsspoof.NewUDPInjector(s.socket, addr)
-			if e != nil {
-				return 0, e
-			}
-			err = run(func(payload []byte) (int, error) {
-				e := injector.Send(payload, s.opts.UDPTTL)
-				if e != nil {
-					return 0, e
-				}
-				return len(payload), nil
-			})
-			closeErr := injector.Close()
-			if err == nil {
-				err = closeErr
-			}
-		} else {
-			err = ttl(s.opts.UDPTTL, send, run)
-		}
+		})
 		if err != nil {
 			return 0, err
 		}
 	}
-
 	if err := s.writeError(); err != nil {
 		return 0, err
 	}
@@ -194,60 +159,7 @@ func (s *udpState) write(b []byte, key string, addr net.Addr, send func([]byte) 
 	if n != len(wire) {
 		return 0, fmt.Errorf("desync: partial UDP datagram")
 	}
-	if transformQUIC {
-		s.quic[connection] = nextState
-	}
 	return len(b), nil
-}
-
-func padSTUN(b []byte, n int) ([]byte, error) {
-	if n < 4 || n%4 != 0 {
-		return nil, fmt.Errorf("desync: STUN udplen must add at least 4 bytes in 4-byte units")
-	}
-	size := int(binary.BigEndian.Uint16(b[2:4]))
-	if len(b) != 20+size {
-		return nil, fmt.Errorf("desync: STUN udplen requires exactly one complete message")
-	}
-	if len(b)+n > 65507 {
-		return nil, fmt.Errorf("desync: padded STUN exceeds UDP size")
-	}
-	// PADDING follows MESSAGE-INTEGRITY, whose HMAC covers only preceding
-	// attributes with the header length adjusted to the integrity attribute.
-	// FINGERPRINT remains last and is recomputed without needing credentials.
-	fingerprint := -1
-	for p := 20; p < len(b); {
-		if p+4 > len(b) {
-			return nil, fmt.Errorf("desync: truncated STUN attribute")
-		}
-		typ := binary.BigEndian.Uint16(b[p:])
-		l := int(binary.BigEndian.Uint16(b[p+2:]))
-		next := p + 4 + ((l + 3) &^ 3)
-		if next > len(b) {
-			return nil, fmt.Errorf("desync: malformed STUN attribute")
-		}
-		if typ == 0x8028 {
-			if l != 4 || next != len(b) {
-				return nil, fmt.Errorf("desync: STUN FINGERPRINT must be last and 4 bytes")
-			}
-			fingerprint = p
-		}
-		p = next
-	}
-	insert := len(b)
-	if fingerprint >= 0 {
-		insert = fingerprint
-	}
-	out := append(append([]byte(nil), b[:insert]...), make([]byte, n)...)
-	out = append(out, b[insert:]...)
-	binary.BigEndian.PutUint16(out[2:4], uint16(size+n))
-	binary.BigEndian.PutUint16(out[insert:], 0x0026)
-	binary.BigEndian.PutUint16(out[insert+2:], uint16(n-4))
-	if fingerprint >= 0 {
-		at := fingerprint + n
-		binary.BigEndian.PutUint32(out[at+4:], crc32.ChecksumIEEE(out[:at])^0x5354554e)
-	}
-
-	return out, nil
 }
 
 type UDPConn struct {
@@ -260,7 +172,6 @@ func NewUDPConn(ctx context.Context, conn net.Conn, o option.DesyncOptions) (net
 	if err != nil {
 		return nil, err
 	}
-	s.socket = conn
 	return &UDPConn{conn, s}, nil
 }
 func (c *UDPConn) Write(b []byte) (int, error) {
@@ -287,7 +198,6 @@ func NewPacketConn(ctx context.Context, conn net.PacketConn, o option.DesyncOpti
 	if err != nil {
 		return nil, err
 	}
-	s.socket = conn
 	return &PacketConn{conn, s}, nil
 }
 func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
@@ -307,9 +217,7 @@ func (c *PacketConn) Close() error {
 func (c *PacketConn) Upstream() any           { return c.PacketConn }
 func (c *PacketConn) WriterReplaceable() bool { return false }
 
-// PacketConn owns one local socket for its full lifetime. UDPKeepSocket is the
-// explicit retention guarantee; both values preserve the source tuple because
-// rotating it would break QUIC and STUN request/response association.
+// Fake and real datagrams share the session socket and source tuple.
 var _ net.Conn = (*UDPConn)(nil)
 var _ net.PacketConn = (*PacketConn)(nil)
 

@@ -146,6 +146,12 @@ func buildDesyncFrame(src, dst netip.AddrPort, info spoofPacketInfo, p DesyncPac
 	if m := p.Modifiers; m != nil {
 		frame[iplen+13] &^= m.FlagsUnset
 		frame[iplen+13] |= m.FlagsSet
+		if m.ZeroIPID && iplen == 20 {
+			// Linux fills a zero ID under IP_HDRINCL unless DF is set.
+			// The raw sender already segments to path MTU; explicit IP
+			// fragmentation clears DF and assigns its own shared nonzero ID.
+			binary.BigEndian.PutUint16(frame[6:], 0x4000)
+		}
 		if m.RandomIPID && iplen == 20 {
 			// Linux replaces a zero IP ID under IP_HDRINCL. Match upstream's
 			// nonzero random ID policy and encode the value in network order.

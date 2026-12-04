@@ -5,7 +5,6 @@ package include
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -29,7 +28,7 @@ import (
 // ordinary DNS rules select FakeIP. Both real and fake UDP must use that answer.
 func TestDesyncDomainUDPConfiguredResolver(t *testing.T) {
 	for _, ip := range []string{"127.0.0.1", "::1"} {
-		for _, keep := range []bool{false, true} {
+		for _, keep := range []bool{true} {
 			for _, packet := range []bool{false, true} {
 				name := fmt.Sprintf("%s/keep=%t/packet=%t", ip, keep, packet)
 				t.Run(name, func(t *testing.T) {
@@ -69,7 +68,7 @@ func TestDesyncDomainUDPConfiguredResolver(t *testing.T) {
 					if resolved.Is6() {
 						strategy = "ipv6_only"
 					}
-					config := map[string]any{"log": map[string]any{"disabled": true}, "dns": map[string]any{"servers": []any{map[string]any{"type": "local", "tag": "system-wrong"}, map[string]any{"type": "fakeip", "tag": "wrong-fakeip", "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"}, map[string]any{"type": "udp", "tag": "real-resolver", "server": "127.0.0.1", "server_port": dnsPortNumber, "routing_mark": 65280, "bind_interface": "lo"}}, "final": "system-wrong", "rules": []any{map[string]any{"domain": []string{"udp.desync.test"}, "server": "wrong-fakeip"}}}, "outbounds": []any{map[string]any{"type": "desync", "tag": "dpi", "mode": "none", "udp_mode": "stun", "udp_keep_socket": keep, "udp_repeats": 2, "udp_out_range": "2:2", "udp_ttl": 64, "udp_fake_payload": base64.StdEncoding.EncodeToString([]byte("fake")), "routing_mark": 65280, "bind_interface": "lo", "domain_resolver": map[string]any{"server": "real-resolver", "strategy": strategy}}}}
+					config := map[string]any{"log": map[string]any{"disabled": true}, "dns": map[string]any{"servers": []any{map[string]any{"type": "local", "tag": "system-wrong"}, map[string]any{"type": "fakeip", "tag": "wrong-fakeip", "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"}, map[string]any{"type": "udp", "tag": "real-resolver", "server": "127.0.0.1", "server_port": dnsPortNumber, "routing_mark": 65280, "bind_interface": "lo"}}, "final": "system-wrong", "rules": []any{map[string]any{"domain": []string{"udp.desync.test"}, "server": "wrong-fakeip"}}}, "outbounds": []any{map[string]any{"type": "desync", "tag": "dpi", "auto_tune": false, "profiles": []any{map[string]any{"network": "udp", "payload": []string{"stun"}, "out_range": "2:2", "stages": []any{map[string]any{"kind": "fake", "blob": "hex:66616b65", "repeats": 2, "ip_ttl": 64}}}}, "routing_mark": 65280, "bind_interface": "lo", "domain_resolver": map[string]any{"server": "real-resolver", "strategy": strategy}}}}
 					content, _ := json.Marshal(config)
 					boxCtx := Context(ctx)
 					var options option.Options

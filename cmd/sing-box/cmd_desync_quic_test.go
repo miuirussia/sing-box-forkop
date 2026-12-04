@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/sagernet/quic-go"
@@ -36,12 +37,12 @@ func TestDesyncQUICProbeReportsEffectiveStrategy(t *testing.T) {
 		if !result.Success || len(result.Attempts) != 1 || result.SelectedStrategy != result.Attempts[0].Strategy {
 			t.Fatalf("QUIC did not report its actual attempt: %+v", result)
 		}
-		if result.Attempts[0].Options.UDPMode != result.Options.UDPMode || result.Attempts[0].Options.UDPRepeats != result.Options.UDPRepeats || len(result.Outbound) == 0 {
+		if !reflect.DeepEqual(result.Attempts[0].Options.Profiles, result.Options.Profiles) || len(result.Outbound) == 0 {
 			t.Fatalf("QUIC reported the wrong effective strategy: %+v", result)
 		}
 	}
 	t.Run("single", func(t *testing.T) {
-		data := executeDesyncProbe(t, context.Background(), "--protocol", "quic", "--target", listener.Addr().String(), "--sni", "example.com", "--strategy", "preset=GT2")
+		data := executeDesyncProbe(t, context.Background(), "--protocol", "quic", "--target", listener.Addr().String(), "--sni", "example.com", "--strategy", "preset=flowseal-general")
 		var result desyncProbeResult
 		if err := json.Unmarshal(data, &result); err != nil {
 			t.Fatal(err)
@@ -49,7 +50,7 @@ func TestDesyncQUICProbeReportsEffectiveStrategy(t *testing.T) {
 		check(t, result)
 	})
 	t.Run("sweep", func(t *testing.T) {
-		data := executeDesyncProbe(t, context.Background(), "--protocol", "quic", "--target", listener.Addr().String(), "--sni", "example.com", "--candidate", "preset=GT2", "--attempts", "1")
+		data := executeDesyncProbe(t, context.Background(), "--protocol", "quic", "--target", listener.Addr().String(), "--sni", "example.com", "--candidate", "preset=flowseal-general", "--attempts", "1")
 		var result desyncSweepResult
 		if err := json.Unmarshal(data, &result); err != nil {
 			t.Fatal(err)

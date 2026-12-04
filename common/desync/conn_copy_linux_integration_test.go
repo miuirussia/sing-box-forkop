@@ -76,11 +76,12 @@ func TestConnRelayCopyUpgradesAfterFirstFlight(t *testing.T) {
 			sender, source := copyTCPPair(t)
 			target, receiver := copyTCPPair(t)
 			probe := &copyProbeConn{TCPConn: target}
-			opts := option.DesyncOptions{Mode: mode, SplitPos: "midsld"}
+			opts := option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: mode, Pos: "midsld"}}}}}
 			flight := testHello(t, "www.example.com")
 			wantFlight := flight
 			if mode == "tlsrec" {
-				cuts, err := positions(flight, opts.SplitPos)
+				cuts := chainCuts(flight, opts.Profiles[0].Stages[0].Pos)
+				var err error
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -89,7 +90,7 @@ func TestConnRelayCopyUpgradesAfterFirstFlight(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else if mode == "assembly_timeout" {
-				opts.Mode = "split"
+				opts.Profiles[0].Stages[0].Kind = "split"
 				flight = []byte("GET /partial HTTP/1.1\r\nHost: example")
 				wantFlight = flight
 			}
@@ -161,7 +162,7 @@ func TestConnRelayCopyControlsAfterHandoff(t *testing.T) {
 			probe := &copyProbeConn{TCPConn: target}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			conn, err := NewConn(ctx, probe, option.DesyncOptions{Mode: "split", SplitPos: "1"})
+			conn, err := NewConn(ctx, probe, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}})
 			if err != nil {
 				t.Fatal(err)
 			}

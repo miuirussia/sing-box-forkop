@@ -66,26 +66,18 @@ func TestDesyncSchemaRegistered(t *testing.T) {
 			continue
 		}
 		found = true
-		mode, ok := variant.Properties.Get("mode")
-		if !ok || len(mode.Enum) != len(option.DesyncModes) {
-			t.Fatal("desync mode enum missing")
+		preset, ok := variant.Properties.Get("preset")
+		if !ok || len(preset.Enum) != len(option.DesyncPresets) {
+			t.Fatal("desync preset enum missing")
 		}
-		fooling, ok := variant.Properties.Get("fooling")
-		if !ok || len(fooling.Enum) != len(option.DesyncFoolingMethods) {
-			t.Fatal("desync fooling enum missing")
+		profiles, ok := variant.Properties.Get("profiles")
+		if !ok || profiles.Type != "array" {
+			t.Fatal("desync profiles schema missing")
 		}
-		for i, value := range fooling.Enum {
-			if value != option.DesyncFoolingMethods[i] {
-				t.Fatalf("schema fooling value %v differs from strategy contract", value)
+		for _, key := range []string{"mode", "fooling", "split_pos", "tlsrec_first", "chain"} {
+			if _, exists := variant.Properties.Get(key); exists {
+				t.Fatalf("obsolete option %s exposed", key)
 			}
-		}
-		tlsrec, ok := variant.Properties.Get("tlsrec_first")
-		if !ok || tlsrec.Type != "boolean" {
-			t.Fatal("missing tlsrec_first schema")
-		}
-		split, ok := variant.Properties.Get("split_pos")
-		if !ok || split.Type != "string" {
-			t.Fatal("missing record split_pos schema")
 		}
 		if _, ok = variant.Properties.Get("routing_mark"); !ok {
 			t.Fatal("desync dialer schema missing")

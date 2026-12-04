@@ -18,11 +18,9 @@ func largeAdaptiveForTest(t *testing.T) *Adaptive {
 	t.Helper()
 	a := adaptiveForTest(t)
 	catalog := a.catalog
-	for _, profile := range option.DesyncZapretProfiles() {
-		o, err := option.NormalizeDesyncOptions(option.DesyncOptions{Preset: profile.Preset})
-		if err != nil {
-			t.Fatal(err)
-		}
+	for i := len(catalog); i < maxAdaptiveStrategies; i++ {
+		o := cloneDesyncOptions(catalog[0])
+		o.Profiles[0].Stages[0].Pos = fmt.Sprint(i + 1)
 		catalog = append(catalog, o)
 	}
 	a.setCatalog(catalog)
@@ -91,7 +89,7 @@ func TestAdaptiveConnectionCandidateBounds(t *testing.T) {
 			if len(current.candidates) != want || cap(current.candidates) != want {
 				t.Fatalf("connection retains %d candidates (capacity %d), want %d of %d", len(current.candidates), cap(current.candidates), want, len(a.catalog))
 			}
-			current.candidates[0].Chain[0].TCPSeq++
+			current.candidates[0].Profiles[0].Stages[0].Pos = "600"
 			current.candidates[0].DomainResolver.Server = "changed"
 			after, err := json.Marshal(a.catalog)
 			if err != nil || !bytes.Equal(before, after) {

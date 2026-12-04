@@ -76,17 +76,12 @@ func DesyncStrategySchema() (json.RawMessage, error) {
 type DesyncPresetDescription struct {
 	Name    string        `json:"name"`
 	Title   string        `json:"title"`
-	Family  int           `json:"family,omitempty"`
 	Options DesyncOptions `json:"options"`
 }
 
 // DesyncPresetDescriptions gives editors the exact defaults for every preset;
 // callers never need to know a preset's spelling, count, or implementation.
 func DesyncPresetDescriptions() ([]DesyncPresetDescription, error) {
-	profiles := make(map[string]DesyncProfile)
-	for _, profile := range DesyncZapretProfiles() {
-		profiles[profile.Preset] = profile
-	}
 	descriptions := make([]DesyncPresetDescription, 0, len(DesyncPresets))
 	for _, name := range DesyncPresets {
 		options, err := NormalizeDesyncOptions(DesyncOptions{Preset: name})
@@ -94,9 +89,6 @@ func DesyncPresetDescriptions() ([]DesyncPresetDescription, error) {
 			return nil, fmt.Errorf("describe preset %s: %w", name, err)
 		}
 		entry := DesyncPresetDescription{Name: name, Title: name, Options: options}
-		if profile, ok := profiles[name]; ok {
-			entry.Title, entry.Family = profile.Name, profile.Family
-		}
 		descriptions = append(descriptions, entry)
 	}
 	return descriptions, nil
@@ -105,9 +97,9 @@ func DesyncPresetDescriptions() ([]DesyncPresetDescription, error) {
 // DesyncProbePresets supplies bounded default candidates for each probe kind.
 func DesyncProbePresets() map[string][]string {
 	return map[string][]string{
-		"tls":        {"split", "tlsrec", "fake_split"},
-		"http":       {"split", "tlsrec", "fake_split"},
-		"http_plain": {"split", "disorder", "fake_split"},
-		"quic":       {"GT1", "GT2", "GT3", "GT4"},
+		"tls":        {"split", "tlsrec", "flowseal-general"},
+		"http":       {"split", "tlsrec", "flowseal-general"},
+		"http_plain": {"split", "flowseal-general", "flowseal-fake-tls-auto"},
+		"quic":       {"flowseal-general", "flowseal-fake-tls-auto"},
 	}
 }

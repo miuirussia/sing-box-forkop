@@ -90,7 +90,7 @@ func TestAdaptiveHalfCloseSealsClientHelloRetry(t *testing.T) {
 }
 
 func TestAdaptiveInitialWriteObeysTotalBudget(t *testing.T) {
-	conn, peer := regressionAdaptivePipe(t, option.DesyncOptions{Mode: "multi_split", SplitPos: "1,2,3", Delay: badoption.Duration(time.Second)}, 0)
+	conn, peer := regressionAdaptivePipe(t, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1,2,3", Delay: badoption.Duration(time.Second)}}}}}, 0)
 	done := make(chan struct{})
 	go func() { defer close(done); _, _ = io.Copy(io.Discard, peer) }()
 	start := time.Now()
@@ -107,7 +107,7 @@ func TestAdaptiveInitialWriteObeysTotalBudget(t *testing.T) {
 }
 
 func TestAdaptiveAssemblyCannotSendAfterDialConsumesBudget(t *testing.T) {
-	conn, peer := regressionAdaptivePipe(t, option.DesyncOptions{Mode: "split", SplitPos: "1"}, 900*time.Millisecond)
+	conn, peer := regressionAdaptivePipe(t, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}}, 900*time.Millisecond)
 	got := make(chan []byte, 1)
 	go func() {
 		_ = peer.SetReadDeadline(time.Now().Add(600 * time.Millisecond))
@@ -126,7 +126,7 @@ func TestAdaptiveAssemblyCannotSendAfterDialConsumesBudget(t *testing.T) {
 }
 
 func TestAdaptivePartialHelloRemainsBoundedAfterAssemblyFallback(t *testing.T) {
-	conn, peer := regressionAdaptivePipe(t, option.DesyncOptions{Mode: "split", SplitPos: "1"}, 0)
+	conn, peer := regressionAdaptivePipe(t, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}}, 0)
 	hello := helloForTest()
 	first := make(chan error, 1)
 	done := make(chan struct{})
@@ -153,7 +153,7 @@ func TestAdaptivePartialHelloRemainsBoundedAfterAssemblyFallback(t *testing.T) {
 }
 
 func TestAdaptiveRestoresCallerDeadlinesAfterInitialExchange(t *testing.T) {
-	conn, peer := regressionAdaptivePipe(t, option.DesyncOptions{Mode: "split", SplitPos: "1"}, 0)
+	conn, peer := regressionAdaptivePipe(t, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}}, 0)
 	hello := helloForTest()
 	result := make(chan error, 1)
 	go func() {

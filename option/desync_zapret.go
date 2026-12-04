@@ -2,42 +2,51 @@ package option
 
 import (
 	"bytes"
-	_ "embed"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/sagernet/sing/common/json/badoption"
 	"io"
 	"reflect"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // DesyncStage describes one supported Zapret2 operation. Zero repeats means one
 // transmission. Packet modifiers apply to the fakes of faked* and hostfakesplit.
 type DesyncStage struct {
-	Kind          string `json:"kind"`
-	Blob          string `json:"blob,omitempty"`
-	Pos           string `json:"pos,omitempty"`
-	TLSMod        string `json:"tls_mod,omitempty"`
-	Host          string `json:"host,omitempty"`
-	MidHost       string `json:"midhost,omitempty"`
-	DisorderAfter bool   `json:"disorder_after,omitempty"`
-	NoFake2       bool   `json:"nofake2,omitempty"`
-	NoDrop        bool   `json:"nodrop,omitempty"`
-	SeqOvl        int    `json:"seqovl,omitempty"`
-	Repeats       int    `json:"repeats,omitempty"`
-	TCPSeq        int32  `json:"tcp_seq,omitempty"`
-	TCPAck        int32  `json:"tcp_ack,omitempty"`
-	TCPTS         int32  `json:"tcp_ts,omitempty"`
-	TCPTSUp       bool   `json:"tcp_ts_up,omitempty"`
-	TCPMD5        bool   `json:"tcp_md5,omitempty"`
-	FlagsSet      string `json:"tcp_flags_set,omitempty"`
-	FlagsUnset    string `json:"tcp_flags_unset,omitempty"`
-	BadSum        bool   `json:"badsum,omitempty"`
-	IPTTL         int    `json:"ip_ttl,omitempty"`
-	IPAutoTTL     string `json:"ip_autottl,omitempty"`
-	IPID          string `json:"ip_id,omitempty"`
+	Kind          string             `json:"kind"`
+	Delay         badoption.Duration `json:"delay,omitempty"`
+	Payload       []string           `json:"payload,omitempty"`
+	SeqOvlPattern string             `json:"seqovl_pattern,omitempty"`
+	Increment     int                `json:"increment,omitempty"`
+	Min           int                `json:"min,omitempty"`
+	Max           int                `json:"max,omitempty"`
+	Pattern       string             `json:"pattern,omitempty"`
+	Blob          string             `json:"blob,omitempty"`
+	Pos           string             `json:"pos,omitempty"`
+	TLSMod        string             `json:"tls_mod,omitempty"`
+	Host          string             `json:"host,omitempty"`
+	MidHost       string             `json:"midhost,omitempty"`
+	DisorderAfter bool               `json:"disorder_after,omitempty"`
+	NoFake2       bool               `json:"nofake2,omitempty"`
+	NoDrop        bool               `json:"nodrop,omitempty"`
+	SeqOvl        int                `json:"seqovl,omitempty"`
+	Repeats       int                `json:"repeats,omitempty"`
+	TCPSeq        int32              `json:"tcp_seq,omitempty"`
+	TCPAck        int32              `json:"tcp_ack,omitempty"`
+	TCPTS         int32              `json:"tcp_ts,omitempty"`
+	TCPTSUp       bool               `json:"tcp_ts_up,omitempty"`
+	TCPMD5        bool               `json:"tcp_md5,omitempty"`
+	FlagsSet      string             `json:"tcp_flags_set,omitempty"`
+	FlagsUnset    string             `json:"tcp_flags_unset,omitempty"`
+	BadSum        bool               `json:"badsum,omitempty"`
+	IPTTL         int                `json:"ip_ttl,omitempty"`
+	IPAutoTTL     string             `json:"ip_autottl,omitempty"`
+	IPID          string             `json:"ip_id,omitempty"`
 }
 
 type desyncStageJSON DesyncStage
@@ -75,83 +84,7 @@ func (s *DesyncStage) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// DesyncProfile retains the upstream profile identity alongside its compiled chain.
-type DesyncProfile struct {
-	Number int           `json:"number"`
-	Family int           `json:"family"`
-	Name   string        `json:"name"`
-	Preset string        `json:"preset"`
-	Chain  []DesyncStage `json:"chain"`
-}
-
-// Source: igareck/anti-dpi-for-russia, linux/data/catalogue.json at
-// fb5049517f69ece3dd1499f8a507d9a2ef9fdfdf. Args and Init remain embedded so every
-// operation can be checked against the pinned source, including SNI initializers.
-//
-//go:embed zapret_catalogue.json
-var desyncZapretCatalogue []byte
-
-type desyncZapretRow struct {
-	Number int
-	Family int
-	Name   string
-	Args   []string
-	Init   string
-}
-
-var desyncZapretProfiles = func() []DesyncProfile {
-	var catalogue struct {
-		CatalogueInfo struct {
-			ProfileCount int
-			FamilyCount  int
-		}
-		ProfileRows []desyncZapretRow
-	}
-	if err := json.Unmarshal(desyncZapretCatalogue, &catalogue); err != nil {
-		panic(fmt.Sprintf("invalid embedded Zapret catalogue: %v", err))
-	}
-	if catalogue.CatalogueInfo.ProfileCount < 1 || catalogue.CatalogueInfo.FamilyCount < 1 || len(catalogue.ProfileRows) != catalogue.CatalogueInfo.ProfileCount {
-		panic("embedded Zapret catalogue does not match its declared profile/family counts")
-	}
-	profiles := make([]DesyncProfile, len(catalogue.ProfileRows))
-	for i, row := range catalogue.ProfileRows {
-		chain, err := compileDesyncZapret(row)
-		if err != nil || row.Number != i+1 || row.Family < 1 || row.Family > catalogue.CatalogueInfo.FamilyCount || row.Name == "" {
-			panic(fmt.Sprintf("invalid embedded Zapret profile %d: %v", row.Number, err))
-		}
-		profiles[i] = DesyncProfile{row.Number, row.Family, row.Name, "zapret-" + strconv.Itoa(row.Number), chain}
-	}
-	return profiles
-}()
-
-// DesyncZapretProfiles returns the complete pinned catalogue, in profile order.
-// The caller owns both the returned slice and every profile's chain.
-func DesyncZapretProfiles() []DesyncProfile {
-	profiles := slices.Clone(desyncZapretProfiles)
-	for i := range profiles {
-		profiles[i].Chain = slices.Clone(profiles[i].Chain)
-	}
-	return profiles
-}
-
-func desyncZapretPresetNames() []string {
-	names := make([]string, len(desyncZapretProfiles))
-	for i, profile := range desyncZapretProfiles {
-		names[i] = profile.Preset
-	}
-	return names
-}
-
-func desyncZapretPreset(name string) ([]DesyncStage, bool) {
-	for _, profile := range desyncZapretProfiles {
-		if profile.Preset == name {
-			return slices.Clone(profile.Chain), true
-		}
-	}
-	return nil, false
-}
-
-var desyncChainKinds = []string{"fake", "multisplit", "multidisorder", "hostfakesplit", "fakeddisorder", "fakedsplit", "tcpseg"}
+var desyncChainKinds = []string{"fake", "multisplit", "multidisorder", "hostfakesplit", "fakeddisorder", "fakedsplit", "tcpseg", "split", "tlsrec", "udplen"}
 
 // desyncStageArgument is the supported subset of Zapret2, rather than a pass
 // through for arbitrary Lua arguments. The same check covers JSON and source Args.
@@ -160,19 +93,34 @@ func desyncStageArgument(kind, key string) bool {
 		return false
 	}
 	switch key {
-	case "kind", "blob", "repeats", "tcp_seq", "tcp_ack", "tcp_ts", "tcp_ts_up", "tcp_md5", "tcp_flags_set", "tcp_flags_unset", "badsum", "ip_ttl", "ip_autottl", "ip_id":
+	case "delay":
+		return kind != "udplen" && kind != "tlsrec"
+	case "payload":
 		return true
+	case "seqovl_pattern":
+		return kind == "multisplit" || kind == "multidisorder" || kind == "fakedsplit" || kind == "fakeddisorder" || kind == "tcpseg"
+	case "increment", "min", "max", "pattern":
+		return kind == "udplen"
+	case "kind":
+		return true
+	case "blob", "repeats", "tcp_seq", "tcp_ack", "tcp_ts", "tcp_ts_up", "tcp_md5", "tcp_flags_set", "tcp_flags_unset", "badsum", "ip_ttl", "ip_autottl", "ip_id":
+		return kind != "split" && kind != "tlsrec" && kind != "udplen"
 	case "tls_mod":
 		// A named TLS blob initializer also applies before segmentation.
 		return kind == "fake" || kind == "multisplit"
-	case "pos", "seqovl":
-		return kind != "fake" && kind != "hostfakesplit"
+	case "pos":
+		return kind != "fake" && kind != "hostfakesplit" && kind != "udplen"
+	case "seqovl":
+		if kind == "split" || kind == "tlsrec" {
+			return false
+		}
+		return kind != "fake" && kind != "hostfakesplit" && kind != "udplen"
 	case "host", "midhost", "disorder_after":
 		return kind == "hostfakesplit"
 	case "nofake2":
 		return kind == "hostfakesplit" || kind == "fakedsplit" || kind == "fakeddisorder"
 	case "nodrop":
-		return kind != "fake" && kind != "tcpseg"
+		return kind != "fake" && kind != "tcpseg" && kind != "split" && kind != "tlsrec" && kind != "udplen"
 	default:
 		return false
 	}
@@ -183,8 +131,8 @@ var desyncChainAutoTTL = regexp.MustCompile(`^(-?[0-9]+),([0-9]+)-([0-9]+)$`)
 // ValidateDesyncChain validates the portable chain format; socket and platform
 // requirements are enforced by the engine when the strategy is used.
 func ValidateDesyncChain(chain []DesyncStage) error {
-	if len(chain) < 1 || len(chain) > 8 {
-		return fmt.Errorf("chain must contain 1..8 stages")
+	if len(chain) < 1 || len(chain) > 16 {
+		return fmt.Errorf("chain must contain 1..16 stages")
 	}
 	for i, stage := range chain {
 		if err := validateDesyncStage(stage); err != nil {
@@ -205,13 +153,13 @@ func validateDesyncStage(s DesyncStage) error {
 			return fmt.Errorf("%s does not support %s", s.Kind, key)
 		}
 	}
-	if !desyncContains([]string{"", "fake_default_tls", "reasm_data", "0x00000000"}, s.Blob) {
+	if s.Blob != "" && !ValidDesyncBlob(s.Blob) {
 		return fmt.Errorf("unsupported blob %q", s.Blob)
 	}
 	if s.Kind == "fake" && s.Blob == "" {
 		return fmt.Errorf("fake requires blob")
 	}
-	if s.Kind != "fake" && s.Kind != "hostfakesplit" && s.Pos == "" {
+	if s.Kind != "fake" && s.Kind != "hostfakesplit" && s.Kind != "udplen" && s.Pos == "" {
 		return fmt.Errorf("%s requires pos", s.Kind)
 	}
 	if s.Pos != "" {
@@ -231,7 +179,7 @@ func validateDesyncStage(s DesyncStage) error {
 		return fmt.Errorf("invalid host %q", s.Host)
 	}
 	if s.TLSMod != "" {
-		if s.Blob != "fake_default_tls" && s.Blob != "reasm_data" {
+		if !strings.HasPrefix(s.Blob, "tls_") && s.Blob != "fake_default_tls" && s.Blob != "reasm_data" {
 			return fmt.Errorf("tls_mod requires a TLS blob")
 		}
 		seen := make(map[string]bool)
@@ -251,6 +199,23 @@ func validateDesyncStage(s DesyncStage) error {
 			seen[key] = true
 		}
 	}
+	if err := validateDesyncPayloads(s.Payload); err != nil {
+		return err
+	}
+	for _, name := range []string{s.SeqOvlPattern, s.Pattern} {
+		if name != "" && !ValidDesyncBlob(name) {
+			return fmt.Errorf("unknown pattern %q", name)
+		}
+	}
+	if s.SeqOvlPattern != "" && s.SeqOvl == 0 {
+		return fmt.Errorf("seqovl_pattern requires seqovl")
+	}
+	if s.Kind == "udplen" && (s.Increment < -64000 || s.Increment > 64000 || s.Increment == 0 || s.Min < 0 || s.Max < 0 || s.Min > 65507 || s.Max > 65507 || s.Max != 0 && s.Min > s.Max) {
+		return fmt.Errorf("invalid udplen bounds")
+	}
+	if s.Delay < 0 || time.Duration(s.Delay) > 10*time.Second {
+		return fmt.Errorf("stage delay must be 0..10s")
+	}
 	if s.SeqOvl < 0 || s.SeqOvl > 65535 || s.Repeats < 0 || s.Repeats > 16 || s.IPTTL < 0 || s.IPTTL > 255 {
 		return fmt.Errorf("stage numeric parameter outside bounds")
 	}
@@ -266,7 +231,7 @@ func validateDesyncStage(s DesyncStage) error {
 			return fmt.Errorf("ip_autottl outside TTL bounds")
 		}
 	}
-	if !desyncContains([]string{"", "rnd"}, s.IPID) {
+	if !desyncContains([]string{"", "rnd", "zero"}, s.IPID) {
 		return fmt.Errorf("unsupported ip_id %q", s.IPID)
 	}
 	flags := make(map[string]bool)
@@ -314,7 +279,7 @@ func validateDesyncStagePositions(spec string, tcpRange bool) error {
 			return fmt.Errorf("unsupported pos %q", part)
 		}
 		if n, err := strconv.Atoi(part); err == nil {
-			if n < 1 || n > 65535 {
+			if n == 0 || n < -65535 || n > 65535 {
 				return fmt.Errorf("pos outside payload bounds")
 			}
 		} else if offset := strings.IndexAny(part, "+-"); offset >= 0 {
@@ -329,83 +294,21 @@ func validateDesyncStagePositions(spec string, tcpRange bool) error {
 	return nil
 }
 
-var desyncZapretInit = regexp.MustCompile(`^public_tls_pattern=assert\(tls_mod\(fake_default_tls,'sni=([^']+)'\),'experimental TLS SNI failed'\)$`)
+// Named blobs are pinned Flowseal fixtures; custom data uses hex: or base64:.
+var DesyncBlobs = []string{"fake_default_tls", "reasm_data", "0x00000000", "zero4", "tls_google", "tls_4pda", "tls_sferum", "quic_google", "quic_google2", "quic_google3", "discord", "stun"}
 
-func compileDesyncZapret(row desyncZapretRow) ([]DesyncStage, error) {
-	var initializer string
-	if row.Init != "" {
-		match := desyncZapretInit.FindStringSubmatch(row.Init)
-		if match == nil || !validDesyncStageHost(match[1]) {
-			return nil, fmt.Errorf("unsupported initializer %q", row.Init)
-		}
-		initializer = "sni=" + match[1]
+func ValidDesyncBlob(name string) bool {
+	if desyncContains(DesyncBlobs, name) {
+		return true
 	}
-	if len(row.Args) < 2 || row.Args[0] != "--payload=tls_client_hello" {
-		return nil, fmt.Errorf("expected TLS ClientHello payload selector")
+	var data []byte
+	var err error
+	if strings.HasPrefix(name, "hex:") {
+		data, err = hex.DecodeString(strings.TrimPrefix(name, "hex:"))
+	} else if strings.HasPrefix(name, "base64:") {
+		data, err = base64.StdEncoding.Strict().DecodeString(strings.TrimPrefix(name, "base64:"))
+	} else {
+		return false
 	}
-	var chain []DesyncStage
-	usedInit := false
-	for _, arg := range row.Args[1:] {
-		if !strings.HasPrefix(arg, "--lua-desync=") {
-			return nil, fmt.Errorf("unsupported catalogue argument %q", arg)
-		}
-		parts := strings.Split(strings.TrimPrefix(arg, "--lua-desync="), ":")
-		values := map[string]any{"kind": parts[0]}
-		for _, token := range parts[1:] {
-			key, value, hasValue := strings.Cut(token, "=")
-			if !desyncStageArgument(parts[0], key) || key == "kind" {
-				return nil, fmt.Errorf("unsupported stage argument %q", token)
-			}
-			if _, duplicate := values[key]; duplicate {
-				return nil, fmt.Errorf("duplicate stage argument %q", key)
-			}
-			switch key {
-			case "disorder_after", "nofake2", "nodrop", "tcp_ts_up", "tcp_md5", "badsum":
-				if hasValue {
-					return nil, fmt.Errorf("%s must be a flag", key)
-				}
-				values[key] = true
-			case "seqovl", "repeats", "tcp_seq", "tcp_ack", "tcp_ts", "ip_ttl":
-				if !hasValue {
-					return nil, fmt.Errorf("%s requires an integer", key)
-				}
-				n, err := strconv.ParseInt(value, 10, 32)
-				if err != nil {
-					return nil, fmt.Errorf("%s: %w", key, err)
-				}
-				values[key] = n
-			default:
-				if !hasValue || value == "" {
-					return nil, fmt.Errorf("%s requires a value", key)
-				}
-				values[key] = value
-			}
-		}
-		if values["blob"] == "public_tls_pattern" {
-			if initializer == "" {
-				return nil, fmt.Errorf("public_tls_pattern requires initializer")
-			}
-			values["blob"] = "fake_default_tls"
-			mods, _ := values["tls_mod"].(string)
-			if mods == "" {
-				values["tls_mod"] = initializer
-			} else {
-				values["tls_mod"] = initializer + "," + mods
-			}
-			usedInit = true
-		}
-		data, err := json.Marshal(values)
-		if err != nil {
-			return nil, err
-		}
-		var stage DesyncStage
-		if err = json.Unmarshal(data, &stage); err != nil {
-			return nil, err
-		}
-		chain = append(chain, stage)
-	}
-	if initializer != "" && !usedInit {
-		return nil, fmt.Errorf("unused catalogue initializer")
-	}
-	return chain, ValidateDesyncChain(chain)
+	return err == nil && len(data) > 0 && len(data) <= 60000
 }

@@ -17,13 +17,13 @@ import (
 )
 
 func TestDesyncProductionUDPDestinationTTL(t *testing.T) {
-	for _, keep := range []bool{true, false} {
+	for _, keep := range []bool{true} {
 		for _, packet := range []bool{true, false} {
 			t.Run(fmt.Sprintf("keep=%t/packet=%t", keep, packet), func(t *testing.T) {
 				if !keep && os.Geteuid() != 0 {
 					t.Skip("raw fake injection requires CAP_NET_RAW")
 				}
-				instance := regressionBox(t, fmt.Sprintf(`{"log":{"disabled":true},"outbounds":[{"type":"desync","tag":"dpi","mode":"none","udp_mode":"stun","udp_keep_socket":%t,"udp_ttl":3,"udp_out_range":"1:3","udp_fake_payload":"RkFLRQ=="}]}`, keep))
+				instance := regressionBox(t, `{"log":{"disabled":true},"outbounds":[{"type":"desync","tag":"dpi","profiles":[{"network":"udp","payload":["stun"],"out_range":"1:3","stages":[{"kind":"fake","blob":"hex:46414b45","ip_ttl":3}]}]}]}`)
 				out, _ := instance.Outbound().Outbound("dpi")
 				v4, err := net.ListenPacket("udp4", "127.0.0.1:0")
 				if err != nil {

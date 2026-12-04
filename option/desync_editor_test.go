@@ -41,9 +41,9 @@ func TestDecodeDesyncStrategy(t *testing.T) {
 		input string
 		valid bool
 	}{
-		{"explicit values", `{"preset":"custom","auto_tune":false,"seqovl":0}`, true},
-		{"typed string", `mode=fake_split auto_tune=false repeats=2`, true},
-		{"stage array", `mode=chain chain=[{"kind":"tcpseg","pos":"0,1"}]`, true},
+		{"explicit values", `{"preset":"split","auto_tune":false,"profiles":[]}`, true},
+		{"typed string", `preset=flowseal-general auto_tune=false`, true},
+		{"stage array", `profiles=[{"network":"tcp","stages":[{"kind":"tcpseg","pos":"0,1"}]}]`, true},
 		{"mark JSON", `{"routing_mark":123}`, false},
 		{"interface JSON", `{"bind_interface":"wan"}`, false},
 		{"detour token", `detour=proxy`, false},
@@ -85,35 +85,5 @@ func TestDesyncPresetDescriptions(t *testing.T) {
 				t.Fatal("editor recipe differs from effective core defaults")
 			}
 		})
-	}
-}
-
-func TestDesyncCompositePresence(t *testing.T) {
-	t.Parallel()
-	input := `{"mode":"chain","chain":[{"kind":"tcpseg","pos":"0,1","tcp_seq":0,"badsum":false}]}`
-	options, err := DecodeDesyncStrategy(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, normalize := range []bool{false, true} {
-		if normalize {
-			options, err = NormalizeDesyncOptions(options)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		data, err := json.Marshal(options)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var value struct {
-			Chain []map[string]any `json:"chain"`
-		}
-		if err = json.Unmarshal(data, &value); err != nil {
-			t.Fatal(err)
-		}
-		if value.Chain[0]["tcp_seq"] != float64(0) || value.Chain[0]["badsum"] != false {
-			t.Fatalf("lost explicit stage values: %s", data)
-		}
 	}
 }

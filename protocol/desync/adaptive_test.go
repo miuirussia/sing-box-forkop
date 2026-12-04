@@ -91,10 +91,12 @@ func adaptiveForTest(t *testing.T) *Adaptive {
 		t.Fatal(err)
 	}
 	a := NewAdaptive("test", o)
-	catalog := []option.DesyncOptions{o, o, o}
-	catalog[0].Mode = "split"
-	catalog[1].Mode = "tlsrec"
-	catalog[2].Mode = "multi_split"
+	catalog := []option.DesyncOptions{cloneDesyncOptions(o), cloneDesyncOptions(o), cloneDesyncOptions(o)}
+	catalog[0].Profiles[0].Stages[0].Kind = "split"
+	catalog[1].Profiles[0].Stages[0].Kind = "tlsrec"
+	catalog[1].Profiles[0].Stages[0].Pos = "6"
+	catalog[2].Profiles[0].Stages[0].Kind = "split"
+	catalog[2].Profiles[0].Stages[0].Pos = "2"
 	a.setCatalog(catalog)
 	t.Cleanup(func() { _ = a.Close() })
 	return a
@@ -222,10 +224,10 @@ func TestAdaptivePersistence(t *testing.T) {
 	if err := b.Load(); err != nil {
 		t.Fatal(err)
 	}
-	if b.ranked(keys, 3)[0].Mode != "tlsrec" {
+	if b.ranked(keys, 3)[0].Profiles[0].Stages[0].Kind != "tlsrec" {
 		t.Fatal("did not restore learned winner")
 	}
-	if b.ranked(destinationKeys(M.ParseSocksaddr("example.com:443"), 1), 1)[0].Mode == "tlsrec" {
+	if b.ranked(destinationKeys(M.ParseSocksaddr("example.com:443"), 1), 1)[0].Profiles[0].Stages[0].Kind == "tlsrec" {
 		t.Fatal("route generation reused stale winner")
 	}
 	if err := b.Clear(); err != nil {

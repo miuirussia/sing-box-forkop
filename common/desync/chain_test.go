@@ -12,33 +12,53 @@ import (
 func TestZapretAllProfilePlans(t *testing.T) {
 	real := testHello(t, "www.example.com")
 	before := bytes.Clone(real)
-	for _, profile := range option.DesyncZapretProfiles() {
-		t.Run(profile.Preset, func(t *testing.T) {
-			packets, _, err := chainPlan(real, profile.Chain, 52)
-			if err != nil {
-				t.Fatal(err)
+	for _, name := range []string{"flowseal-general", "flowseal-youtube", "flowseal-simple", "flowseal-fake-tls-auto"} {
+		off := false
+		options, err := option.NormalizeDesyncOptions(option.DesyncOptions{Preset: name, AutoTune: &off})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, profile := range options.Profiles {
+			if profile.Network != "tcp" {
+				continue
 			}
-			if len(packets) == 0 {
-				t.Fatal("profile produced no packets")
-			}
-			for _, packet := range packets {
-				if len(packet.Payload) == 0 || len(packet.Payload) > 60000 || packet.Modifiers == nil || packet.Fake || packet.Decoy {
-					t.Fatalf("invalid exact chain packet: %+v", packet)
+			t.Run(name+"/"+profile.Name, func(t *testing.T) {
+				packets, _, err := chainPlan(real, profile.Stages, 52)
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			if !bytes.Equal(real, before) {
-				t.Fatal("profile modified the application ClientHello")
-			}
-		})
+				if len(packets) == 0 {
+					t.Fatal("profile produced no packets")
+				}
+				for _, packet := range packets {
+					if len(packet.Payload) == 0 || len(packet.Payload) > 60000 || packet.Modifiers == nil || packet.Fake || packet.Decoy {
+						t.Fatalf("invalid exact chain packet: %+v", packet)
+					}
+				}
+				if !bytes.Equal(real, before) {
+					t.Fatal("profile modified the application ClientHello")
+				}
+			})
+		}
 	}
 }
 
 func TestZapretSNILessProfilePlans(t *testing.T) {
 	real := testHello(t, "")
 	before := bytes.Clone(real)
-	for _, profile := range option.DesyncZapretProfiles() {
-		if _, _, err := chainPlan(real, profile.Chain, 52); err != nil {
-			t.Errorf("%s rejected a valid SNI-less ClientHello: %v", profile.Preset, err)
+	for _, name := range []string{"flowseal-general", "flowseal-youtube", "flowseal-simple", "flowseal-fake-tls-auto"} {
+		off := false
+		options, err := option.NormalizeDesyncOptions(option.DesyncOptions{Preset: name, AutoTune: &off})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, profile := range options.Profiles {
+			if profile.Network != "tcp" {
+				continue
+			}
+			if _, _, err := chainPlan(real, profile.Stages, 52); err != nil {
+				t.Errorf("%s rejected a valid SNI-less ClientHello: %v", name, err)
+			}
 		}
 	}
 	if !bytes.Equal(real, before) {
@@ -168,11 +188,10 @@ func TestChainMarkersAndUnrelatedTraffic(t *testing.T) {
 			t.Errorf("%s = %d/%v, want %d", token, n, ok, want)
 		}
 	}
-	for _, input := range [][]byte{[]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), {1, 2, 3}} {
-		packets, _, err := chainPlan(input, []option.DesyncStage{{Kind: "fake", Blob: "fake_default_tls"}}, 0)
-		if err != nil || len(packets) != 0 {
-			t.Fatal("TLS-only chain injected into another protocol")
-		}
+	input := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	packets, _, err := chainPlan(input, []option.DesyncStage{{Kind: "multisplit", Pos: "midsld"}}, 0)
+	if err != nil || len(packets) != 2 {
+		t.Fatalf("HTTP markers not applied: %v", err)
 	}
 	cuts := chainCuts(real, fmt.Sprintf("1,1,122000,midsld,%d", hp.mid+1))
 	if !slices.Equal(cuts, []int{1, hp.mid + 1}) {

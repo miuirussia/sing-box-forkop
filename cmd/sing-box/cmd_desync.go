@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strconv"
 
 	engine "github.com/sagernet/sing-box/common/desync"
 	"github.com/sagernet/sing-box/option"
@@ -80,19 +79,23 @@ func newDesyncCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writeDesyncJSON(cmd, map[string]any{"version": 1, "presets": presets})
+			return writeDesyncJSON(cmd, map[string]any{"version": 2, "presets": presets})
 		},
 	})
-	root.AddCommand(&cobra.Command{Use: "profiles [number]", Short: "List or inspect Zapret Golden/Silver profiles", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		profiles := option.DesyncZapretProfiles()
+	root.AddCommand(&cobra.Command{Use: "profiles [preset]", Short: "Inspect built-in programs", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if len(args) == 0 {
-			return writeDesyncJSON(cmd, profiles)
+			descriptions, err := option.DesyncPresetDescriptions()
+			if err != nil {
+				return err
+			}
+			return writeDesyncJSON(cmd, descriptions)
 		}
-		number, err := strconv.Atoi(args[0])
-		if err != nil || number < 1 || number > len(profiles) {
-			return fmt.Errorf("profile number must be 1..%d", len(profiles))
+		off := false
+		o, err := option.NormalizeDesyncOptions(option.DesyncOptions{Preset: args[0], AutoTune: &off})
+		if err != nil {
+			return err
 		}
-		return writeDesyncJSON(cmd, profiles[number-1])
+		return writeDesyncJSON(cmd, o.Profiles)
 	}})
 	return root
 }

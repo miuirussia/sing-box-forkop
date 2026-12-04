@@ -22,7 +22,7 @@ func (n partitionNetwork) NetworkInterfaces() []adapter.NetworkInterface {
 }
 
 func TestManualStrategyDiagnostics(t *testing.T) {
-	options := strategyForTest(t, `{"mode":"split","split_pos":"1","delay":"5ms"}`)
+	options := strategyForTest(t, `{"profiles":[{"network":"tcp","stages":[{"kind":"split","pos":"1","delay":"5ms"}]}]}`)
 	out := &Outbound{options: options}
 	stats := out.DesyncStats()
 	if stats.Version != 1 || stats.Current != strategyID(options) || stats.Reason != "manual strategy" {
@@ -50,7 +50,7 @@ func TestAdaptiveRouteUpdateAndRestart(t *testing.T) {
 			destination := M.ParseSocksaddr("example.com:443")
 			learn := func(out *Outbound, mode string) {
 				for _, candidate := range out.adaptive.catalog {
-					if candidate.Mode == mode {
+					if candidate.Profiles[0].Stages[0].Pos == mode {
 						out.adaptive.observe(destinationKeys(destination, out.networkPartition()), strategyID(candidate), "response", true, time.Millisecond)
 						break
 					}
@@ -60,34 +60,34 @@ func TestAdaptiveRouteUpdateAndRestart(t *testing.T) {
 				}
 			}
 			winner := func(out *Outbound) string {
-				return out.adaptive.ranked(destinationKeys(destination, out.networkPartition()), 1)[0].Mode
+				return out.adaptive.ranked(destinationKeys(destination, out.networkPartition()), 1)[0].Profiles[0].Stages[0].Pos
 			}
-			learn(first, "tlsrec")
+			learn(first, "6")
 			if err := first.adaptive.Close(); err != nil {
 				t.Fatal(err)
 			}
 			current := open()
-			if winner(current) != "tlsrec" {
+			if winner(current) != "6" {
 				t.Fatal("ordinary restart discarded learned strategy")
 			}
 			previous := current.networkPartition()
 			current.InterfaceUpdated(context.Background())
-			if current.networkPartition() == previous || winner(current) == "tlsrec" {
+			if current.networkPartition() == previous || winner(current) == "6" {
 				t.Fatal("route update reused the old strategy with an unchanged network fingerprint")
 			}
 			if err := current.adaptive.Close(); err != nil {
 				t.Fatal(err)
 			}
 			current = open()
-			if current.networkPartition() == previous || winner(current) == "tlsrec" {
+			if current.networkPartition() == previous || winner(current) == "6" {
 				t.Fatal("restart before new observations resurrected pre-update learning")
 			}
-			learn(current, "multi_split")
+			learn(current, "2")
 			if err := current.adaptive.Close(); err != nil {
 				t.Fatal(err)
 			}
 			restarted := open()
-			if restarted.networkPartition() != current.networkPartition() || winner(restarted) != "multi_split" {
+			if restarted.networkPartition() != current.networkPartition() || winner(restarted) != "2" {
 				t.Fatal("restart failed to restore learning from the updated route")
 			}
 		})

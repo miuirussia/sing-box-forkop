@@ -47,7 +47,7 @@ func TestDesyncResolvedAndSniffedHostsLearnSeparately(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") }))
 	defer server.Close()
 	actual := M.ParseSocksaddr(server.Listener.Addr().String())
-	instance := regressionBox(t, `{"log":{"disabled":true},"outbounds":[{"type":"desync","tag":"dpi","preset":"auto","mode":"none"}]}`)
+	instance := regressionBox(t, `{"log":{"disabled":true},"outbounds":[{"type":"desync","tag":"dpi","preset":"auto","profiles":[]}]}`)
 	out, _ := instance.Outbound().Outbound("dpi")
 	for _, host := range []string{"alpha.shared.example.com", "beta.shared.example.com", "sniffed.example.net"} {
 		t.Run(host, func(t *testing.T) {
@@ -83,7 +83,7 @@ func TestDesyncResolvedAndSniffedHostsLearnSeparately(t *testing.T) {
 					t.Fatalf("host statistics merged: %s %+v", key, entry)
 				}
 				for id, score := range entry.Strategies {
-					if !strings.HasPrefix(id, "none:") || score.Success != 1 {
+					if !strings.HasPrefix(id, "v2:") || score.Success != 1 {
 						t.Fatalf("host statistics merged: %s %+v", key, entry)
 					}
 				}
@@ -99,7 +99,7 @@ func TestDesyncProductionHalfClosePreservesResponse(t *testing.T) {
 	for _, options := range []string{
 		`"preset":"split"`,
 		`"preset":"auto"`,
-		`"preset":"auto","mode":"none"`,
+		`"preset":"auto","profiles":[]`,
 	} {
 		t.Run(options, func(t *testing.T) {
 			listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -157,7 +157,7 @@ func TestDesyncProductionHalfClosePreservesResponse(t *testing.T) {
 }
 
 func TestDesyncProductionSOCKSCascadePreservesBinaryHandshake(t *testing.T) {
-	for _, mode := range []string{"split", "tlsrec", "fake_split", "multi_disorder"} {
+	for _, mode := range []string{"split", "tlsrec", "flowseal-general", "flowseal-fake-tls-auto"} {
 		t.Run(mode, func(t *testing.T) {
 			server, err := net.Listen("tcp4", "127.0.0.1:0")
 			if err != nil {
@@ -203,7 +203,7 @@ func TestDesyncProductionSOCKSCascadePreservesBinaryHandshake(t *testing.T) {
 				result <- err
 			}()
 			address := M.ParseSocksaddr(server.Addr().String())
-			config := fmt.Sprintf(`{"log":{"disabled":true},"outbounds":[{"type":"desync","tag":"dpi","preset":"auto","mode":%q},{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":%d,"detour":"dpi"}]}`, mode, address.Port)
+			config := fmt.Sprintf(`{"log":{"disabled":true},"outbounds":[{"type":"desync","tag":"dpi","preset":%q,"auto_tune":true},{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":%d,"detour":"dpi"}]}`, mode, address.Port)
 			instance := regressionBox(t, config)
 			proxy, _ := instance.Outbound().Outbound("proxy")
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

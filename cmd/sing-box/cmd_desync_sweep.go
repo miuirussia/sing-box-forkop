@@ -100,7 +100,7 @@ func resolveDesyncSweepTarget(ctx context.Context, o option.DesyncOptions, targe
 
 func runDesyncSweep(ctx context.Context, options []option.DesyncOptions, target, protocol, sni, httpHost string, maxBytes int64, dnsServers []string, timeout time.Duration, attempts int, progress io.Writer) desyncSweepResult {
 	off := false
-	baseline, _ := option.NormalizeDesyncOptions(option.DesyncOptions{Mode: "none", AutoTune: &off, DialerOptions: options[0].DialerOptions})
+	baseline, _ := option.NormalizeDesyncOptions(option.DesyncOptions{Preset: "none", AutoTune: &off, DialerOptions: options[0].DialerOptions})
 	result := desyncSweepResult{Protocol: protocol, Target: target, Attempts: attempts, Baseline: desyncSweepCandidate{Name: "direct", Options: baseline}}
 	for i, o := range options {
 		name := fmt.Sprintf("candidate-%d", i+1)

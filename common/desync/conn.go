@@ -2,17 +2,12 @@ package desync
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
-	"slices"
-	"sort"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/common/tlsspoof"
@@ -21,8 +16,6 @@ import (
 )
 
 const assemblyTimeout = 250 * time.Millisecond
-
-var poolCounter atomic.Uint64
 
 type Conn struct {
 	net.Conn
@@ -55,42 +48,33 @@ func NewConn(ctx context.Context, conn net.Conn, o option.DesyncOptions) (net.Co
 		return nil, err
 	}
 
-	if err := verifyScale(conn, o.WScale, o.WScaleExplicit); err != nil {
-		return nil, err
-	}
-	if o.WScale != 0 || o.WScaleExplicit {
-		if err := restoreScaleBuffer(conn); err != nil {
-			return nil, err
-		}
-	}
-	if (o.Mode == "" || o.Mode == "none") && o.HTTPMod == "" {
+	if !hasNetwork(o, "tcp") {
 		return conn, nil
 	}
-	o.FakeSNIPool = append([]string(nil), o.FakeSNIPool...)
-	o.Chain = append([]option.DesyncStage(nil), o.Chain...)
 	c := &Conn{Conn: conn, ctx: ctx, opts: o, closed: make(chan struct{}), changed: make(chan struct{})}
-	if rawMode(o.Mode) || o.SegmentOrder != "" || o.IPFrag != 0 || o.SeqOvl != 0 || o.WSize != 0 {
-		s, err := tlsspoof.NewDesyncSession(conn)
-		if err != nil {
-			return nil, err
+	// Publish the repair-aware reader before any concurrent I/O or copy
+	// unwrapping. The session opens its raw socket only if a raw stage runs.
+	for _, profile := range o.Profiles {
+		if profile.Network != "tcp" {
+			continue
 		}
-		c.raw = s
+		for _, stage := range profile.Stages {
+			if rawStage(stage) {
+				var err error
+				c.raw, err = tlsspoof.NewDesyncSession(conn)
+				if err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
+		if c.raw != nil {
+			break
+		}
 	}
-	if chainNeedsTTL(o.Chain) {
+	if needsTTL(o) {
 		c.incomingTTL, _ = observedIncomingTTL(conn)
 	}
-	if o.AutoTTL {
-		ttl, ok := observedConnectionTTL(conn)
-		if ok {
-			if o.TTL > 0 {
-				ttl = min(ttl, o.TTL)
-			}
-			c.opts.TTL = ttl
-		} else if o.TTL == 0 {
-			return nil, fmt.Errorf("desync: autottl has no route observation and no fallback TTL")
-		}
-	}
-
 	c.stopContext = context.AfterFunc(ctx, func() { c.closeUnderlying() })
 	return c, nil
 }
@@ -208,224 +192,44 @@ func (c *Conn) flush(transform bool) (err error) {
 		}
 		return writeAll(c.Conn, b)
 	}
-	o := c.opts
-	if o.Mode == "chain" {
-		return c.flushChain(b)
-	}
-	if o.HTTPMod != "" {
-		b, err = transformHTTP(b, o.HTTPMod)
-		if err != nil {
-			return err
-		}
-	}
-	if o.Mode == "" || o.Mode == "none" {
+	profile := selectProfile(c.opts, "tcp", c.Conn.RemoteAddr(), payloadType(b))
+	if profile == nil {
 		return writeAll(c.Conn, b)
 	}
-	isTLS := initialTLSRecord(b)
-	hp, hostErr := flightHostname(b)
-	// Host-relative strategies pass unrelated protocols through unchanged.
-	specs := []string{o.SplitPos}
-	if isTLS && o.Mode == "tlsrec" && o.TLSRecPos != "" {
-		specs = []string{o.TLSRecPos}
-	} else if isTLS && o.TLSRecFirst {
-		specs = append(specs, o.TLSRecPos)
-	}
-	for _, spec := range specs {
-		for _, position := range strings.Split(spec, ",") {
-			position = strings.TrimSpace(position)
-			if position != "" && position[0] >= 'a' && position[0] <= 'z' && hostErr != nil {
-				return writeAll(c.Conn, b)
-			}
-		}
-	}
-	if hostErr != nil && (o.SegmentOrder == "sni_last" || o.HostFakeMode == "replace") {
-		return writeAll(c.Conn, b)
-	}
-	if o.Mode == "tlsrec" && !isTLS {
-		if c.raw == nil {
-			return writeAll(c.Conn, b)
-		}
-		o.Mode = "split"
-	}
-	spec := o.SplitPos
-	if spec == "" && (o.Mode == "tlsrec" || o.TLSRecFirst) && isTLS {
-		spec = "midsld"
-	}
-	if isTLS && (o.Mode == "tlsrec" || o.TLSRecFirst) {
-		recordSpec := o.TLSRecPos
-		if recordSpec == "" {
-			recordSpec = spec
-		}
-		recordCuts, e := positions(b, recordSpec)
-		if e != nil {
-			return e
-		}
-		b, err = recordSplit(b, recordCuts)
-		if err != nil {
-			return err
-		}
-		hp, hostErr = flightHostname(b)
-	}
-	var cuts []int
-	if o.Mode == "tlsrec" {
-		for p := 0; p+5 <= len(b) && b[p] == 22; {
-			p += 5 + int(b[p+3])<<8 + int(b[p+4])
-			if p < len(b) {
-				cuts = append(cuts, p)
-			}
-		}
-	} else {
-		cuts, err = positions(b, spec)
-		if err != nil {
-			if (o.Mode == "fake" || o.Mode == "oob") && o.IPFrag == 0 && o.SeqOvl == 0 && o.WSize == 0 && !o.TLSRecFirst {
-				cuts = nil
-			} else {
+	stages := matchingStages(profile.Stages, payloadType(b))
+	// Record layout is a preprocessing step; validation requires it before sends.
+	if len(stages) > 0 && stages[0].Kind == "tlsrec" {
+		cuts := chainCuts(b, stages[0].Pos)
+		if initialTLSRecord(b) && len(cuts) > 0 {
+			b, err = recordSplit(b, cuts)
+			if err != nil {
 				return err
 			}
 		}
+		stages = stages[1:]
 	}
-	replaceHost := o.Mode == "hostfakesplit" && o.HostFakeMode == "replace"
-	if replaceHost {
-		if hp.start > 0 {
-			cuts = append(cuts, hp.start)
-		}
-		if hp.end < len(b) {
-			cuts = append(cuts, hp.end)
-		}
-		sort.Ints(cuts)
-		cuts = slices.Compact(cuts)
+	if len(stages) == 0 {
+		return writeAll(c.Conn, b)
 	}
-	bounds := append(append([]int{0}, cuts...), len(b))
-	orderSpec := o.SegmentOrder
-	if orderSpec == "" && (strings.Contains(o.Mode, "disorder") || o.Mode == "disoob") {
-		orderSpec = "reverse"
-	}
-	hostStart, hostEnd := -1, -1
-	if hostErr == nil {
-		hostStart, hostEnd = hp.start, hp.end
-	}
-	order, err := segmentOrder(orderSpec, bounds, hostStart, hostEnd)
-	if err != nil {
-		return err
-	}
-	interleaved := o.FakePlacement == "between" || o.FakePlacement == "before_between"
-	if interleaved && len(order) < 2 {
-		return fmt.Errorf("desync: interleaved fake placement needs at least two segments")
-	}
-	var fake []byte
-	if fakeMode(o.Mode) && (o.FakePayload != "" || hostErr == nil) {
-		sni := o.FakeSNI
-		if len(o.FakeSNIPool) > 0 {
-			sni = o.FakeSNIPool[(poolCounter.Add(1)-1)%uint64(len(o.FakeSNIPool))]
-		}
-		if replaceHost {
-			name := sni
-			if !isTLS {
-				name = o.FakeHost
+	if len(stages) == 1 && stages[0].Kind == "split" {
+		start := 0
+		for _, end := range append(chainCuts(b, stages[0].Pos), len(b)) {
+			if err = c.check(); err != nil {
+				return err
 			}
-			fake, err = hostDecoy(b, name)
-		} else {
-			custom, _ := base64.StdEncoding.DecodeString(o.FakePayload)
-			fake, err = fakePayload(b, sni, o.FakeHost, custom)
-			if err == nil && isTLS {
-				fake, err = transformFakeTLS(fake, o.FakeTLSRandom, o.FakeTLSSize, o.FakeTLSTemplate)
+			if err = writeAll(c.Conn, b[start:end]); err != nil {
+				return err
 			}
-		}
-		if err != nil {
-			return err
-		}
-	}
-	fakeDelay := time.Duration(o.FakeDelay)
-	if fakeDelay == 0 && !o.IsExplicit("fake_delay") {
-		fakeDelay = time.Duration(o.Delay)
-	}
-	sendFake := func() error {
-		for i := 0; i < max(1, o.Repeats) && len(fake) > 0; i++ {
-			if e := c.check(); e != nil {
-				return e
-			}
-			packet := tlsspoof.DesyncPacket{Payload: fake, Fake: !replaceHost, Decoy: replaceHost, Fooling: o.Fooling, TTL: o.TTL, Fragment: o.IPFrag, Window: o.WSize, Urgent: o.Mode == "oob" || o.Mode == "disoob"}
-			if e := c.raw.Send(packet); e != nil {
-				return e
-			}
-			if e := c.pause(fakeDelay); e != nil {
-				return e
-			}
-		}
-		return nil
-	}
-	sendReal := c.raw != nil && (orderSpec != "" || interleaved || replaceHost || o.IPFrag != 0 || o.SeqOvl != 0 || o.WSize != 0)
-	if sendReal {
-		if err = c.check(); err != nil {
-			return err
-		}
-		if err = c.raw.Queue(b); err != nil {
-			return err
-		}
-	}
-	if o.FakePlacement != "between" {
-		if err = sendFake(); err != nil {
-			return err
-		}
-	}
-	if c.raw != nil {
-		// Original bytes are already queued without network transmission.
-		// Only these raw segments perform the initial send.
-		if sendReal {
-			for step, idx := range order {
-				start, end := bounds[idx], bounds[idx+1]
-				if o.SeqOvl > 0 && start > 0 {
-					start = max(0, start-o.SeqOvl)
-				}
-				for off := start; off < end; {
-					n := min(end-off, 1200)
-					if o.IPFrag > 0 {
-						n = min(end-off, 60000)
-					}
-					if err = c.check(); err != nil {
-						return err
-					}
-					if err = c.raw.Send(tlsspoof.DesyncPacket{Payload: b[off : off+n], Offset: off, Fragment: o.IPFrag, Window: o.WSize}); err != nil {
-						return err
-					}
-					off += n
-				}
-				if err = c.pause(time.Duration(o.Delay)); err != nil {
+			start = end
+			if end < len(b) {
+				if err = c.pause(time.Duration(stages[0].Delay)); err != nil {
 					return err
 				}
-				if interleaved && step+1 < len(order) {
-					if err = sendFake(); err != nil {
-						return err
-					}
-				}
 			}
 		}
-		if err = c.raw.Close(); err != nil {
-			return err
-		}
-	}
-	if sendReal {
 		return nil
 	}
-	if o.Mode == "fake" || o.Mode == "oob" {
-		return writeAll(c.Conn, b)
-	}
-	start := 0
-	for _, end := range append(cuts, len(b)) {
-		if err = c.check(); err != nil {
-			return err
-		}
-		if err = writeAll(c.Conn, b[start:end]); err != nil {
-			return err
-		}
-		start = end
-		if end < len(b) {
-			if err = c.pause(time.Duration(o.Delay)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return c.flushStages(b, stages)
 }
 
 func initialTLSRecord(b []byte) bool {

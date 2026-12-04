@@ -26,7 +26,7 @@ func TestDesyncProductionCacheRestored(t *testing.T) {
 		t.Helper()
 		ctx := Context(context.Background())
 		var opts option.Options
-		config := fmt.Sprintf(`{"log":{"disabled":true},"experimental":{"cache_file":{"enabled":true,"path":%s}},"outbounds":[{"type":"desync","tag":"dpi","preset":"auto","mode":"none"}]}`, cachePath)
+		config := fmt.Sprintf(`{"log":{"disabled":true},"experimental":{"cache_file":{"enabled":true,"path":%s}},"outbounds":[{"type":"desync","tag":"dpi","preset":"auto","profiles":[]}]}`, cachePath)
 		if err := SJSON.UnmarshalContext(ctx, []byte(config), &opts); err != nil {
 			t.Fatal(err)
 		}

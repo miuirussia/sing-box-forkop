@@ -43,7 +43,7 @@ func (c *shortConn) bytes() []byte {
 func TestConnAssemblesAndHandlesShortWrites(t *testing.T) {
 	hello := testHello(t, "www.example.com")
 	target := &shortConn{chunk: 7}
-	wrapped, err := NewConn(context.Background(), target, option.DesyncOptions{Mode: "multi_split", SplitPos: "sniext+1,midsld,endhost-1"})
+	wrapped, err := NewConn(context.Background(), target, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "sniext+1,midsld,endhost-1"}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestConnAssemblesAndHandlesShortWrites(t *testing.T) {
 func TestConnDoesNotReplayAfterPartialFailure(t *testing.T) {
 	failure := errors.New("injected write failure")
 	target := &shortConn{chunk: 3, err: failure}
-	wrapped, err := NewConn(context.Background(), target, option.DesyncOptions{Mode: "split", SplitPos: "1"})
+	wrapped, err := NewConn(context.Background(), target, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestConnDeadlineAndCloseInterruptDelay(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			target := &shortConn{chunk: 999}
-			wrapped, err := NewConn(ctx, target, option.DesyncOptions{Mode: "split", SplitPos: "1", Delay: badoption.Duration(5 * time.Second)})
+			wrapped, err := NewConn(ctx, target, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1", Delay: badoption.Duration(5 * time.Second)}}}}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -124,7 +124,7 @@ func TestConnDeadlineAndCloseInterruptDelay(t *testing.T) {
 }
 func TestConnAssemblyTimeoutFlushesOriginal(t *testing.T) {
 	target := &shortConn{chunk: 2}
-	wrapped, err := NewConn(context.Background(), target, option.DesyncOptions{Mode: "split", SplitPos: "midsld"})
+	wrapped, err := NewConn(context.Background(), target, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "midsld"}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}

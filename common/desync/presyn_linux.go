@@ -1,7 +1,6 @@
 package desync
 
 import (
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,34 +10,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sagernet/sing-box/common/tlsspoof"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	"golang.org/x/sys/unix"
 )
 
-func validatePreSYN(o option.DesyncOptions) error {
-	if o.WScale < 0 || o.WScale > 14 {
-		return fmt.Errorf("desync: wscale must be 0..14")
-	}
-	if o.WSize > 0 && o.WScale > 0 {
-		return fmt.Errorf("desync: an exact small wsize and a positive wscale cannot share Linux TCP_WINDOW_CLAMP; use either parameter")
-	}
-	if o.SynData != "" {
-		payload, err := base64.StdEncoding.Strict().DecodeString(o.SynData)
-		if err != nil || len(payload) < 1 || len(payload) > 1200 {
-			return fmt.Errorf("desync: syndata requires a base64 fake SYN payload of 1..1200 bytes")
-		}
-	}
-	return nil
-}
-
 func preSYNControl(o option.DesyncOptions) (control.Func, error) {
-	if err := validatePreSYN(o); err != nil {
-		return nil, err
-	}
-	if o.SynData == "" && o.WScale == 0 && !o.WScaleExplicit && !o.AutoTTL && !chainNeedsTTL(o.Chain) {
+	if !needsTTL(o) {
 		return nil, nil
 	}
 	return func(network, address string, conn syscall.RawConn) error {
@@ -47,132 +26,12 @@ func preSYNControl(o option.DesyncOptions) (control.Func, error) {
 		}
 		dst, err := netip.ParseAddrPort(address)
 		if err != nil {
-			return fmt.Errorf("desync: pre-SYN destination: %w", err)
-		}
-		var operationErr error
-		err = conn.Control(func(raw uintptr) {
-			fd := int(raw)
-			if o.WScale != 0 || o.WScaleExplicit {
-				// Linux selects ilog2(min(max(space, rmem_max), clamp))-15.
-				// Set the clamp and, only if needed, enough locked receive space.
-				// No global sysctl or other connection is changed.
-				clamp := 65535 << o.WScale
-				operationErr = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, clamp)
-				if operationErr != nil {
-					return
-				}
-				if o.WScale > 0 {
-					// tcp_full_space accounts for skb overhead; requesting only
-					// the power-of-two threshold can negotiate one scale lower.
-					target := clamp
-					buffer, e := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
-					if e != nil {
-						operationErr = e
-						return
-					}
-					if buffer < target {
-						cookie, cookieErr := unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_COOKIE)
-						if cookieErr != nil {
-							operationErr = cookieErr
-							return
-						}
-						if operationErr = rememberScaleBuffer(cookie, buffer, fd); operationErr != nil {
-							return
-						}
-						operationErr = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, target)
-						if operationErr == nil {
-							buffer, operationErr = unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
-						}
-						if operationErr == nil && buffer < target {
-							operationErr = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, target)
-						}
-						if operationErr != nil {
-							operationErr = fmt.Errorf("desync: wscale=%d needs more receive space (CAP_NET_ADMIN for SO_RCVBUFFORCE): %w", o.WScale, operationErr)
-							return
-						}
-					}
-				}
-			}
-			if o.AutoTTL || chainNeedsTTL(o.Chain) {
-				operationErr = observeSYNACK(fd, dst)
-				if operationErr != nil {
-					return
-				}
-			}
-			if o.SynData != "" {
-				var source netip.Addr
-				if dst.Addr().Is4() && o.Inet4BindAddress != nil {
-					source = o.Inet4BindAddress.Build(netip.IPv4Unspecified())
-				} else if dst.Addr().Is6() && o.Inet6BindAddress != nil {
-					source = o.Inet6BindAddress.Build(netip.IPv6Unspecified())
-				}
-				payload, _ := base64.StdEncoding.Strict().DecodeString(o.SynData)
-				operationErr = tlsspoof.InjectSYNPayload(fd, dst, source, payload, o.TTL)
-			}
-		})
-		return errors.Join(err, operationErr)
-	}, nil
-}
-
-type initialScaleBuffer struct {
-	size   int
-	socket int
-}
-
-var initialScaleBuffers = struct {
-	sync.Mutex
-	entries map[uint64]initialScaleBuffer
-}{entries: make(map[uint64]initialScaleBuffer)}
-
-func rememberScaleBuffer(cookie uint64, size, socket int) error {
-	initialScaleBuffers.Lock()
-	defer initialScaleBuffers.Unlock()
-	if len(initialScaleBuffers.entries) >= 4096 {
-		// Failed dials never reach NewConn. Reap only closed/reused sockets;
-		// an arbitrary TTL could discard the restoration state of a live,
-		// legitimately slow connect(). Socket cookies prevent fd-reuse races.
-		for key, value := range initialScaleBuffers.entries {
-			actual, err := unix.GetsockoptUint64(value.socket, unix.SOL_SOCKET, unix.SO_COOKIE)
-			if err != nil || actual != key {
-				delete(initialScaleBuffers.entries, key)
-			}
-		}
-	}
-	if len(initialScaleBuffers.entries) >= 4096 {
-		return fmt.Errorf("desync: too many pending SYN window configurations")
-	}
-	initialScaleBuffers.entries[cookie] = initialScaleBuffer{size, socket}
-	return nil
-}
-
-// Window scaling is fixed by the handshake, so the temporary receive-buffer
-// increase can be undone before any ClientHello/application bytes are sent.
-// In particular, a large advertised scale must not leave a router with a 2GiB
-// receive queue for the lifetime of every connection.
-func restoreScaleBuffer(conn net.Conn) error {
-	sc, ok := common.Cast[syscall.Conn](conn)
-	if !ok {
-		return nil
-	}
-	return control.Conn(sc, func(raw uintptr) error {
-		fd := int(raw)
-		cookie, err := unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_COOKIE)
-		if err != nil {
 			return err
 		}
-		initialScaleBuffers.Lock()
-		original, found := initialScaleBuffers.entries[cookie]
-		delete(initialScaleBuffers.entries, cookie)
-		initialScaleBuffers.Unlock()
-		if !found {
-			return nil
-		}
-		// Linux returns twice the requested SO_RCVBUF value.
-		if err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, original.size/2); err != nil {
-			return fmt.Errorf("desync: restore initial receive buffer: %w", err)
-		}
-		return nil
-	})
+		var operationErr error
+		err = conn.Control(func(raw uintptr) { operationErr = observeSYNACK(int(raw), dst) })
+		return errors.Join(err, operationErr)
+	}, nil
 }
 
 var synObservations = struct {
@@ -311,11 +170,6 @@ func observeSYNACK(tcpSocket int, dst netip.AddrPort) error {
 		}
 	}()
 	return nil
-}
-
-func observedConnectionTTL(conn net.Conn) (int, bool) {
-	entry, ok := connectionTTLObservation(conn)
-	return entry.ttl, ok
 }
 
 func observedIncomingTTL(conn net.Conn) (int, bool) {

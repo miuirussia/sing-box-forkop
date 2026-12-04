@@ -21,9 +21,11 @@ func dialLocalWith(t *testing.T, dialControl func(fd int)) (*net.TCPConn, chan [
 	require.NoError(t, err)
 	received := make(chan []byte, 1)
 	served := make(chan struct{})
+	accepted := make(chan struct{})
 	go func() {
 		defer close(served)
 		conn, err := listener.Accept()
+		close(accepted)
 		if err != nil {
 			return
 		}
@@ -41,6 +43,8 @@ func dialLocalWith(t *testing.T, dialControl func(fd int)) (*net.TCPConn, chan [
 	}}
 	client, err := dialer.DialContext(context.Background(), "tcp4", listener.Addr().String())
 	require.NoError(t, err)
+	// Descriptor snapshots must include the accepted socket in their baseline.
+	<-accepted
 	// the server's side is closed before the next test counts descriptors
 	t.Cleanup(func() {
 		client.Close()

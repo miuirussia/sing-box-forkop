@@ -16,7 +16,7 @@ import (
 )
 
 func TestDesyncCLIConversion(t *testing.T) {
-	for _, args := range [][]string{{"capabilities"}, {"import", "preset=auto auto_tune=false"}, {"check", `{"preset":"split"}`}, {"export", `{"preset":"GT2","udp_keep_socket":false}`}, {"check", `{"mode":"fake_split","tlsrec_first":true,"tlsrec_pos":"midsld","split_pos":"sni+1,endhost-1","segment_order":"2,1,3","fake_placement":"between","fake_delay":"0s","fake_tls_random":true,"fake_tls_size":4096,"fake_tls_template":"compact","http_mod":"hcsmix,rmspace","udp_mode":"quic","quic_split_pos":"1,midsld","quic_order":"reverse"}`}} {
+	for _, args := range [][]string{{"capabilities"}, {"import", "preset=auto auto_tune=false"}, {"check", `{"preset":"split"}`}, {"export", `{"preset":"flowseal-general","auto_tune":false}`}, {"check", `{"profiles":[{"network":"tcp","stages":[{"kind":"tlsrec","pos":"6"},{"kind":"multisplit","pos":"1,midsld","seqovl":681,"seqovl_pattern":"tls_google"}]}]}`}} {
 		cmd := newDesyncCommand()
 		var out bytes.Buffer
 		cmd.SetOut(&out)
@@ -30,7 +30,7 @@ func TestDesyncCLIConversion(t *testing.T) {
 		if args[0] != "export" && !json.Valid(out.Bytes()) {
 			t.Fatalf("%v: invalid json %s", args, out.String())
 		}
-		if args[0] == "export" && !strings.Contains(out.String(), "udp_keep_socket=false") {
+		if args[0] == "export" && !strings.Contains(out.String(), `"profiles"`) {
 			t.Fatalf("export lost explicit false: %s", out.String())
 		}
 	}
@@ -46,7 +46,7 @@ func TestDesyncCLIHTTPProbe(t *testing.T) {
 	defer server.Close()
 	dir := t.TempDir()
 	optionsFile := filepath.Join(dir, "strategy.json")
-	if err := os.WriteFile(optionsFile, []byte(`{"mode":"split","split_pos":"1"}`), 0600); err != nil {
+	if err := os.WriteFile(optionsFile, []byte(`{"preset":"split"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	outputFile := filepath.Join(dir, "result.json")
@@ -81,45 +81,32 @@ func TestDesyncCLIRejectsInvalidLimits(t *testing.T) {
 	}
 }
 
-func TestDesyncCLIFoolingContract(t *testing.T) {
+func TestDesyncCLIProgramContract(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("fake strategies require Linux")
+		t.Skip("raw TCP requires Linux")
 	}
-	for _, token := range []string{"", "none", "badseq", "badack", "badsum", "md5", "md5_badack", "badseq_badack_badsum", "datanoack", "hopbyhop", "destopt", "ipfrag", "ts", "badtimestamp"} {
-		t.Run("fooling="+token, func(t *testing.T) {
-			input, _ := json.Marshal(map[string]any{"mode": "fake_split", "fooling": token, "auto_tune": false, "seqovl": 0})
-			run := func(verb, input string) string {
-				t.Helper()
-				cmd := newDesyncCommand()
-				var out bytes.Buffer
-				cmd.SetOut(&out)
-				cmd.SetArgs([]string{verb, input})
-				if err := cmd.Execute(); err != nil {
-					t.Fatal(err)
-				}
-				return out.String()
-			}
-			canonical := run("check", string(input))
-			converted := run("check", run("export", canonical))
-			if canonical != converted {
-				t.Fatalf("roundtrip changed strategy: %s -> %s", canonical, converted)
-			}
-			var got map[string]any
-			if err := json.Unmarshal([]byte(converted), &got); err != nil {
-				t.Fatal(err)
-			}
-			if got["fooling"] != token || got["auto_tune"] != false || got["seqovl"] != float64(0) {
-				t.Fatalf("lost explicit options: %s", converted)
-			}
-		})
+	input := `{"profiles":[{"network":"tcp","stages":[{"kind":"fake","blob":"zero4","tcp_seq":-10000,"tcp_ack":-66000,"repeats":6},{"kind":"multidisorder","pos":"1,midsld"}]}],"auto_tune":false}`
+	run := func(verb, input string) string {
+		t.Helper()
+		cmd := newDesyncCommand()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{verb, input})
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
 	}
-	for _, token := range []string{"magic", "badseq_magic", "badseq_badsum", "ts_badack"} {
-		t.Run("reject="+token, func(t *testing.T) {
-			cmd := newDesyncCommand()
-			cmd.SetArgs([]string{"check", "mode=fake_split fooling=" + token})
-			if err := cmd.Execute(); err == nil {
-				t.Fatal("accepted unsupported fooling")
-			}
-		})
+	canonical := run("check", input)
+	converted := run("check", run("export", canonical))
+	if canonical != converted {
+		t.Fatalf("program changed: %s -> %s", canonical, converted)
+	}
+	for _, input := range []string{`mode=split`, `preset=zapret-21`, `{"profiles":[{"network":"tcp","stages":[{"kind":"fake","blob":"absent"}]}]}`} {
+		cmd := newDesyncCommand()
+		cmd.SetArgs([]string{"check", input})
+		if err := cmd.Execute(); err == nil {
+			t.Fatal("obsolete or invalid program accepted")
+		}
 	}
 }

@@ -39,7 +39,7 @@ func TestDesyncProbeUsesExplicitDNS(t *testing.T) {
 	cmd := newDesyncCommand()
 	var output bytes.Buffer
 	cmd.SetOut(&output)
-	cmd.SetArgs([]string{"probe", "--strategy", "mode=split split_pos=1", "--target", "http://probe.example:" + port, "--protocol", "http", "--dns-server", "udp://" + socket.LocalAddr().String(), "--timeout", "3s"})
+	cmd.SetArgs([]string{"probe", "--strategy", "preset=split", "--target", "http://probe.example:" + port, "--protocol", "http", "--dns-server", "udp://" + socket.LocalAddr().String(), "--timeout", "3s"})
 	if err = cmd.Execute(); err != nil {
 		t.Fatal(err)
 	}

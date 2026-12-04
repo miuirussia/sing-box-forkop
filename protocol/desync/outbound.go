@@ -23,7 +23,7 @@ import (
 	"github.com/sagernet/sing/service"
 )
 
-const Capability = "forkop-desync-v1"
+const Capability = "forkop-desync-v2"
 
 func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.DesyncOptions](registry, C.TypeDesync, NewOutbound)
@@ -51,7 +51,6 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	options.SocketControl = socketControl
-	options.SocketControlOwnsBind = options.SynData != ""
 	options.UDPFragmentDefault = true
 	d, err := dialer.NewWithOptions(dialer.Options{Context: ctx, Options: options.DialerOptions, RemoteIsDomain: true, DirectOutbound: true})
 	if err != nil {
@@ -129,7 +128,6 @@ func (h *Outbound) dialTCP(ctx context.Context, lifetime context.Context, destin
 		}
 		dialOptions := opts.DialerOptions
 		dialOptions.SocketControl = socketControl
-		dialOptions.SocketControlOwnsBind = opts.SynData != ""
 		tcpDialer, err = dialer.NewWithOptions(dialer.Options{Context: h.ctx, Options: dialOptions, RemoteIsDomain: true, DirectOutbound: true})
 		if err != nil {
 			return nil, err

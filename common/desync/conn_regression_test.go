@@ -22,7 +22,7 @@ func (c *flightWrites) Write(p []byte) (int, error) {
 }
 
 func TestSemanticStrategyPassesUnrelatedProtocols(t *testing.T) {
-	for _, mode := range []string{"split", "multi_split", "tlsrec"} {
+	for _, mode := range []string{"split", "tlsrec"} {
 		for _, tc := range []struct {
 			name string
 			data []byte
@@ -35,7 +35,7 @@ func TestSemanticStrategyPassesUnrelatedProtocols(t *testing.T) {
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				target := new(flightWrites)
-				conn, err := NewConn(context.Background(), target, option.DesyncOptions{Mode: mode, SplitPos: "midsld"})
+				conn, err := NewConn(context.Background(), target, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: mode, Pos: "midsld"}}}}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -53,7 +53,7 @@ func TestSemanticStrategyPassesUnrelatedProtocols(t *testing.T) {
 
 func TestNumericStrategyStillSplitsBinaryFlight(t *testing.T) {
 	target := new(flightWrites)
-	conn, err := NewConn(context.Background(), target, option.DesyncOptions{Mode: "split", SplitPos: "1"})
+	conn, err := NewConn(context.Background(), target, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,22 +67,23 @@ func TestNumericStrategyStillSplitsBinaryFlight(t *testing.T) {
 	}
 }
 
-func TestSemanticOffsetOutsideExistingHostStillFails(t *testing.T) {
+func TestUnresolvedMarkerPassesUnchanged(t *testing.T) {
 	target := new(flightWrites)
-	conn, err := NewConn(context.Background(), target, option.DesyncOptions{Mode: "split", SplitPos: "midsld+99999"})
+	conn, err := NewConn(context.Background(), target, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "midsld+1000"}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err = conn.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")); err == nil {
-		t.Fatal("invalid offset was ignored")
+	real := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	if _, err = conn.Write(real); err != nil || !bytes.Equal(real, target.Bytes()) {
+		t.Fatalf("unresolved marker changed data: %v", err)
 	}
 }
 
 func TestCloseWritePartialFlushFailureIsTerminal(t *testing.T) {
 	failure := errors.New("partial initial flush failed")
 	target := &shortConn{chunk: 3, err: failure}
-	conn, err := NewConn(context.Background(), target, option.DesyncOptions{Mode: "split", SplitPos: "1"})
+	conn, err := NewConn(context.Background(), target, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +126,7 @@ func (c *pendingFlightConn) SetWriteDeadline(deadline time.Time) error {
 
 func TestConnCopyHandoffWaitsForAsyncFlushAndDeadlineRestoration(t *testing.T) {
 	target := &pendingFlightConn{shortConn: shortConn{chunk: 999}, entered: make(chan struct{}), release: make(chan struct{})}
-	wrapped, err := NewConn(context.Background(), target, option.DesyncOptions{Mode: "split", SplitPos: "1"})
+	wrapped, err := NewConn(context.Background(), target, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +178,7 @@ func (c *failedRestoreConn) SetWriteDeadline(time.Time) error { return c.err }
 func TestConnCopyHandoffRejectsDeadlineRestoreFailure(t *testing.T) {
 	failure := errors.New("restore deadline failed")
 	target := &failedRestoreConn{shortConn: shortConn{chunk: 999}, err: failure}
-	wrapped, err := NewConn(context.Background(), target, option.DesyncOptions{Mode: "split", SplitPos: "1"})
+	wrapped, err := NewConn(context.Background(), target, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}

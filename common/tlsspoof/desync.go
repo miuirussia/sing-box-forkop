@@ -36,6 +36,7 @@ type DesyncPacketModifiers struct {
 	FlagsUnset     uint8
 	BadSum         bool
 	RandomIPID     bool
+	ZeroIPID       bool
 }
 
 // NewDesyncSession requires an established socket which has not carried data.

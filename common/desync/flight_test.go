@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"io"
 	"net"
-	"strings"
 	"testing"
 	"time"
 )
@@ -44,12 +42,9 @@ func TestFlightMarkersAndRecords(t *testing.T) {
 	for _, tc := range []struct {
 		name, spec string
 		want       int
-	}{{"sni", "sni", hp.start}, {"host offset", "host+1", hp.start + 1}, {"extension", "sniext+1", hp.extension + 1}, {"extensions length", "extlen", hp.extlen}, {"SLD center", "midsld-1", hp.start + 4 + 3 - 1}, {"end", "endhost-1", hp.end - 1}} {
+	}{{"sni", "sni", hp.start}, {"host offset", "host+1", hp.start + 1}, {"extension", "sniext+1", hp.extension + 5}, {"extensions length", "extlen", hp.extlen}, {"SLD center", "midsld-1", hp.start + 4 + 3 - 1}, {"end", "endhost-1", hp.end - 1}} {
 		t.Run(tc.name, func(t *testing.T) {
-			cuts, err := positions(b, tc.spec)
-			if err != nil {
-				t.Fatal(err)
-			}
+			cuts := chainCuts(b, tc.spec)
 			if cuts[0] != tc.want {
 				t.Fatalf("got %v want %d", cuts, tc.want)
 			}
@@ -66,14 +61,11 @@ func TestFlightMarkersAndRecords(t *testing.T) {
 	if !bytes.Equal(rv.handshake, v.handshake) {
 		t.Fatal("record splitting changed handshake")
 	}
-	cuts, err := positions(rec, "midsld")
-	if err != nil {
-		t.Fatal(err)
-	}
+	cuts := chainCuts(rec, "midsld")
 	if cuts[0] != hp.start+4+3+10 {
 		t.Fatalf("marker did not account for record headers: %v", cuts)
 	}
-	fake, err := fakePayload(rec, "a.different.example.net", "", nil)
+	fake, err := resolveBlob(rec, "reasm_data", "sni=a.different.example.net")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,14 +73,14 @@ func TestFlightMarkersAndRecords(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("fake hello: %v", err)
 	}
-	fp, err := tlsPositions(fv)
+	fp, err := tlsPositions(helloView{handshake: fv.handshake, wire: identity(len(fv.handshake))})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(fake[fp.start:fp.end]) != "a.different.example.net" {
+	if string(fv.handshake[fp.start:fp.end]) != "a.different.example.net" {
 		t.Fatal("fake SNI not replaced")
 	}
-	if binary.BigEndian.Uint16(fake[3:]) != uint16(len(fake)-5) {
+	if fv.end != len(fake) {
 		t.Fatal("fake record length")
 	}
 	for i := 1; i < len(b); i++ {
@@ -100,34 +92,11 @@ func TestFlightMarkersAndRecords(t *testing.T) {
 }
 func TestFlightHTTPAndValidation(t *testing.T) {
 	b := []byte("POST / HTTP/1.1\r\nhOsT: www.example.com\r\nContent-Length: 3\r\n\r\nabc")
-	pos, err := positions(b, "host+1,midsld,endhost-1,2,2")
-	if err != nil {
-		t.Fatal(err)
-	}
+	pos := chainCuts(b, "host+1,midsld,endhost-1,2,2")
 	if len(pos) != 4 {
 		t.Fatal(pos)
 	}
-	fake, err := fakePayload(b, "", "fake.example", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(fake), "hOsT: fake.example\r\n") || !bytes.HasSuffix(fake, []byte("abc")) {
-		t.Fatal(string(fake))
-	}
-	for _, spec := range []string{"0", "99999", "nope", "host+NaN", ",1"} {
-		t.Run(spec, func(t *testing.T) {
-			if _, err := positions(b, spec); err == nil {
-				t.Fatal("expected error")
-			}
-		})
-	}
-	for _, n := range []int{1, 3, 5} {
-		t.Run(strings.Repeat("x", n), func(t *testing.T) {
-			if _, err := recordSplit(testHello(t, "example.com"), []int{n}); err == nil {
-				t.Fatal("record header cut silently ignored")
-			}
-		})
-	}
+
 }
 func FuzzClientHello(f *testing.F) {
 	f.Add([]byte{22, 3, 1, 0, 2, 1, 0})
@@ -138,7 +107,7 @@ func FuzzClientHello(f *testing.F) {
 		}
 		_, _ = flightComplete(b)
 		if len(b) > 0 {
-			_, _ = positions(b, "sni,midsld")
+			_ = chainCuts(b, "sni,midsld")
 		}
 	})
 }

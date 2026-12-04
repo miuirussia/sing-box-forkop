@@ -1,6 +1,7 @@
 package desync
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -23,8 +24,8 @@ func chainNeedsTTL(stages []option.DesyncStage) bool {
 	return false
 }
 
-// chainPosition uses Zapret2's marker convention. In particular sniext points
-// to the extension payload, four bytes after the legacy engine's sniext marker.
+// chainPosition uses Zapret2's marker convention. sniext points to the
+// extension payload, after its four-byte type/length header.
 // Unresolved and out-of-range markers are skipped by the upstream handlers.
 func chainPosition(b []byte, token string) (int, bool) {
 	if n, err := strconv.Atoi(token); err == nil {
@@ -69,6 +70,18 @@ func chainPosition(b []byte, token string) (int, bool) {
 		}
 		n = v.wire[i+4]
 	case "midsld":
+		if !initialTLSRecord(b) {
+			host := string(b[hp.start:hp.end])
+			if strings.LastIndexByte(host, '.') <= 0 {
+				return 0, false
+			}
+			labels := strings.Split(host, ".")
+			n = hp.mid
+			if len(labels[len(labels)-2]) == 1 {
+				n++
+			}
+			break
+		}
 		v, complete, e := clientHello(b)
 		if e != nil || !complete {
 			return 0, false
@@ -193,6 +206,9 @@ func chainHost(n int, template string) ([]byte, error) {
 }
 
 func chainHostPart(data []byte, hp hostPositions, template string) ([]byte, error) {
+	if !initialTLSRecord(data) {
+		return chainHost(hp.end-hp.start, template)
+	}
 	v, complete, err := clientHello(data)
 	if err != nil || !complete {
 		return nil, fmt.Errorf("desync: incomplete host fake ClientHello")
@@ -220,28 +236,36 @@ func chainFlags(spec string) uint8 {
 	return flags
 }
 
+type plannedPacket struct {
+	tlsspoof.DesyncPacket
+	delay time.Duration
+}
+
 // chainPlan constructs the whole first flight before any injection. Stages
-// retain their own packet modifiers and run in source order. Legacy Fake's
-// protected sequence range is deliberately separate from this explicit chain.
+// retain their own packet modifiers and run in source order.
 // The second result is the original prefix replaced by a consuming stage.
-func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspoof.DesyncPacket, int, error) {
+func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]plannedPacket, int, error) {
 	if err := option.ValidateDesyncChain(stages); err != nil {
 		return nil, 0, err
 	}
-	if !initialTLSRecord(b) {
-		return nil, 0, nil
+	var err error
+	end := len(b)
+	if initialTLSRecord(b) {
+		v, complete, e := clientHello(b)
+		if e != nil || !complete {
+			return nil, 0, e
+		}
+		end = v.end
+	} else if at := bytes.Index(b, []byte("\r\n\r\n")); at >= 0 {
+		end = at + 4
 	}
-	v, complete, err := clientHello(b)
-	if err != nil || !complete {
-		return nil, 0, err
-	}
-	b = b[:v.end]
-	var packets []tlsspoof.DesyncPacket
+	b = b[:end]
+	var packets []plannedPacket
 	consumed := 0
 	for _, stage := range stages {
 		data := b
 		if stage.Blob != "" {
-			data, err = chainTLSBlob(b, stage.Blob, stage.TLSMod)
+			data, err = resolveBlob(b, stage.Blob, stage.TLSMod)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -249,10 +273,10 @@ func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspo
 		mods := &tlsspoof.DesyncPacketModifiers{
 			Sequence: stage.TCPSeq, Ack: stage.TCPAck, Timestamp: stage.TCPTS,
 			TimestampFirst: stage.TCPTSUp, MD5: stage.TCPMD5, BadSum: stage.BadSum,
-			RandomIPID: stage.IPID == "rnd",
-			FlagsSet:   chainFlags(stage.FlagsSet), FlagsUnset: chainFlags(stage.FlagsUnset),
+			RandomIPID: stage.IPID == "rnd", ZeroIPID: stage.IPID == "zero",
+			FlagsSet: chainFlags(stage.FlagsSet), FlagsUnset: chainFlags(stage.FlagsUnset),
 		}
-		realMods := &tlsspoof.DesyncPacketModifiers{TimestampFirst: stage.TCPTSUp, RandomIPID: stage.IPID == "rnd"}
+		realMods := &tlsspoof.DesyncPacketModifiers{TimestampFirst: stage.TCPTSUp, RandomIPID: stage.IPID == "rnd", ZeroIPID: stage.IPID == "zero"}
 		ttl := chainTTL(stage, incomingTTL)
 		add := func(payload []byte, offset int, fake bool) {
 			if len(payload) == 0 {
@@ -267,7 +291,7 @@ func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspo
 			for start := 0; start < len(payload); start += 60000 {
 				part := payload[start:min(start+60000, len(payload))]
 				for repeat := 0; repeat < repeats; repeat++ {
-					packets = append(packets, tlsspoof.DesyncPacket{Payload: part, Offset: offset + start, TTL: hopLimit, Modifiers: m})
+					packets = append(packets, plannedPacket{DesyncPacket: tlsspoof.DesyncPacket{Payload: part, Offset: offset + start, TTL: hopLimit, Modifiers: m}, delay: time.Duration(stage.Delay)})
 				}
 			}
 		}
@@ -275,7 +299,7 @@ func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspo
 		switch stage.Kind {
 		case "fake":
 			add(data, 0, true)
-		case "multisplit", "multidisorder":
+		case "split", "multisplit", "multidisorder":
 			cuts := chainCuts(data, stage.Pos)
 			if len(cuts) == 0 {
 				continue
@@ -289,13 +313,17 @@ func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspo
 				start, end := bounds[idx], bounds[idx+1]
 				part, offset := data[start:end], start
 				overlap := 0
-				if stage.Kind == "multisplit" && idx == 0 {
+				if (stage.Kind == "multisplit" || stage.Kind == "split") && idx == 0 {
 					overlap = stage.SeqOvl
 				} else if stage.Kind == "multidisorder" && idx == 1 && stage.SeqOvl < cuts[0] {
 					overlap = stage.SeqOvl
 				}
 				if overlap > 0 {
-					part = append(make([]byte, overlap), part...)
+					pattern, e := stagePattern(b, stage.SeqOvlPattern)
+					if e != nil {
+						return nil, 0, e
+					}
+					part = append(repeatPattern(pattern, overlap), part...)
 					offset -= overlap
 				}
 				add(part, offset, stage.Blob != "")
@@ -318,7 +346,11 @@ func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspo
 				add(zero, start, true)
 				part, offset := data[start:end], start
 				if stage.SeqOvl > 0 && (stage.Kind == "fakedsplit" && idx == 0 || stage.Kind == "fakeddisorder" && idx == 1 && stage.SeqOvl < pos) {
-					part = append(make([]byte, stage.SeqOvl), part...)
+					pattern, e := stagePattern(b, stage.SeqOvlPattern)
+					if e != nil {
+						return nil, 0, e
+					}
+					part = append(repeatPattern(pattern, stage.SeqOvl), part...)
 					offset -= stage.SeqOvl
 				}
 				add(part, offset, false)
@@ -370,7 +402,11 @@ func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspo
 			if start <= end {
 				part, offset := data[start:end+1], start
 				if stage.SeqOvl > 0 {
-					part = append(make([]byte, stage.SeqOvl), part...)
+					pattern, e := stagePattern(b, stage.SeqOvlPattern)
+					if e != nil {
+						return nil, 0, e
+					}
+					part = append(repeatPattern(pattern, stage.SeqOvl), part...)
 					offset -= stage.SeqOvl
 				}
 				add(part, offset, stage.Blob != "")
@@ -384,8 +420,8 @@ func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]tlsspo
 	return packets, consumed, nil
 }
 
-func (c *Conn) flushChain(b []byte) error {
-	packets, consumed, err := chainPlan(b, c.opts.Chain, c.incomingTTL)
+func (c *Conn) flushStages(b []byte, stages []option.DesyncStage) error {
+	packets, consumed, err := chainPlan(b, stages, c.incomingTTL)
 	if err != nil {
 		return err
 	}
@@ -410,12 +446,13 @@ func (c *Conn) flushChain(b []byte) error {
 		if err = c.check(); err != nil {
 			return err
 		}
-		if err = c.raw.Send(packet); err != nil {
+		if err = c.raw.Send(packet.DesyncPacket); err != nil {
 			return err
 		}
-		if err = c.pause(time.Duration(c.opts.Delay)); err != nil {
+		if err = c.pause(packet.delay); err != nil {
 			return err
 		}
+
 	}
 	// Consuming stages replace the ClientHello on the wire. Only the suffix
 	// following it (or the entire flight for non-consuming stages) is sent here.
@@ -423,4 +460,11 @@ func (c *Conn) flushChain(b []byte) error {
 		return err
 	}
 	return writeAll(c.Conn, b[consumed:])
+}
+
+func stagePattern(real []byte, name string) ([]byte, error) {
+	if name == "" {
+		return []byte{0}, nil
+	}
+	return resolveBlob(real, name, "")
 }

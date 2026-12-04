@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -139,83 +137,6 @@ func flightComplete(b []byte) (bool, error) {
 	}
 	return true, nil
 }
-func positions(b []byte, spec string) ([]int, error) {
-	if spec == "" {
-		spec = "1"
-	}
-	var hp hostPositions
-	var parsed bool
-	var out []int
-	for _, token := range strings.Split(spec, ",") {
-		token = strings.TrimSpace(token)
-		if token == "" {
-			return nil, fmt.Errorf("desync: empty split marker")
-		}
-		n, err := strconv.Atoi(token)
-		if err != nil {
-			base := token
-			delta := 0
-			for i := 1; i < len(token); i++ {
-				if token[i] == '+' || token[i] == '-' {
-					base = token[:i]
-					delta, err = strconv.Atoi(token[i:])
-					if err != nil {
-						return nil, fmt.Errorf("desync: invalid split offset %q", token)
-					}
-					break
-				}
-			}
-			if !parsed {
-				if b[0] == 22 {
-					v, ok, e := clientHello(b)
-					if e != nil {
-						return nil, e
-					}
-					if !ok {
-						return nil, fmt.Errorf("desync: incomplete ClientHello")
-					}
-					hp, err = tlsPositions(v)
-				} else {
-					hp, err = httpPositions(b)
-				}
-				if err != nil {
-					return nil, err
-				}
-				parsed = true
-			}
-			switch base {
-			case "sni", "host":
-				n = hp.start
-			case "endhost":
-				n = hp.end
-			case "sniext":
-				n = hp.extension
-			case "extlen":
-				n = hp.extlen
-			case "midsld":
-				n = hp.mid
-			default:
-				return nil, fmt.Errorf("desync: unknown split marker %q", base)
-			}
-			n += delta
-		}
-		if n <= 0 || n >= len(b) {
-			return nil, fmt.Errorf("desync: split %q outside first flight (%d bytes)", token, len(b))
-		}
-		out = append(out, n)
-	}
-	sort.Ints(out)
-	return compactPositions(out), nil
-}
-func compactPositions(in []int) []int {
-	out := in[:0]
-	for _, n := range in {
-		if len(out) == 0 || out[len(out)-1] != n {
-			out = append(out, n)
-		}
-	}
-	return out
-}
 
 // recordSplit adds only TLS record headers; handshake bytes are unchanged.
 func recordSplit(b []byte, cuts []int) ([]byte, error) {
@@ -250,54 +171,6 @@ func recordSplit(b []byte, cuts []int) ([]byte, error) {
 		}
 	}
 	return out, nil
-}
-func fakePayload(real []byte, sni, host string, custom []byte) ([]byte, error) {
-	if len(custom) > 0 {
-		return append([]byte(nil), custom...), nil
-	}
-	if real[0] == 22 {
-		v, ok, err := clientHello(real)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("desync: incomplete fake source")
-		}
-		h := append([]byte(nil), v.handshake...)
-		hp, err := tlsPositions(helloView{handshake: h, wire: identity(len(h))})
-		if err != nil {
-			return nil, err
-		}
-		if sni == "" {
-			sni = "www.example.com"
-		}
-		delta := len(sni) - (hp.end - hp.start)
-		h = append(append(append([]byte(nil), h[:hp.start]...), []byte(sni)...), h[hp.end:]...)
-		binary.BigEndian.PutUint16(h[hp.extension+2:], uint16(int(binary.BigEndian.Uint16(h[hp.extension+2:]))+delta))
-		binary.BigEndian.PutUint16(h[hp.extension+4:], uint16(len(sni)+3))
-		binary.BigEndian.PutUint16(h[hp.extension+7:], uint16(len(sni)))
-		binary.BigEndian.PutUint16(h[hp.extlen:], uint16(int(binary.BigEndian.Uint16(h[hp.extlen:]))+delta))
-		n := len(h) - 4
-		h[1] = byte(n >> 16)
-		h[2] = byte(n >> 8)
-		h[3] = byte(n)
-		var out []byte
-		for len(h) > 0 {
-			n := min(len(h), 16384)
-			out = append(out, 22, 3, 1, byte(n>>8), byte(n))
-			out = append(out, h[:n]...)
-			h = h[n:]
-		}
-		return out, nil
-	}
-	hp, err := httpPositions(real)
-	if err != nil {
-		return nil, err
-	}
-	if host == "" {
-		host = "www.example.com"
-	}
-	return append(append(append([]byte(nil), real[:hp.start]...), host...), real[hp.end:]...), nil
 }
 func identity(n int) []int {
 	v := make([]int, n)

@@ -10,7 +10,7 @@ import (
 )
 
 // fake_tls_clienthello_default from bol-van/zapret2, nfq2/params.c at
-// 4a33055448ce5f4e7acc704e1fbe0d8a8a6aa08d (the catalogue's pinned engine).
+// 4d635a68095c1828ce715d5a595ffcb4a1671ad7.
 // 680 bytes, SNI www.microsoft.com, SHA-256:
 // 11d33b3d926b1702a56a0757672e39ba6ec1ba113a7f8063b743d4c900bbc666.
 // Keep the source immutable; every invocation decodes its own copy.
@@ -32,9 +32,27 @@ type chainTLSMods struct {
 	sni                               string
 }
 
-// Blob names and the supported mod subset follow igareck/anti-dpi-for-russia
-// linux/data/catalogue.json at fb5049517f69ece3dd1499f8a507d9a2ef9fdfdf.
+// Blob names and TLS modifiers follow the Zapret2 strategy library.
 func chainTLSBlob(real []byte, blob string, mods string) ([]byte, error) {
+	var fake []byte
+	var err error
+	switch blob {
+	case "fake_default_tls":
+		fake, err = base64.StdEncoding.DecodeString(chainDefaultTLSBase64)
+	case "reasm_data":
+		fake, err = chainTLSFirstHello(real)
+	case "0x00000000":
+		fake = make([]byte, 4)
+	default:
+		return nil, fmt.Errorf("desync: unknown chain TLS blob %q", blob)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return modifyTLSBlob(real, fake, mods)
+}
+
+func modifyTLSBlob(real, fake []byte, mods string) ([]byte, error) {
 	var m chainTLSMods
 	if mods != "" {
 		for _, mod := range strings.Split(mods, ",") {
@@ -54,21 +72,6 @@ func chainTLSBlob(real []byte, blob string, mods string) ([]byte, error) {
 				return nil, fmt.Errorf("desync: unknown chain TLS mod %q", mod)
 			}
 		}
-	}
-	var fake []byte
-	var err error
-	switch blob {
-	case "fake_default_tls":
-		fake, err = base64.StdEncoding.DecodeString(chainDefaultTLSBase64)
-	case "reasm_data":
-		fake, err = chainTLSFirstHello(real)
-	case "0x00000000":
-		fake = make([]byte, 4)
-	default:
-		return nil, fmt.Errorf("desync: unknown chain TLS blob %q", blob)
-	}
-	if err != nil {
-		return nil, err
 	}
 	if mods == "" {
 		return fake, nil
@@ -114,7 +117,7 @@ func chainTLSFirstHello(real []byte) ([]byte, error) {
 
 // Port of TLSMod in nfq2/protocol.c at the revision above. Mods are flags:
 // SNI precedes rnd, which precedes dupsid, regardless of their textual order.
-// Unlike transformFakeTLS, rnd deliberately leaves key shares untouched.
+// rnd deliberately leaves key shares untouched.
 func chainTLSModify(real, fake []byte, m chainTLSMods, random io.Reader) ([]byte, error) {
 	v, complete, err := clientHello(fake)
 	if err != nil {
