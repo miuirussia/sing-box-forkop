@@ -65,6 +65,15 @@ func planUDP(b []byte, stages []option.DesyncStage) ([]udpAction, []byte, error)
 				return nil, nil, err
 			}
 			wire = append(append([]byte(nil), wire...), repeatPattern(pattern, stage.Increment)...)
+		case "stunpad":
+			if len(wire) < stage.Min || stage.Max > 0 && len(wire) > stage.Max {
+				continue
+			}
+			var err error
+			wire, err = padSTUN(wire, stage)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	return actions, wire, nil

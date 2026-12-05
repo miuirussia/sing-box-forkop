@@ -12,13 +12,14 @@ type UDPProtocolScores struct {
 }
 
 type ProtocolScore struct {
-	Success             uint64    `json:"success"`
-	Failure             uint64    `json:"failure"`
-	LatencyMS           float64   `json:"latency_ms"`
-	ConsecutiveFailures int       `json:"consecutive_failures,omitempty"`
-	BannedUntil         time.Time `json:"banned_until,omitempty"`
-	LastFailure         time.Time `json:"last_failure,omitempty"`
-	LastSuccess         time.Time `json:"last_success,omitempty"`
+	Diagnostics         *Diagnostics `json:"diagnostics,omitempty"`
+	Success             uint64       `json:"success"`
+	Failure             uint64       `json:"failure"`
+	LatencyMS           float64      `json:"latency_ms"`
+	ConsecutiveFailures int          `json:"consecutive_failures,omitempty"`
+	BannedUntil         time.Time    `json:"banned_until,omitempty"`
+	LastFailure         time.Time    `json:"last_failure,omitempty"`
+	LastSuccess         time.Time    `json:"last_success,omitempty"`
 }
 
 func (s Score) forProtocol(protocol string) Score {
@@ -37,7 +38,7 @@ func (s Score) forProtocol(protocol string) Score {
 		}
 	}
 	if p != nil {
-		return Score{Success: p.Success, Failure: p.Failure, LatencyMS: p.LatencyMS,
+		return Score{Diagnostics: p.Diagnostics, Success: p.Success, Failure: p.Failure, LatencyMS: p.LatencyMS,
 			ConsecutiveFailures: p.ConsecutiveFailures, BannedUntil: p.BannedUntil,
 			LastFailure: p.LastFailure, LastSuccess: p.LastSuccess}
 	}
@@ -61,7 +62,7 @@ func (s *Score) setProtocol(protocol string, value Score) {
 	if s.Protocols != nil {
 		owned = *s.Protocols
 	}
-	p := &ProtocolScore{Success: value.Success, Failure: value.Failure, LatencyMS: value.LatencyMS,
+	p := &ProtocolScore{Diagnostics: value.Diagnostics, Success: value.Success, Failure: value.Failure, LatencyMS: value.LatencyMS,
 		ConsecutiveFailures: value.ConsecutiveFailures, BannedUntil: value.BannedUntil,
 		LastFailure: value.LastFailure, LastSuccess: value.LastSuccess}
 	switch protocol {
@@ -78,11 +79,13 @@ func (s *Score) setProtocol(protocol string, value Score) {
 }
 
 func cloneScore(s Score) Score {
+	s.Diagnostics = cloneDiagnostics(s.Diagnostics)
 	if s.Protocols != nil {
 		owned := *s.Protocols
 		for _, slot := range []**ProtocolScore{&owned.QUIC, &owned.STUN, &owned.Discord} {
 			if *slot != nil {
 				copyScore := **slot
+				copyScore.Diagnostics = cloneDiagnostics(copyScore.Diagnostics)
 				*slot = &copyScore
 			}
 		}

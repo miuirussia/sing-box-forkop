@@ -26,7 +26,7 @@ func (c *feedbackPacketConn) ReadFrom(p []byte) (int, net.Addr, error)     { ret
 func (*feedbackPacketConn) Close() error                                   { return nil }
 
 func TestUDPFeedbackRequiresSuccessfulActualSend(t *testing.T) {
-	for _, scenario := range []string{"send error", "short write", "transform error", "fake error", "fast success", "fast failure", "timeout"} {
+	for _, scenario := range []string{"send error", "short write", "transform error", "fake error", "fast success", "fast failure", "fast STUN error", "timeout"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				a := adaptiveForTest(t)
@@ -42,7 +42,7 @@ func TestUDPFeedbackRequiresSuccessfulActualSend(t *testing.T) {
 				h := &Outbound{options: a.options, udpAdaptive: a}
 				destination := M.ParseSocksaddr("192.0.2.1:443")
 				payload := initialForLearning()
-				if scenario == "fast success" || scenario == "fast failure" {
+				if scenario == "fast success" || scenario == "fast failure" || scenario == "fast STUN error" {
 					payload = make([]byte, 20)
 					payload[1] = 1
 					binary.BigEndian.PutUint32(payload[4:], 0x2112a442)
@@ -52,18 +52,22 @@ func TestUDPFeedbackRequiresSuccessfulActualSend(t *testing.T) {
 				peer := new(feedbackPacketConn)
 				var wrapped net.PacketConn
 				peer.read = func(b []byte) (int, net.Addr, error) {
-					return copy(b, replyForTest(key, 32)), destination.UDPAddr(), nil
+					reply := replyForTest(key, 32)
+					if scenario == "fast STUN error" {
+						reply[1] |= 0x10
+					}
+					return copy(b, reply), destination.UDPAddr(), nil
 				}
 				peer.write = func(b []byte, _ net.Addr) (int, error) {
 					switch scenario {
-					case "fast success", "fast failure":
+					case "fast success", "fast failure", "fast STUN error":
 						if _, _, err := wrapped.ReadFrom(make([]byte, 1024)); err != nil {
 							t.Fatal(err)
 						}
 						if len(a.Stats().Entries) != 0 {
 							t.Error("reply promoted before actual send completed")
 						}
-						if scenario == "fast success" {
+						if scenario == "fast success" || scenario == "fast STUN error" {
 							return len(b), nil
 						}
 					case "short write":
@@ -96,6 +100,14 @@ func TestUDPFeedbackRequiresSuccessfulActualSend(t *testing.T) {
 				case "fast success":
 					if entry == nil || entry.Strategies[a.catalogIDs[0]].Verified != 1 {
 						t.Fatal("fast correlated reply lost after successful send")
+					}
+				case "fast STUN error":
+					if entry == nil {
+						t.Fatal("fast correlated STUN error was not observed")
+					}
+					score := entry.Strategies[a.catalogIDs[0]]
+					if score.Handshakes != 1 || score.Verified != 0 || score.Success != 0 || score.Failure != 0 {
+						t.Fatalf("STUN error became verified success or timeout: %+v", score)
 					}
 				case "timeout":
 					if entry == nil || entry.Strategies[a.catalogIDs[0]].Failure != 1 || entry.Strategies[a.catalogIDs[0]].QUICLastFailure.IsZero() {

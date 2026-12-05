@@ -48,8 +48,15 @@ func TestDesyncRejectsInvalidPrograms(t *testing.T) {
 		`{"profiles":[{"network":"tcp","stages":[{"kind":"fake","blob":"zero4"},{"kind":"tlsrec","pos":"6"}]}]}`,
 		`{"profiles":[{"network":"tcp","stages":[{"kind":"split","pos":"1"},{"kind":"fake","blob":"zero4"}]}]}`,
 		`{"profiles":[{"network":"udp","stages":[{"kind":"udplen","increment":65508}]}]}`,
+		`{"profiles":[{"network":"tcp","stages":[{"kind":"stunpad","increment":32}]}]}`,
+		`{"profiles":[{"network":"udp","stages":[{"kind":"stunpad","increment":0}]}]}`,
+		`{"profiles":[{"network":"udp","stages":[{"kind":"stunpad","increment":-1}]}]}`,
+		`{"profiles":[{"network":"udp","stages":[{"kind":"stunpad","increment":64001}]}]}`,
+		`{"profiles":[{"network":"udp","stages":[{"kind":"stunpad","increment":32,"tcp_md5":true}]}]}`,
+		`{"profiles":[{"network":"udp","stages":[{"kind":"stunpad","increment":32,"min":100,"max":50}]}]}`,
 		`{"auto_tune":false,"adaptive":{}}`, `{"adaptive":{"max_attempts":0}}`,
 		`{"adaptive":{"candidates":["zapret-1"]}}`,
+		`{"adaptive":{"candidates":["stun-padding"]}}`,
 	} {
 		t.Run(input, func(t *testing.T) {
 			var o DesyncOptions

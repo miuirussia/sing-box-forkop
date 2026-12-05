@@ -5,16 +5,31 @@ package option
 const DesyncFlowsealCommit = "7c8937de28e0cf6534e565f2ee3820450018e7f0"
 const DesyncZapretCommit = "4d635a68095c1828ce715d5a595ffcb4a1671ad7"
 
-var DesyncPresets = []string{"auto", "none", "split", "tlsrec", "flowseal-general", "flowseal-youtube", "flowseal-simple", "flowseal-fake-tls-auto", "fake-md5", "fake-autottl", "fake-tlsrec", "seven-disorder", "hostfake-md5", "sni-delete", "oob", "disoob", "ipfrag", "ipv6-hbh", "ipv6-destopt"}
+var DesyncPresets = []string{
+	"auto", "none", "split", "tlsrec", "flowseal-general", "flowseal-youtube", "flowseal-simple", "flowseal-fake-tls-auto",
+	"fake-md5", "fake-autottl", "fake-tlsrec", "seven-disorder", "hostfake-md5", "sni-delete", "oob", "disoob", "ipfrag", "ipv6-hbh", "ipv6-destopt",
+	"fake-md5-badack", "fake-badack", "fake-badsum", "fake-noack", "fake-finrst", "split-overlap", "stun-padding",
+}
 
 func desyncPreset(name string) ([]DesyncProfile, bool) {
 	tcp := func(stages ...DesyncStage) DesyncProfile {
 		return DesyncProfile{Network: "tcp", Payload: []string{"tls_client_hello", "http_req"}, Stages: stages}
 	}
 	switch name {
-	case "fake-md5", "fake-autottl", "fake-tlsrec", "sni-delete", "ipfrag", "ipv6-hbh", "ipv6-destopt":
+	case "fake-md5", "fake-autottl", "fake-tlsrec", "sni-delete", "ipfrag", "ipv6-hbh", "ipv6-destopt",
+		"fake-md5-badack", "fake-badack", "fake-badsum", "fake-noack", "fake-finrst":
 		fake := DesyncStage{Kind: "fake", Blob: "reasm_data", TLSMod: "rnd,sni=www.google.com", TCPMD5: true}
 		switch name {
+		case "fake-md5-badack":
+			fake.TCPAck = -66000
+		case "fake-badack":
+			fake.TCPMD5, fake.TCPAck = false, -66000
+		case "fake-badsum":
+			fake.TCPMD5, fake.BadSum = false, true
+		case "fake-noack":
+			fake.FlagsUnset = "ACK"
+		case "fake-finrst":
+			fake.FlagsSet, fake.TCPAck = "FIN,RST", -66000
 		case "fake-autottl":
 			fake.TCPMD5, fake.IPTTL, fake.IPAutoTTL = false, 3, "-1,2-10"
 		case "sni-delete":
@@ -31,6 +46,12 @@ func desyncPreset(name string) ([]DesyncProfile, bool) {
 			stages = append([]DesyncStage{{Kind: "tlsrec", Pos: "midsld"}}, stages...)
 		}
 		return []DesyncProfile{{Network: "tcp", Payload: []string{"tls_client_hello"}, Stages: stages}}, true
+	case "split-overlap":
+		return []DesyncProfile{tcp(DesyncStage{
+			Kind: "multisplit", Pos: "1,midsld", SeqOvl: 8, SeqOvlPattern: "tls_google",
+		})}, true
+	case "stun-padding":
+		return []DesyncProfile{{Network: "udp", Payload: []string{"stun"}, Stages: []DesyncStage{{Kind: "stunpad", Increment: 32}}}}, true
 	case "seven-disorder":
 		return []DesyncProfile{tcp(DesyncStage{Kind: "multidisorder", Pos: "1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"})}, true
 	case "hostfake-md5":

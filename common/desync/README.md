@@ -36,6 +36,9 @@ fakes use a namespace/routing-aware raw injector preserving the same source tupl
 per destination; `out_range` is inclusive and one-based (default first datagram).
 Fake TTL is restored before the real send, including on failure. `udplen` performs
 Zapret2 byte appending/truncation with optional size bounds and repeated pattern.
+`stunpad` separately adds a STUN Binding PADDING attribute with four-byte
+alignment and an updated message length. A valid final FINGERPRINT is recomputed;
+integrity-protected messages, RESPONSE-PORT and malformed messages pass unchanged.
 It does not decrypt or rebuild QUIC; original authenticated packet bytes remain
 unchanged when appending padding outside the packet. All operations are planned
 before sending any fake, so an invalid plan cannot partially execute.

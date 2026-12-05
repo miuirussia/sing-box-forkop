@@ -291,8 +291,12 @@ func NormalizeDesyncOptions(o DesyncOptions) (DesyncOptions, error) {
 			return o, fmt.Errorf("adaptive supports at most 32 candidates")
 		}
 		for _, name := range a.Candidates {
-			if !slices.Contains(DesyncPresets, name) || name == "auto" {
+			profiles, known := desyncPreset(name)
+			if !known || name == "auto" {
 				return o, fmt.Errorf("invalid adaptive candidate %q", name)
+			}
+			if len(profiles) > 0 && !slices.ContainsFunc(profiles, func(p DesyncProfile) bool { return p.Network == "tcp" }) {
+				return o, fmt.Errorf("adaptive candidate %q is UDP-only; use adaptive.programs for UDP profiles", name)
 			}
 		}
 		a.Candidates = slices.Clone(a.Candidates)
@@ -346,11 +350,11 @@ func ValidateDesyncProfile(p DesyncProfile) error {
 		if p.Network == "udp" && s.IPFragment != 0 {
 			return fmt.Errorf("ip_fragment requires TCP")
 		}
-		if p.Network == "udp" && s.Kind != "fake" && s.Kind != "udplen" {
+		if p.Network == "udp" && s.Kind != "fake" && s.Kind != "udplen" && s.Kind != "stunpad" {
 			return fmt.Errorf("%s requires TCP", s.Kind)
 		}
-		if p.Network == "tcp" && s.Kind == "udplen" {
-			return fmt.Errorf("udplen requires UDP")
+		if p.Network == "tcp" && (s.Kind == "udplen" || s.Kind == "stunpad") {
+			return fmt.Errorf("%s requires UDP", s.Kind)
 		}
 		if p.Network == "udp" && (s.TCPSeq != 0 || s.TCPAck != 0 || s.TCPTS != 0 || s.TCPTSUp || s.TCPMD5 || s.BadSum || s.FlagsSet != "" || s.FlagsUnset != "" || s.IPID != "" || s.TLSMod != "" || s.IPAutoTTL != "" || s.Delay != 0) {
 			return fmt.Errorf("TCP packet modifiers are not supported for UDP")

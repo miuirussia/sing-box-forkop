@@ -116,6 +116,7 @@ TCP обрабатывает первый ClientHello или HTTP-заголов
 | `tcpseg` | Дополнительный включительный TCP-диапазон, например `"pos": "0,1"` |
 | `oob`, `disoob` | Вставка отдельного urgent-байта по `pos`; `disoob` отправляет части в обратном порядке (Linux raw). Допускается только отдельная операция или после `tlsrec` |
 | `udplen` | Изменение длины UDP: `increment`, необязательные `min`, `max`, `pattern` |
+| `stunpad` | STUN PADDING: длина значения `increment` (1–64000), необязательные `min`, `max`, `pattern`; только UDP |
 
 `pos` — смещение от нуля или список смещений через запятую. Отрицательные
 значения отсчитываются от конца. Маркеры: `host`/`sni`, `endhost`, `midsld`,
@@ -153,12 +154,30 @@ UDP fake отправляется с исходного сокета и порт
 перед отправкой оригинала. `udplen` дописывает повторяемый `pattern` либо обрезает
 датаграмму при отрицательном `increment`; содержимое QUIC-пакета не пересобирается.
 
+`stunpad` добавляет атрибут PADDING (RFC 5780, раздел 7.6) к STUN Binding
+request/response. `increment` задаёт длину значения атрибута; на проводе также
+добавляются 4 байта заголовка и выравнивание до 4 байт. Длина STUN обновляется,
+FINGERPRINT остаётся последним и пересчитывается. Сообщения с MESSAGE-INTEGRITY,
+MESSAGE-INTEGRITY-SHA256 или несовместимым RESPONSE-PORT, повреждённые сообщения
+и остальные протоколы проходят без изменений. Семантика `udplen` не меняется.
+Готовый UDP-пресет `stun-padding` добавляет 32 байта значения PADDING к первой
+подходящей датаграмме; свой диапазон задаётся через `profiles[].out_range`.
+Ответ STUN с ошибкой (включая 420 при отсутствии поддержки PADDING) передаётся
+клиенту без изменений и остаётся неподтверждённым наблюдением в обучении.
+
 ## Автообучение
 
 Включается через `preset: "auto"` или `auto_tune: true`. По умолчанию проверяются
 `split`, `tlsrec`, четыре пресета `flowseal-*` и дополнительные комбинации
 `fake-md5`, `fake-autottl`, `fake-tlsrec`, `seven-disorder`, `hostfake-md5`,
-`sni-delete`, `oob`, `disoob`, `ipfrag`. Пресеты `ipv6-hbh` и `ipv6-destopt`
+`sni-delete`, `oob`, `disoob`, `ipfrag`. В конце каталога добавлены
+`fake-md5-badack`, `fake-badack`, `fake-badsum`, `fake-noack`, `fake-finrst`
+и `split-overlap`. Первые пять сочетают fake с `multidisorder`, последний —
+`multisplit` с перекрытием 8 байт. Новые TCP-пресеты используют существующие
+стадии и не меняют исходные параметры остальных пресетов. STUN padding включается
+явно пресетом `stun-padding` или UDP-профилем в `adaptive.programs`; стандартный
+UDP-каталог не меняется.
+Пресеты `ipv6-hbh` и `ipv6-destopt`
 выбираются явно для IPv6. Свой набор имён задаётся в `adaptive.candidates`;
 пустой массив оставляет только исходную TCP-стратегию. Дополнительные программы
 задаются в `adaptive.programs` (до 32 объектов с `name`, `profiles`, `socket`).
@@ -224,6 +243,16 @@ TCP и UDP имеют отдельные записи. `POST /desync/{pin,unpin,
 хоста, `unpin` возвращает автоматический выбор. Для UDP `relearn` снимает временные
 запреты и продолжает обучение на следующих реальных потоках. Авторизация совпадает
 с остальным Clash API.
+
+В каждой оценке стратегии поле `diagnostics` содержит фазу последнего наблюдения
+(`connect`, `first_flight`, `transfer`, `verification`, `udp`), причину и исход
+(`failure`, `suspected`, `observed`, `verified`). Фиксированные счётчики `counts`
+накапливают timeout, EOF, reset, TLS alert, stall, slow read, refused,
+unreachable, permission и прочие transport-ошибки. Они сохраняются в кэше;
+для UDP есть отдельные значения внутри `protocols.quic`, `protocols.stun`
+и `protocols.discord`. Это описание наблюдаемого поведения, а не утверждение
+о наличии DPI. Подозрение на деградацию не превращается в подтверждённый сбой,
+бан или успешную передачу; TLS/QUIC не подтверждаются по одному числу байт.
 
 ```sh
 sing-box desync state --outbound dpi

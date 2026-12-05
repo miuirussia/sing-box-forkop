@@ -29,6 +29,7 @@ type Store interface {
 }
 type Score struct {
 	Protocols           *UDPProtocolScores `json:"protocols,omitempty"`
+	Diagnostics         *Diagnostics       `json:"diagnostics,omitempty"`
 	Success             uint64             `json:"success"`
 	Failure             uint64             `json:"failure"`
 	LatencyMS           float64            `json:"latency_ms"`
@@ -514,9 +515,11 @@ func (a *Adaptive) recordUDP(keys []string, id, reason string, outcome observati
 		if protocol != "" {
 			p := s.forProtocol(protocol)
 			updateScore(&p, outcome, latency, now)
+			updateDiagnostics(&p, reason, outcome)
 			s.setProtocol(protocol, p)
 		}
 		updateScore(&s, outcome, latency, now)
+		updateDiagnostics(&s, reason, outcome)
 		if protocol == "quic" {
 			if outcome == outcomeVerified {
 				s.QUICLastSuccess = now

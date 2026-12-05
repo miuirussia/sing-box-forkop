@@ -122,6 +122,7 @@ type udpLearningRequest struct {
 	sent, inFlight   bool
 	pendingBytes     uint64
 	pendingAmbiguous bool
+	pendingError     bool
 }
 
 type udpLearning struct {
@@ -251,6 +252,7 @@ func (s *udpLearning) abortFlowLocked(flow *udpLearningFlow) {
 		flow.requests[i].inFlight = false
 		flow.requests[i].pendingBytes = 0
 		flow.requests[i].pendingAmbiguous = false
+		flow.requests[i].pendingError = false
 	}
 }
 
@@ -424,6 +426,7 @@ func (s *udpLearning) sent(payload []byte, addr net.Addr, success bool) {
 		if !success {
 			request.pendingBytes = 0
 			request.pendingAmbiguous = false
+			request.pendingError = false
 			return
 		}
 		request.sent = true
@@ -453,9 +456,11 @@ func (s *udpLearning) sent(payload []byte, addr net.Addr, success bool) {
 		}
 		n := request.pendingBytes
 		request.pendingBytes = 0
+		errorReply := request.pendingError
+		request.pendingError = false
 		flow.ambiguous = flow.ambiguous || request.pendingAmbiguous
 		request.pendingAmbiguous = false
-		s.receiveBytesLocked(flow, n)
+		s.receiveBytesLocked(flow, n, errorReply)
 		return
 	}
 }
@@ -581,16 +586,17 @@ func (s *udpLearning) receivePacketLocked(payload []byte, addr net.Addr) {
 				matched.pendingAmbiguous = true
 			}
 		} else if matched.sent {
-			s.receiveBytesLocked(flow, uint64(len(payload)))
+			s.receiveBytesLocked(flow, uint64(len(payload)), matched.key.errorResponse(payload))
 		} else if matched.inFlight {
 			// A reply can beat WriteTo's return. Retain only a bounded byte
 			// count and apply it once the corresponding actual send succeeds.
 			matched.pendingBytes = min(uint64(1<<20), matched.pendingBytes+uint64(len(payload)))
+			matched.pendingError = matched.pendingError || matched.key.errorResponse(payload)
 		}
 	}
 }
 
-func (s *udpLearning) receiveBytesLocked(flow *udpLearningFlow, n uint64) {
+func (s *udpLearning) receiveBytesLocked(flow *udpLearningFlow, n uint64, errorReply bool) {
 	if n == 0 || flow.reported {
 		return
 	}
@@ -599,6 +605,8 @@ func (s *udpLearning) receiveBytesLocked(flow *udpLearningFlow, n uint64) {
 		// Public CIDs, packet types and byte counts cannot authenticate QUIC
 		// application delivery. Even a matching large reply stays observed.
 		s.adaptive.recordUDP(flow.keys, flow.id, "QUIC response observed; transfer unverified", outcomeHandshake, time.Since(flow.start), flow.protocol)
+	} else if errorReply {
+		s.adaptive.recordUDP(flow.keys, flow.id, "STUN error response observed; transfer unverified", outcomeHandshake, time.Since(flow.start), flow.protocol)
 	} else {
 		s.adaptive.recordUDP(flow.keys, flow.id, "verified UDP transfer", outcomeVerified, time.Since(flow.start), flow.protocol)
 	}

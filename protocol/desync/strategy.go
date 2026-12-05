@@ -71,6 +71,7 @@ func adaptiveCatalog(o option.DesyncOptions) []option.DesyncOptions {
 	}
 	add(o)
 	names := []string{"split", "tlsrec", "flowseal-general", "flowseal-youtube", "flowseal-simple", "flowseal-fake-tls-auto", "fake-md5", "fake-autottl", "fake-tlsrec", "seven-disorder", "hostfake-md5", "sni-delete", "oob", "disoob", "ipfrag"}
+	names = append(names, "fake-md5-badack", "fake-badack", "fake-badsum", "fake-noack", "fake-finrst", "split-overlap")
 	if o.Adaptive != nil && o.Adaptive.Candidates != nil {
 		names = o.Adaptive.Candidates
 	}

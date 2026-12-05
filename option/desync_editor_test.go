@@ -44,6 +44,7 @@ func TestDecodeDesyncStrategy(t *testing.T) {
 		{"explicit values", `{"preset":"split","auto_tune":false,"profiles":[]}`, true},
 		{"typed string", `preset=flowseal-general auto_tune=false`, true},
 		{"stage array", `profiles=[{"network":"tcp","stages":[{"kind":"tcpseg","pos":"0,1"}]}]`, true},
+		{"STUN padding", `profiles=[{"network":"udp","payload":["stun"],"stages":[{"kind":"stunpad","increment":32,"pattern":"hex:abcd"}]}]`, true},
 		{"mark JSON", `{"routing_mark":123}`, false},
 		{"interface JSON", `{"bind_interface":"wan"}`, false},
 		{"detour token", `detour=proxy`, false},

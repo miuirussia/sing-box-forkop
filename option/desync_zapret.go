@@ -87,7 +87,7 @@ func (s *DesyncStage) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-var desyncChainKinds = []string{"fake", "multisplit", "multidisorder", "hostfakesplit", "fakeddisorder", "fakedsplit", "tcpseg", "split", "tlsrec", "udplen", "oob", "disoob"}
+var desyncChainKinds = []string{"fake", "multisplit", "multidisorder", "hostfakesplit", "fakeddisorder", "fakedsplit", "tcpseg", "split", "tlsrec", "udplen", "oob", "disoob", "stunpad"}
 
 // desyncStageArgument is the supported subset of Zapret2, rather than a pass
 // through for arbitrary Lua arguments. The same check covers JSON and source Args.
@@ -97,6 +97,9 @@ func desyncStageArgument(kind, key string) bool {
 	}
 	if kind == "oob" || kind == "disoob" {
 		return key == "kind" || key == "pos" || key == "delay" || key == "payload"
+	}
+	if kind == "stunpad" {
+		return key == "kind" || key == "payload" || key == "increment" || key == "min" || key == "max" || key == "pattern"
 	}
 	switch key {
 	case "sni_pool":
@@ -169,7 +172,7 @@ func validateDesyncStage(s DesyncStage) error {
 	if s.Kind == "fake" && s.Blob == "" {
 		return fmt.Errorf("fake requires blob")
 	}
-	if s.Kind != "fake" && s.Kind != "hostfakesplit" && s.Kind != "udplen" && s.Pos == "" {
+	if s.Kind != "fake" && s.Kind != "hostfakesplit" && s.Kind != "udplen" && s.Kind != "stunpad" && s.Pos == "" {
 		return fmt.Errorf("%s requires pos", s.Kind)
 	}
 	if s.Pos != "" {
@@ -242,6 +245,9 @@ func validateDesyncStage(s DesyncStage) error {
 	}
 	if s.Kind == "udplen" && (s.Increment < -64000 || s.Increment > 64000 || s.Increment == 0 || s.Min < 0 || s.Max < 0 || s.Min > 65507 || s.Max > 65507 || s.Max != 0 && s.Min > s.Max) {
 		return fmt.Errorf("invalid udplen bounds")
+	}
+	if s.Kind == "stunpad" && (s.Increment < 1 || s.Increment > 64000 || s.Min < 0 || s.Max < 0 || s.Min > 65507 || s.Max > 65507 || s.Max != 0 && s.Min > s.Max) {
+		return fmt.Errorf("invalid stunpad bounds")
 	}
 	if s.Delay < 0 || time.Duration(s.Delay) > 10*time.Second {
 		return fmt.Errorf("stage delay must be 0..10s")

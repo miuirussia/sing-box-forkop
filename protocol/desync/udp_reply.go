@@ -88,3 +88,9 @@ func (k udpReplyKey) matches(b []byte) bool {
 		return false
 	}
 }
+
+func (k udpReplyKey) errorResponse(b []byte) bool {
+	// Called only for a correlated response. STUN class 0b11 is an error,
+	// including 420 Unknown Attribute and authentication challenges.
+	return k.kind == "stun" && len(b) >= 2 && b[1]&0x10 != 0
+}

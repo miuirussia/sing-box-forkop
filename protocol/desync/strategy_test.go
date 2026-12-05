@@ -170,6 +170,35 @@ func TestProgramIdentityAndOwnership(t *testing.T) {
 	}
 }
 
+func TestExtendedAdaptiveProgramsKeepOriginalAndCustomCandidates(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("extended raw TCP programmes require Linux")
+	}
+	original := strategyForTest(t, `{"preset":"auto"}`)
+	catalog := adaptiveCatalog(original)
+	if strategyID(catalog[0]) != strategyID(original) {
+		t.Fatal("extended catalogue replaced the original first attempt")
+	}
+	ids := map[string]bool{}
+	for _, candidate := range catalog {
+		id := strategyID(candidate)
+		if ids[id] {
+			t.Fatal("extended catalogue repeats an effective program")
+		}
+		ids[id] = true
+	}
+	for _, name := range []string{"fake-md5-badack", "fake-badack", "fake-badsum", "fake-noack", "fake-finrst", "split-overlap"} {
+		candidate := strategyForTest(t, `{"preset":"`+name+`","auto_tune":false}`)
+		if !ids[strategyID(candidate)] {
+			t.Fatalf("new program %s is missing from default learning", name)
+		}
+	}
+	limited := strategyForTest(t, `{"preset":"auto","adaptive":{"candidates":["split","fake-badsum"]}}`)
+	if got := adaptiveCatalog(limited); len(got) != 2 {
+		t.Fatalf("default additions escaped an explicit candidate list: %d", len(got))
+	}
+}
+
 func TestAdaptiveCatalogKeepsUDPAndCandidates(t *testing.T) {
 	original := strategyForTest(t, `{"preset":"flowseal-general","auto_tune":true,"adaptive":{"candidates":["split","tlsrec"]}}`)
 	catalog := adaptiveCatalog(original)
