@@ -16,6 +16,7 @@ func Capabilities() map[string]any {
 		"presets": option.DesyncPresets, "payloads": option.DesyncPayloads, "blobs": option.DesyncBlobs,
 		"schema": strategySchema, "active_api": "/desync", "editor_version": 2,
 		"probe_presets":             option.DesyncProbePresets(),
+		"stage_parameters":          option.DesyncStageParameters(),
 		"tcp":                       map[string]any{"portable": []string{"split", "tlsrec"}, "raw": []string{"fake", "multisplit", "multidisorder", "fakedsplit", "fakeddisorder", "hostfakesplit", "tcpseg", "disoob"}, "raw_supported": runtime.GOOS == "linux", "requirements": "Linux CAP_NET_RAW and CAP_NET_ADMIN"},
 		"udp":                       []string{"fake", "udplen"},
 		"oob_supported":             runtime.GOOS == "linux" || runtime.GOOS == "darwin",

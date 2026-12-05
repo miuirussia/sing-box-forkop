@@ -103,3 +103,19 @@ func DesyncProbePresets() map[string][]string {
 		"quic":       {"flowseal-general", "flowseal-fake-tls-auto"},
 	}
 }
+
+// DesyncStageParameters lets editors show only arguments accepted by each operation.
+// Validation remains authoritative when an explicit program is imported or saved.
+func DesyncStageParameters() map[string][]string {
+	result := make(map[string][]string, len(desyncChainKinds))
+	t := reflect.TypeFor[DesyncStage]()
+	for _, kind := range desyncChainKinds {
+		for i := range t.NumField() {
+			key, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+			if key != "" && desyncStageArgument(kind, key) {
+				result[kind] = append(result[kind], key)
+			}
+		}
+	}
+	return result
+}
