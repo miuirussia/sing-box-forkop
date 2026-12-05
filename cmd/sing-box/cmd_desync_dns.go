@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,14 +17,23 @@ import (
 
 // Probe DNS never passes through the active instance or system FakeIP resolver.
 func desyncProbeDNS(uris []string, o option.DesyncOptions) (*option.DNSOptions, error) {
+	return desyncProbeDNSWithBootstrap(uris, nil, o)
+}
+
+func desyncProbeDNSWithBootstrap(uris, bootstrapURIs []string, o option.DesyncOptions) (*option.DNSOptions, error) {
 	if len(uris) == 0 {
 		uris = []string{"udp://1.1.1.1"}
 	}
 	if len(uris) > 8 {
 		return nil, fmt.Errorf("at most 8 probe DNS servers")
 	}
+	if len(bootstrapURIs) > 8 {
+		return nil, fmt.Errorf("at most 8 probe DNS bootstrap servers")
+	}
+	primaryStart := len(bootstrapURIs)
+	uris = append(append([]string{}, bootstrapURIs...), uris...)
 	parsed := make([]*url.URL, len(uris))
-	bootstrap := ""
+	var bootstrapTags []string
 	numericTags := map[string]bool{}
 	for i, input := range uris {
 		if !strings.Contains(input, "://") {
@@ -48,13 +58,22 @@ func desyncProbeDNS(uris []string, o option.DesyncOptions) (*option.DNSOptions, 
 		if u.Scheme != "https" && u.Scheme != "h3" && u.Path != "" && u.Path != "/" {
 			return nil, fmt.Errorf("DNS URI path requires HTTPS")
 		}
-		if _, err = netip.ParseAddr(u.Hostname()); err == nil && bootstrap == "" {
-			bootstrap = fmt.Sprintf("probe-dns-%d", i)
-		}
 		if _, err = netip.ParseAddr(u.Hostname()); err == nil {
-			numericTags[fmt.Sprintf("probe-dns-%d", i)] = true
+			tag := fmt.Sprintf("probe-dns-%d", i)
+			numericTags[tag] = true
+			if primaryStart == 0 || i < primaryStart {
+				bootstrapTags = append(bootstrapTags, tag)
+			}
+		} else if i < primaryStart {
+			return nil, fmt.Errorf("probe DNS bootstrap must use an IP address")
 		}
 		parsed[i] = u
+	}
+	bootstrap := ""
+	if len(bootstrapTags) == 1 {
+		bootstrap = bootstrapTags[0]
+	} else if len(bootstrapTags) > 1 {
+		bootstrap = "probe-dns-bootstrap"
 	}
 	var servers []option.DNSServerOptions
 	var tags []string
@@ -76,7 +95,7 @@ func desyncProbeDNS(uris []string, o option.DesyncOptions) (*option.DNSOptions, 
 		d := option.DialerOptions{AbstractDialerOptions: option.AbstractDialerOptions{RoutingMark: o.RoutingMark, BindInterface: o.BindInterface, Inet4BindAddress: o.Inet4BindAddress, Inet6BindAddress: o.Inet6BindAddress, NetNs: o.NetNs, ConnectTimeout: badoption.Duration(3 * time.Second)}}
 		if _, err := netip.ParseAddr(u.Hostname()); err != nil {
 			if bootstrap == "" {
-				return nil, fmt.Errorf("named probe DNS endpoint requires a numeric --dns-server bootstrap")
+				return nil, fmt.Errorf("named probe DNS endpoint requires a numeric --dns-bootstrap or --dns-server")
 			}
 			d.DomainResolver = &option.DomainResolveOptions{Server: bootstrap}
 		}
@@ -96,9 +115,16 @@ func desyncProbeDNS(uris []string, o option.DesyncOptions) (*option.DNSOptions, 
 			server.Options = &option.RemoteHTTPSDNSServerOptions{RemoteTLSDNSServerOptions: option.RemoteTLSDNSServerOptions{RemoteDNSServerOptions: remote, OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: &option.OutboundTLSOptions{Enabled: true, ServerName: u.Hostname()}}}, Path: path}
 		}
 		servers = append(servers, server)
-		tags = append(tags, tag)
+		if i >= primaryStart {
+			tags = append(tags, tag)
+		}
 	}
 	sort.SliceStable(servers, func(i, j int) bool { return numericTags[servers[i].Tag] && !numericTags[servers[j].Tag] })
+	if len(bootstrapTags) > 1 {
+		// Create the numeric bootstrap group before the named MAIN servers that
+		// depend on it. It is never a member of the target resolver group.
+		servers = slices.Insert(servers, len(numericTags), option.DNSServerOptions{Type: C.DNSTypeFallback, Tag: bootstrap, Options: &option.FallbackDNSServerOptions{Servers: bootstrapTags, Strategy: "sequential", Timeout: badoption.Duration(2 * time.Second)}})
+	}
 	servers = append(servers, option.DNSServerOptions{Type: C.DNSTypeFallback, Tag: "probe-dns", Options: &option.FallbackDNSServerOptions{Servers: tags, Strategy: "sequential", Timeout: badoption.Duration(2 * time.Second)}})
 	return &option.DNSOptions{RawDNSOptions: option.RawDNSOptions{Servers: servers, Final: "probe-dns"}}, nil
 }

@@ -32,6 +32,7 @@ import (
 )
 
 type desyncProbeVerificationKey struct{}
+type desyncProbeDNSBootstrapKey struct{}
 
 type desyncProbeAttempt struct {
 	Strategy string               `json:"strategy"`
@@ -68,7 +69,7 @@ type desyncProbeResult struct {
 
 func newDesyncProbeCommand() *cobra.Command {
 	var filename, target, protocol, output, sni, httpHost, strategy, iface string
-	var dnsServers, candidates []string
+	var dnsServers, dnsBootstrap, candidates []string
 	var sweep bool
 	var attempts int
 	var mark uint32
@@ -162,7 +163,7 @@ func newDesyncProbeCommand() *cobra.Command {
 		if cmd.Flags().Changed("routing-mark") {
 			o.RoutingMark = option.FwMark(mark)
 		}
-		if _, err = desyncProbeDNS(dnsServers, o); err != nil {
+		if _, err = desyncProbeDNSWithBootstrap(dnsServers, dnsBootstrap, o); err != nil {
 			return err
 		}
 		var sweepOptions []option.DesyncOptions
@@ -183,6 +184,7 @@ func newDesyncProbeCommand() *cobra.Command {
 		signalCtx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		signalCtx = context.WithValue(signalCtx, desyncProbeVerificationKey{}, verifyBytes)
+		signalCtx = context.WithValue(signalCtx, desyncProbeDNSBootstrapKey{}, dnsBootstrap)
 		var result any
 		var success bool
 		if sweep {
@@ -229,6 +231,7 @@ func newDesyncProbeCommand() *cobra.Command {
 	f.StringVar(&httpHost, "http-host", "", "override HTTP Host; also supplies TLS server name unless --sni is set")
 	f.StringVar(&iface, "interface", "", "bind probe and DNS sockets to interface")
 	f.StringArrayVar(&dnsServers, "dns-server", nil, "direct DNS URI (repeatable; default udp://1.1.1.1)")
+	f.StringArrayVar(&dnsBootstrap, "dns-bootstrap", nil, "numeric DNS URI used only to resolve named DNS endpoints")
 	_ = cmd.MarkFlagRequired("target")
 	return cmd
 }
@@ -257,8 +260,9 @@ func desyncProbeAddress(target, protocol string) (address, host string, err erro
 	return address, host, nil
 }
 
-func newDesyncProbeBox(o option.DesyncOptions, dnsServers []string) (*box.Box, context.Context, error) {
-	dnsOptions, err := desyncProbeDNS(dnsServers, o)
+func newDesyncProbeBox(ctx context.Context, o option.DesyncOptions, dnsServers []string) (*box.Box, context.Context, error) {
+	bootstrap, _ := ctx.Value(desyncProbeDNSBootstrapKey{}).([]string)
+	dnsOptions, err := desyncProbeDNSWithBootstrap(dnsServers, bootstrap, o)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -352,7 +356,7 @@ func runDesyncProbeAt(ctx context.Context, o option.DesyncOptions, target, proto
 		sni = host
 	}
 	result.ServerName = sni
-	instance, boxCtx, err := newDesyncProbeBox(o, dnsServers)
+	instance, boxCtx, err := newDesyncProbeBox(ctx, o, dnsServers)
 	if err != nil {
 		return finish(err)
 	}

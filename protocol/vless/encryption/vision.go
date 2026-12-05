@@ -26,14 +26,14 @@ import (
 var _ = vless.FlowVision
 
 //go:linkname visionRegistry github.com/sagernet/sing-vmess/vless.tlsRegistry
-var visionRegistry []func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr)
+var visionRegistry []func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer unsafe.Pointer)
 
 func init() {
-	visionRegistry = append(visionRegistry, func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr) {
+	visionRegistry = append(visionRegistry, func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer unsafe.Pointer) {
 		commonConn, loaded := N.CastReader[*CommonConn](conn)
 		if !loaded {
 			return
 		}
-		return true, commonConn.Conn, reflect.TypeOf(commonConn).Elem(), uintptr(unsafe.Pointer(commonConn))
+		return true, commonConn.Conn, reflect.TypeOf(commonConn).Elem(), unsafe.Pointer(commonConn)
 	})
 }

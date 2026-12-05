@@ -82,7 +82,7 @@ func resolveDesyncSweepTarget(ctx context.Context, o option.DesyncOptions, targe
 	if net.ParseIP(host) != nil {
 		return address, nil
 	}
-	instance, boxCtx, err := newDesyncProbeBox(o, dnsServers)
+	instance, boxCtx, err := newDesyncProbeBox(ctx, o, dnsServers)
 	if err != nil {
 		return "", err
 	}

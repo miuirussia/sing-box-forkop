@@ -53,6 +53,9 @@ type adaptiveConn struct {
 	legacySent                                                       bool
 	suspected, transportErrorReported                                bool
 	responseBytes, pendingReadBytes                                  int64
+	tlsApplicationBytes                                              int64
+	tlsApplicationSent                                               bool
+	tlsApplicationClaimed                                            bool
 	writePending                                                     bool
 	readEOF                                                          bool
 	firstResponse, exchangeStarted                                   time.Time
@@ -113,6 +116,40 @@ func (c *adaptiveConn) verifyTransferLocked() {
 	// observed; only application-level/active verification can promote it.
 	if !c.tlsFlight && c.tlsHeaderBytes == 0 && !c.exchangeStarted.IsZero() && !c.verified && !c.terminalFailure && !c.transportErrorReported && !c.probeExpired && !c.closed && c.ctx.Err() == nil && c.responseBytes >= c.verificationThreshold() {
 		c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "verified transfer", true, time.Since(c.started))
+		c.verified = true
+	}
+}
+
+// The first established TLS client above this socket owns transport feedback.
+// Nested target TLS is already payload of that transport and must not report it
+// again. Ownership lasts for this connection and does not reset its learning.
+func (c *adaptiveConn) ClaimTLSApplicationData() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tlsApplicationClaimed {
+		return false
+	}
+	c.tlsApplicationClaimed = true
+	return true
+}
+
+// Feedback comes from the owning TLS transport after decryption. Its own
+// handshake and tickets are excluded; tunneled target TLS records are payload.
+// Opaque TLS traffic still cannot verify itself by byte count.
+func (c *adaptiveConn) ReportTLSApplicationData(readBytes, writeBytes int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.verified || c.terminalFailure || c.transportErrorReported || c.probeExpired || c.abortedReadLocked(nil) {
+		return
+	}
+	if writeBytes > 0 {
+		c.tlsApplicationSent = true
+	}
+	if readBytes > 0 {
+		c.tlsApplicationBytes += min(readBytes, c.verificationThreshold()-c.tlsApplicationBytes)
+	}
+	if c.tlsApplicationSent && c.tlsApplicationBytes >= c.verificationThreshold() {
+		c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "verified TLS application transfer", true, time.Since(c.started))
 		c.verified = true
 	}
 }

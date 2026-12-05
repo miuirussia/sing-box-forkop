@@ -21,15 +21,15 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-var tlsRegistry []func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr)
+var tlsRegistry []func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer unsafe.Pointer)
 
 func init() {
-	tlsRegistry = append(tlsRegistry, func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr) {
+	tlsRegistry = append(tlsRegistry, func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer unsafe.Pointer) {
 		tlsConn, loaded := N.CastReader[*tls.Conn](conn)
 		if !loaded {
 			return
 		}
-		return true, tlsConn.NetConn(), reflect.TypeOf(tlsConn).Elem(), uintptr(unsafe.Pointer(tlsConn))
+		return true, tlsConn.NetConn(), reflect.TypeOf(tlsConn).Elem(), unsafe.Pointer(tlsConn)
 	})
 }
 
@@ -37,13 +37,14 @@ const xrayChunkSize = 8192
 
 type VisionConn struct {
 	net.Conn
-	reader      *bufio.ChunkReader
-	writer      N.VectorisedWriter
-	writeAccess sync.Mutex
-	input       *bytes.Reader
-	rawInput    *bytes.Buffer
-	netConn     net.Conn
-	logger      logger.Logger
+	reader               *bufio.ChunkReader
+	writer               N.VectorisedWriter
+	writeAccess          sync.Mutex
+	input                *bytes.Reader
+	rawInput             *bytes.Buffer
+	netConn              net.Conn
+	logger               logger.Logger
+	onDirectReadBuffered func(int64)
 
 	userUUID               [16]byte
 	isTLS                  bool
@@ -69,7 +70,7 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 	var (
 		loaded         bool
 		reflectType    reflect.Type
-		reflectPointer uintptr
+		reflectPointer unsafe.Pointer
 		netConn        net.Conn
 	)
 	for _, tlsCreator := range tlsRegistry {
@@ -81,16 +82,26 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 	if !loaded {
 		return nil, E.New("vision: not a valid supported TLS connection: ", reflect.TypeOf(tlsConn))
 	}
+	var onDirectReadBuffered func(int64)
+	// Stay on this TLS layer. Following NetConn through a nested TLS client
+	// could find feedback owned by another proxy transport further below.
+	if feedback, ok := N.CastReader[interface {
+		net.Conn
+		TLSDirectReadConn(net.Conn) (net.Conn, func(int64))
+	}](tlsConn); ok {
+		netConn, onDirectReadBuffered = feedback.TLSDirectReadConn(netConn)
+	}
 	input, _ := reflectType.FieldByName("input")
 	rawInput, _ := reflectType.FieldByName("rawInput")
 	return &VisionConn{
-		Conn:     conn,
-		reader:   bufio.NewChunkReader(conn, xrayChunkSize),
-		writer:   bufio.NewVectorisedWriter(conn),
-		input:    (*bytes.Reader)(unsafe.Pointer(reflectPointer + input.Offset)),
-		rawInput: (*bytes.Buffer)(unsafe.Pointer(reflectPointer + rawInput.Offset)),
-		netConn:  netConn,
-		logger:   logger,
+		Conn:                 conn,
+		reader:               bufio.NewChunkReader(conn, xrayChunkSize),
+		writer:               bufio.NewVectorisedWriter(conn),
+		input:                (*bytes.Reader)(unsafe.Add(reflectPointer, input.Offset)),
+		rawInput:             (*bytes.Buffer)(unsafe.Add(reflectPointer, rawInput.Offset)),
+		netConn:              netConn,
+		logger:               logger,
+		onDirectReadBuffered: onDirectReadBuffered,
 
 		userUUID:               userUUID,
 		numberOfPacketToFilter: 8,
@@ -164,6 +175,9 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 					}
 
 					buffers = append(buffers, buf.As(rawInputBuffer))
+					if c.onDirectReadBuffered != nil {
+						c.onDirectReadBuffered(int64(len(inputBuffer) + len(rawInputBuffer)))
+					}
 
 					c.logger.Trace("XtlsRead readV")
 				} else if c.currentCommand == commandPaddingContinue {

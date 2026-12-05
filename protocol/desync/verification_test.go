@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -57,6 +59,64 @@ func TestAdaptiveTLSContinuationRemainsInconclusive(t *testing.T) {
 	score = a.Stats().Entries[key].Strategies[id]
 	if score.Success != 0 || score.Verified != 0 || score.Handshakes != 1 {
 		t.Fatalf("opaque TLS continuation confirmed an application transfer: %+v", score)
+	}
+}
+
+func TestTLSApplicationFeedbackRequiresLiveDuplexTransfer(t *testing.T) {
+	for _, scenario := range []string{"transfer", "response before write returns", "read only", "write only", "cancelled", "expired deadline", "closed", "failed transport"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, conn, _ := partialTLSResponse(t, false)
+			a.options.Adaptive.VerifyBytes = 1024
+			switch scenario {
+			case "cancelled":
+				conn.cancel()
+			case "expired deadline":
+				conn.readDeadline = time.Now().Add(-time.Second)
+			case "closed":
+				_ = conn.Close()
+			case "failed transport":
+				conn.transportErrorReported = true
+			}
+			if scenario == "response before write returns" {
+				conn.ReportTLSApplicationData(1024, 0)
+			}
+			if scenario != "read only" {
+				conn.ReportTLSApplicationData(0, 10)
+			}
+			if scenario != "write only" {
+				conn.ReportTLSApplicationData(1023, 0)
+				if scenario == "transfer" && conn.verified {
+					t.Fatal("short application response was verified")
+				}
+				conn.ReportTLSApplicationData(1, 0)
+				conn.ReportTLSApplicationData(1024, 0)
+			}
+			want := uint64(0)
+			if scenario == "transfer" || scenario == "response before write returns" {
+				want = 1
+			}
+			score := a.Stats().Entries[conn.keys[0]].Strategies[a.catalogIDs[0]]
+			if score.Success != want || score.Verified != want || score.Failure != 0 {
+				t.Fatalf("TLS feedback: %+v, want %d verified transfer(s)", score, want)
+			}
+		})
+	}
+}
+
+func TestTLSApplicationFeedbackHasOneTransportOwner(t *testing.T) {
+	_, conn, _ := partialTLSResponse(t, false)
+	var owners atomic.Int32
+	var group sync.WaitGroup
+	for range 16 {
+		group.Go(func() {
+			if conn.ClaimTLSApplicationData() {
+				owners.Add(1)
+			}
+		})
+	}
+	group.Wait()
+	if owners.Load() != 1 || conn.ClaimTLSApplicationData() {
+		t.Fatalf("transport feedback claimed %d times", owners.Load())
 	}
 }
 

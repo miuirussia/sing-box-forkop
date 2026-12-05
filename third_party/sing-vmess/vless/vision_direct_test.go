@@ -9,6 +9,7 @@ import (
 
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/logger"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -85,5 +86,48 @@ func TestVisionPaddingReadNotReplaceable(t *testing.T) {
 	conn := &VisionConn{withinPaddingBuffers: true}
 	if !conn.NeedHandshakeForRead() || conn.ReaderReplaceable() {
 		t.Fatal("the connection is replaceable before direct mode")
+	}
+}
+
+func TestVisionDirectReadReportsBufferedInputOnce(t *testing.T) {
+	remote, local := net.Pipe()
+	defer remote.Close()
+	defer local.Close()
+	_ = local.SetDeadline(time.Now().Add(5 * time.Second))
+	raw := &rawConn{Conn: local}
+	var id [16]byte
+	id[0] = 42
+	var calls, reported int64
+	conn := &VisionConn{
+		Conn: local, reader: bufio.NewChunkReader(local, xrayChunkSize), netConn: raw,
+		input: bytes.NewReader([]byte("input ")), rawInput: bytes.NewBufferString("raw "),
+		logger: logger.NOP(), userUUID: id, withinPaddingBuffers: true,
+		remainingContent: -1, remainingPadding: -1,
+		onDirectReadBuffered: func(n int64) {
+			calls++
+			reported += n
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer remote.Close()
+		_, err := remote.Write(append(id[:], commandPaddingDirect, 0, 0, 0, 0))
+		if err == nil {
+			_, err = remote.Write([]byte("direct"))
+		}
+		done <- err
+	}()
+	var output bytes.Buffer
+	if _, err := bufio.Copy(&output, conn); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if output.String() != "input raw direct" || calls != 1 || reported != int64(len("input raw ")) {
+		t.Fatalf("buffered switch: output=%q calls=%d reported=%d", output.String(), calls, reported)
+	}
+	if !conn.ReaderReplaceable() || raw.waits.Load() == 0 {
+		t.Fatal("direct switch lost the underlying read waiter")
 	}
 }
