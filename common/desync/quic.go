@@ -76,3 +76,6 @@ func initialPacket(b []byte) (h initialHeader, err error) {
 	return h, nil
 }
 func quicInitial(b []byte) bool { _, err := initialPacket(b); return err == nil }
+
+// IsQUICInitial recognizes v1, v2 and draft-29 Initial headers.
+func IsQUICInitial(b []byte) bool { return quicInitial(b) }

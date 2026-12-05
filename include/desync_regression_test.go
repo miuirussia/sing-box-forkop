@@ -83,7 +83,7 @@ func TestDesyncResolvedAndSniffedHostsLearnSeparately(t *testing.T) {
 					t.Fatalf("host statistics merged: %s %+v", key, entry)
 				}
 				for id, score := range entry.Strategies {
-					if !strings.HasPrefix(id, "v2:") || score.Success != 1 {
+					if !strings.HasPrefix(id, "v2:") || score.Handshakes != 1 {
 						t.Fatalf("host statistics merged: %s %+v", key, entry)
 					}
 				}

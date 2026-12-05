@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -27,26 +28,43 @@ type Store interface {
 	ClearDesync(string) error
 }
 type Score struct {
-	Success    uint64  `json:"success"`
-	Failure    uint64  `json:"failure"`
-	LatencyMS  float64 `json:"latency_ms"`
-	LastReason string  `json:"last_reason"`
+	Protocols           *UDPProtocolScores `json:"protocols,omitempty"`
+	Success             uint64             `json:"success"`
+	Failure             uint64             `json:"failure"`
+	LatencyMS           float64            `json:"latency_ms"`
+	LastReason          string             `json:"last_reason"`
+	Handshakes          uint64             `json:"handshakes,omitempty"`
+	Verified            uint64             `json:"verified,omitempty"`
+	Suspected           uint64             `json:"suspected,omitempty"`
+	ConsecutiveFailures int                `json:"consecutive_failures,omitempty"`
+	BannedUntil         time.Time          `json:"banned_until,omitempty"`
+	LastFailure         time.Time          `json:"last_failure,omitempty"`
+	LastSuccess         time.Time          `json:"last_success,omitempty"`
+	QUICLastFailure     time.Time          `json:"quic_last_failure,omitempty"`
+	QUICLastSuccess     time.Time          `json:"quic_last_success,omitempty"`
 }
 type Entry struct {
-	Updated    time.Time        `json:"updated"`
-	Strategies map[string]Score `json:"strategies"`
-	Hosts      []string         `json:"hosts,omitempty"`
+	Updated     time.Time        `json:"updated"`
+	Strategies  map[string]Score `json:"strategies"`
+	Hosts       []string         `json:"hosts,omitempty"`
+	Pinned      string           `json:"pinned,omitempty"`
+	RelearnNext int              `json:"relearn_next,omitempty"`
 }
 type Snapshot struct {
-	RouteGeneration  uint64            `json:"route_generation,omitempty"`
-	PersistenceError string            `json:"persistence_error,omitempty"`
-	LastSwitch       string            `json:"last_switch,omitempty"`
-	Version          int               `json:"version"`
-	Partition        string            `json:"partition"`
-	Entries          map[string]*Entry `json:"entries"`
-	Active           int               `json:"active"`
-	Current          string            `json:"current,omitempty"`
-	Reason           string            `json:"reason,omitempty"`
+	EntryCount          int                               `json:"entry_count"`
+	EntriesTruncated    bool                              `json:"entries_truncated"`
+	CandidatesTruncated bool                              `json:"candidates_truncated,omitempty"`
+	Candidates          map[string]option.DesyncCandidate `json:"candidates,omitempty"`
+	UDP                 *Snapshot                         `json:"udp,omitempty"`
+	RouteGeneration     uint64                            `json:"route_generation,omitempty"`
+	PersistenceError    string                            `json:"persistence_error,omitempty"`
+	LastSwitch          string                            `json:"last_switch,omitempty"`
+	Version             int                               `json:"version"`
+	Partition           string                            `json:"partition"`
+	Entries             map[string]*Entry                 `json:"entries"`
+	Active              int                               `json:"active"`
+	Current             string                            `json:"current,omitempty"`
+	Reason              string                            `json:"reason,omitempty"`
 }
 type Adaptive struct {
 	routeGeneration              uint64
@@ -57,6 +75,7 @@ type Adaptive struct {
 	catalog                      []option.DesyncOptions
 	catalogIDs                   []string
 	partition                    string
+	legacyPartition              string
 	entries                      map[string]*Entry
 	active                       map[string]int
 	total                        int
@@ -64,6 +83,12 @@ type Adaptive struct {
 	store                        Store
 	timer                        *time.Timer
 	closed                       bool
+	relearning                   map[string]relearnState
+	relearnActive                int
+	relearnWG                    sync.WaitGroup
+	relearnContext               context.Context
+	relearnDone                  context.CancelFunc
+	onFailure                    func([]string)
 }
 
 func NewAdaptive(tag string, o option.DesyncOptions) *Adaptive {
@@ -71,7 +96,18 @@ func NewAdaptive(tag string, o option.DesyncOptions) *Adaptive {
 	sum := sha256.Sum256(append([]byte(tag+"\x00"), data...))
 	a := &Adaptive{
 		options: cloneDesyncOptions(o), partition: hex.EncodeToString(sum[:16]),
-		entries: map[string]*Entry{}, active: map[string]int{},
+		entries: map[string]*Entry{}, active: map[string]int{}, relearning: map[string]relearnState{},
+	}
+	// Only the new default verification field changed HEAD's normalized JSON.
+	// Explicit new policies/programs are separate partitions, never legacy owners.
+	if o.Socket == nil && o.Adaptive != nil && o.Adaptive.VerifyBytes == 32768 && len(o.Adaptive.Programs) == 0 && o.Adaptive.UDP == nil && !o.Adaptive.QUICFallback && o.Adaptive.Relearn == nil {
+		legacy := o
+		adaptive := *o.Adaptive
+		adaptive.VerifyBytes = 0
+		legacy.Adaptive = &adaptive
+		data, _ := json.Marshal(legacy)
+		sum := sha256.Sum256(append([]byte(tag+"\x00"), data...))
+		a.legacyPartition = hex.EncodeToString(sum[:16])
 	}
 	a.setCatalog(adaptiveCatalog(o))
 	return a
@@ -95,6 +131,15 @@ func (a *Adaptive) Load() error {
 	if err != nil {
 		return err
 	}
+	sourcePartition := a.partition
+	legacy := false
+	if len(data) == 0 && a.legacyPartition != "" {
+		sourcePartition, legacy = a.legacyPartition, true
+		data, err = a.store.LoadDesync(sourcePartition)
+		if err != nil {
+			return err
+		}
+	}
 	if len(data) == 0 {
 		return nil
 	}
@@ -102,7 +147,7 @@ func (a *Adaptive) Load() error {
 		return fmt.Errorf("desync cache snapshot exceeds 16 MiB")
 	}
 	var s Snapshot
-	if json.Unmarshal(data, &s) != nil || s.Version != 1 || s.Partition != a.partition {
+	if json.Unmarshal(data, &s) != nil || s.Version != 1 || s.Partition != sourcePartition {
 		return nil
 	}
 	a.mu.Lock()
@@ -119,12 +164,23 @@ func (a *Adaptive) Load() error {
 		}
 		// Version 1 snapshots may contain mode-only keys. They cannot be
 		// attributed to a full configuration, so retain only exact known IDs.
+		if e.Pinned != "" && !known[e.Pinned] {
+			e.Pinned = ""
+		}
 		for id := range e.Strategies {
 			if !known[id] {
 				delete(e.Strategies, id)
+			} else if legacy {
+				// HEAD called the first server bytes a success. Preserve that
+				// observation as a handshake, never verified transfer evidence.
+				score := e.Strategies[id]
+				e.Strategies[id] = Score{Handshakes: score.Success, Failure: score.Failure, LatencyMS: score.LatencyMS, LastReason: score.LastReason}
 			}
 		}
-		if len(e.Strategies) == 0 {
+		if e.RelearnNext < 0 || e.RelearnNext >= len(a.catalog) {
+			e.RelearnNext = 0
+		}
+		if len(e.Strategies) == 0 && e.RelearnNext == 0 {
 			continue
 		}
 		a.entries[key] = e
@@ -133,20 +189,26 @@ func (a *Adaptive) Load() error {
 		}
 	}
 	a.pruneLocked(now)
+	if legacy {
+		a.scheduleFlushLocked()
+	}
 	return nil
 }
 func (a *Adaptive) Stats() Snapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.pruneLocked(time.Now())
-	return a.snapshotLocked()
+	snapshot := a.snapshotLocked()
+	snapshot.Candidates = a.candidates()
+	snapshot.EntryCount = len(snapshot.Entries)
+	return snapshot
 }
 func (a *Adaptive) snapshotLocked() Snapshot {
 	s := a.snapshotMetadataLocked()
 	for k, e := range a.entries {
-		copyEntry := &Entry{Updated: e.Updated, Strategies: make(map[string]Score, len(e.Strategies)), Hosts: append([]string(nil), e.Hosts...)}
+		copyEntry := &Entry{Updated: e.Updated, Strategies: make(map[string]Score, len(e.Strategies)), Hosts: append([]string(nil), e.Hosts...), Pinned: e.Pinned, RelearnNext: e.RelearnNext}
 		for name, score := range e.Strategies {
-			copyEntry.Strategies[name] = score
+			copyEntry.Strategies[name] = cloneScore(score)
 		}
 		s.Entries[k] = copyEntry
 	}
@@ -232,7 +294,17 @@ func (a *Adaptive) Flush() error {
 	a.mu.Unlock()
 	return err
 }
-func (a *Adaptive) Close() error { a.mu.Lock(); a.closed = true; a.mu.Unlock(); return a.Flush() }
+func (a *Adaptive) Close() error {
+	a.mu.Lock()
+	a.closed = true
+	cancel := a.relearnDone
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.relearnWG.Wait()
+	return a.Flush()
+}
 func (a *Adaptive) Clear() error {
 	a.persistMu.Lock()
 	defer a.persistMu.Unlock()
@@ -246,8 +318,18 @@ func (a *Adaptive) Clear() error {
 		a.timer.Stop()
 		a.timer = nil
 	}
+	// Retain an empty current snapshot when legacy lookup is possible. Removing
+	// this key would resurrect the untouched HEAD partition on the next startup.
+	cleared := a.snapshotMetadataLocked()
 	a.mu.Unlock()
 	if a.store != nil {
+		if a.legacyPartition != "" {
+			data, err := json.Marshal(cleared)
+			if err != nil {
+				return err
+			}
+			return a.store.StoreDesync(a.partition, data)
+		}
 		return a.store.ClearDesync(a.partition)
 	}
 	return nil
@@ -309,10 +391,39 @@ func destinationKeys(d M.Socksaddr, generation uint64) []string {
 	return append(keys, "global"+suffix)
 }
 func (a *Adaptive) ranked(keys []string, limit int) []option.DesyncOptions {
+	return a.rankedProtocol(keys, limit, "")
+}
+
+func (a *Adaptive) rankedProtocol(keys []string, limit int, protocol string) []option.DesyncOptions {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.pruneLocked(time.Now())
+	if entry := a.entries[keys[0]]; entry != nil && entry.Pinned != "" {
+		for i, id := range a.catalogIDs {
+			if id == entry.Pinned {
+				return []option.DesyncOptions{cloneDesyncOptions(a.catalog[i])}
+			}
+		}
+	}
+	// Fresh exact-host transfer evidence supersedes historical win counts.
+	// A subsequent failure or ban removes that preference; pins remain above it.
+	latestVerified := ""
+	var latestSuccess time.Time
+	if entry := a.entries[keys[0]]; entry != nil {
+		for id, score := range entry.Strategies {
+			score = score.forProtocol(protocol)
+			if score.LastSuccess.After(latestSuccess) && score.LastSuccess.After(score.LastFailure) && !score.BannedUntil.After(time.Now()) {
+				latestVerified, latestSuccess = id, score.LastSuccess
+			}
+		}
+	}
 	weight := func(id string) float64 {
+		if entry := a.entries[keys[0]]; entry != nil && entry.Strategies[id].forProtocol(protocol).BannedUntil.After(time.Now()) {
+			return -1
+		}
+		if id == latestVerified {
+			return 2
+		}
 		for i, key := range keys {
 			e := a.entries[key]
 			if e == nil {
@@ -322,6 +433,7 @@ func (a *Adaptive) ranked(keys []string, limit int) []option.DesyncOptions {
 			if !ok {
 				continue
 			}
+			s = s.forProtocol(protocol)
 			if i > 0 && !strings.HasPrefix(key, "global") && (len(e.Hosts) < 3 || s.Success < 8) {
 				continue
 			}
@@ -339,16 +451,56 @@ func (a *Adaptive) ranked(keys []string, limit int) []option.DesyncOptions {
 		weighted[i] = weightedStrategy{index: i, weight: weight(id)}
 	}
 	sort.SliceStable(weighted, func(i, j int) bool { return weighted[i].weight > weighted[j].weight })
-	candidates := make([]option.DesyncOptions, min(limit, len(weighted)))
-	for i, candidate := range weighted[:len(candidates)] {
-		candidates[i] = cloneDesyncOptions(a.catalog[candidate.index])
+	candidates := make([]option.DesyncOptions, 0, min(limit, len(weighted)))
+	for _, candidate := range weighted {
+		if len(candidates) == limit {
+			break
+		}
+		if candidate.weight < 0 {
+			continue
+		}
+		candidates = append(candidates, cloneDesyncOptions(a.catalog[candidate.index]))
+	}
+	// Always allow one recovery attempt if every candidate is cooling down.
+	if len(candidates) == 0 && len(weighted) > 0 {
+		candidates = append(candidates, cloneDesyncOptions(a.catalog[weighted[0].index]))
 	}
 	return candidates
 }
+
+type observationOutcome int
+
+const (
+	outcomeFailure observationOutcome = iota - 1
+	outcomeHandshake
+	outcomeVerified
+	outcomeSuspected
+)
+
 func (a *Adaptive) observe(keys []string, id, reason string, success bool, latency time.Duration) {
+	outcome := outcomeFailure
+	if success {
+		outcome = outcomeVerified
+	}
+	a.record(keys, id, reason, outcome, latency)
+}
+
+func (a *Adaptive) record(keys []string, id, reason string, outcome observationOutcome, latency time.Duration) {
+	a.recordProtocol(keys, id, reason, outcome, latency, false)
+}
+
+func (a *Adaptive) recordProtocol(keys []string, id, reason string, outcome observationOutcome, latency time.Duration, quic bool) {
+	protocol := ""
+	if quic {
+		protocol = "quic"
+	}
+	a.recordUDP(keys, id, reason, outcome, latency, protocol)
+}
+
+func (a *Adaptive) recordUDP(keys []string, id, reason string, outcome observationOutcome, latency time.Duration, protocol string) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.closed {
+		a.mu.Unlock()
 		return
 	}
 	now := time.Now()
@@ -359,17 +511,17 @@ func (a *Adaptive) observe(keys []string, id, reason string, success bool, laten
 			a.entries[key] = e
 		}
 		s := e.Strategies[id]
-		if success {
-			s.Success++
-		} else {
-			s.Failure++
+		if protocol != "" {
+			p := s.forProtocol(protocol)
+			updateScore(&p, outcome, latency, now)
+			s.setProtocol(protocol, p)
 		}
-		if latency > 0 {
-			ms := float64(latency.Microseconds()) / 1000
-			if s.LatencyMS == 0 {
-				s.LatencyMS = ms
-			} else {
-				s.LatencyMS = .8*s.LatencyMS + .2*ms
+		updateScore(&s, outcome, latency, now)
+		if protocol == "quic" {
+			if outcome == outcomeVerified {
+				s.QUICLastSuccess = now
+			} else if outcome == outcomeFailure {
+				s.QUICLastFailure = now
 			}
 		}
 		s.LastReason = reason
@@ -394,6 +546,50 @@ func (a *Adaptive) observe(keys []string, id, reason string, success bool, laten
 	a.reason = reason
 	a.pruneLocked(now)
 	a.scheduleFlushLocked()
+	shouldRelearn := false
+	if len(keys) > 0 && (outcome == outcomeFailure || outcome == outcomeSuspected) {
+		entry := a.entries[keys[0]]
+		shouldRelearn = entry != nil && entry.Pinned == "" &&
+			(outcome == outcomeSuspected || entry.Strategies[id].ConsecutiveFailures >= 2)
+	}
+	callback := a.onFailure
+	a.mu.Unlock()
+	if shouldRelearn && callback != nil {
+		callback(keys)
+	}
+}
+
+func updateScore(s *Score, outcome observationOutcome, latency time.Duration, now time.Time) {
+	switch outcome {
+	case outcomeVerified:
+		s.LastSuccess = now
+		s.Success++
+		s.Verified++
+		s.ConsecutiveFailures = 0
+		s.BannedUntil = time.Time{}
+	case outcomeFailure:
+		s.Failure++
+		if now.Sub(s.LastFailure) > time.Minute {
+			s.ConsecutiveFailures = 0
+		}
+		s.ConsecutiveFailures++
+		s.LastFailure = now
+		if s.ConsecutiveFailures >= 2 {
+			s.BannedUntil = now.Add(time.Minute * time.Duration(min(s.ConsecutiveFailures, 5)))
+		}
+	case outcomeSuspected:
+		s.Suspected++
+	case outcomeHandshake:
+		s.Handshakes++
+	}
+	if latency > 0 {
+		ms := float64(latency.Microseconds()) / 1000
+		if s.LatencyMS == 0 {
+			s.LatencyMS = ms
+		} else {
+			s.LatencyMS = .8*s.LatencyMS + .2*ms
+		}
+	}
 }
 
 func (a *Adaptive) interfaceUpdated() {
@@ -423,6 +619,9 @@ func (a *Adaptive) DialContext(ctx context.Context, d M.Socksaddr, generation ui
 // identity is the logical route/sniff hostname; d remains the actual dial target
 // for every retry, so learning cannot change DNS, destination or socket routing.
 func (a *Adaptive) dialContext(ctx context.Context, d, identity M.Socksaddr, generation uint64, dial tcpDial) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	a.mu.Lock()
 	closed := a.closed
 	a.mu.Unlock()
@@ -442,9 +641,11 @@ func (a *Adaptive) dialContext(ctx context.Context, d, identity M.Socksaddr, gen
 		attempts = a.options.Adaptive.MaxAttempts
 	}
 	candidates := a.ranked(keys, attempts)
+	attempts = len(candidates)
 	deadline := time.Now().Add(time.Duration(a.options.Adaptive.Timeout))
-	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
-		deadline = end
+	callerDeadline, _ := ctx.Deadline()
+	if !callerDeadline.IsZero() && callerDeadline.Before(deadline) {
+		deadline = callerDeadline
 	}
 	var c net.Conn
 	var err error
@@ -457,8 +658,13 @@ func (a *Adaptive) dialContext(ctx context.Context, d, identity M.Socksaddr, gen
 		if err == nil {
 			break
 		}
+		// A caller-aborted dial says nothing about the selected recipe. A
+		// transport's own timeout still counts while the caller has budget.
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, errors.ErrUnsupported) || (!callerDeadline.IsZero() && !time.Now().Before(callerDeadline)) {
+			break
+		}
 		a.observe(keys, strategyID(candidates[index]), "connect: "+err.Error(), false, time.Since(start))
-		if ctx.Err() != nil {
+		if !time.Now().Before(deadline) {
 			break
 		}
 	}

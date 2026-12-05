@@ -295,3 +295,37 @@ func assertDesyncChecksums(t *testing.T, frame []byte, src, dst netip.AddrPort, 
 		t.Errorf("TCP checksum valid = %v, want %v", valid, !corrupt)
 	}
 }
+
+func TestIPv6ExtensionChainPreservesTCP(t *testing.T) {
+	source := netip.MustParseAddrPort("[2001:db8::1]:1234")
+	destination := netip.MustParseAddrPort("[2001:db8::2]:443")
+	frame, err := buildDesyncFrame(source, destination, spoofPacketInfo{}, DesyncPacket{Payload: []byte("original")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name     string
+		protocol byte
+		size     int
+	}{
+		{name: "hopbyhop", protocol: 0, size: 8}, {name: "hopbyhop2", protocol: 0, size: 16},
+		{name: "destopt", protocol: 60, size: 8}, {name: "destopt2", protocol: 60, size: 16},
+		{name: "ah", protocol: 51, size: 24},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			wire, err := addIPv6Extension(frame, test.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wire[6] != test.protocol || len(wire) != len(frame)+test.size || int(binary.BigEndian.Uint16(wire[4:])) != len(wire)-40 {
+				t.Fatal("invalid extension framing")
+			}
+			if !bytes.Equal(wire[40+test.size:], frame[40:]) {
+				t.Fatal("extension changed TCP checksum or payload")
+			}
+			if test.size == 16 && (wire[40] != test.protocol || wire[48] != 6) {
+				t.Fatal("duplicate headers are not linked")
+			}
+		})
+	}
+}

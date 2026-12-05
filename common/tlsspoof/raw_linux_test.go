@@ -118,11 +118,33 @@ func TestIntegrationSpooferSendsNoWindowProbe(t *testing.T) {
 	require.Equal(t, before+1, segmentsSent(t, control1), "the control: the plain way out of the repair mode sends a window probe")
 }
 
-func openDescriptors(t *testing.T) int {
+func openDescriptors(t *testing.T) map[string][2]uint64 {
 	t.Helper()
 	entries, err := os.ReadDir("/proc/self/fd")
 	require.NoError(t, err)
-	return len(entries)
+	descriptors := make(map[string][2]uint64, len(entries))
+	for _, entry := range entries {
+		info, err := os.Stat("/proc/self/fd/" + entry.Name())
+		if os.IsNotExist(err) {
+			// ReadDir's own descriptor, or an older asynchronous cleanup.
+			continue
+		}
+		require.NoError(t, err)
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		require.True(t, ok)
+		descriptors[entry.Name()] = [2]uint64{uint64(stat.Dev), uint64(stat.Ino)}
+	}
+	return descriptors
+}
+
+func requireNoNewDescriptors(t *testing.T, before map[string][2]uint64, description string) {
+	t.Helper()
+	// An unrelated descriptor may close while this test runs. A new raw socket
+	// still has a new identity, including when it reuses a descriptor number.
+	for descriptor, identity := range openDescriptors(t) {
+		require.Contains(t, before, descriptor, "%s: descriptor %s", description, descriptor)
+		require.Equal(t, before[descriptor], identity, "%s: descriptor %s", description, descriptor)
+	}
 }
 
 // A connection wrapped and never written to holds no raw socket, and one that has sent its
@@ -136,12 +158,12 @@ func TestIntegrationSpooferHoldsNoSocket(t *testing.T) {
 		_, err := NewConn(client, MethodWrongSequence, "letsencrypt.org")
 		require.NoError(t, err)
 	}
-	require.Equal(t, before, openDescriptors(t), "descriptors after wrapping without a write")
+	requireNoNewDescriptors(t, before, "descriptors after wrapping without a write")
 	wrapped, err := NewConn(client, MethodWrongSequence, "letsencrypt.org")
 	require.NoError(t, err)
 	_, err = wrapped.Write([]byte("real"))
 	require.NoError(t, err)
-	require.Equal(t, before, openDescriptors(t), "descriptors after the forged ClientHello was sent")
+	requireNoNewDescriptors(t, before, "descriptors after the forged ClientHello was sent")
 	require.NoError(t, client.Close())
 	require.Equal(t, []byte("real"), <-received)
 }

@@ -1,0 +1,22 @@
+Upstream: github.com/sagernet/sing-tun
+Pinned baseline: v0.9.7-0.20261023115432-040db71fcd33
+Source copied from the pinned Go module cache. Upstream LICENSE is preserved.
+
+Local changes:
+- stack_system.go embeds a UDP handshake reporter in the IPv4/IPv6 writers.
+- stack_system_udp_handshake.go retains a bounded copy of the first IP packet
+  until handshake completion and emits ICMP Port Unreachable on ECONNREFUSED.
+  Successful or cancelled handshakes discard the copy. Existing ICMP builders
+  and platform writeback implementations provide checksums and TUN headroom.
+- stack_gvisor_udp.go suppresses synthetic port-unreachable for cancellation
+  and context deadline expiry (including wrapped errors), while consuming the
+  retained packet reference exactly once. Other routing failures retain the
+  upstream ICMP behavior. Mixed uses the same UDP writer.
+- stack_gvisor_udp_test.go checks concurrent wrapped/unwrapped cancellation,
+  retained packet reference counts, and protection against later notifications.
+
+Regression coverage: route/desync_fragment_system_integration_test.go in the
+parent module exercises real System routing and fragmented QUIC on IPv4/IPv6.
+route/desync_fragment_gvisor_integration_test.go runs the shared handshake
+matrix through full GVisor and Mixed stacks, including wrapped failures,
+duplicate notifications, established flows and both destination ports.

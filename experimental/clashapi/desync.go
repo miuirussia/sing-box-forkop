@@ -3,20 +3,20 @@ package clashapi
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"sort"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/desync"
 	"github.com/sagernet/sing/service"
 )
 
 type desyncDiagnosticSnapshot struct {
 	desync.Snapshot
-	EntryCount       int  `json:"entry_count"`
-	EntriesTruncated bool `json:"entries_truncated"`
 }
 
 // rpcd transports the diagnostics to LuCI with a response-size limit. Keep
@@ -24,10 +24,25 @@ type desyncDiagnosticSnapshot struct {
 func boundedDesyncSnapshot(snapshot desync.Snapshot, budget int) (desyncDiagnosticSnapshot, int) {
 	entries := snapshot.Entries
 	snapshot.Entries = make(map[string]*desync.Entry)
+	if snapshot.UDP != nil {
+		udp, _ := boundedDesyncSnapshot(*snapshot.UDP, budget/3)
+		snapshot.UDP = &udp.Snapshot
+	}
+	// Candidate programs are reconstructable; cap their representation separately.
+	if encoded, _ := json.Marshal(snapshot.Candidates); len(encoded) > budget/3 {
+		summary := make(map[string]option.DesyncCandidate, len(snapshot.Candidates))
+		for id, candidate := range snapshot.Candidates {
+			summary[id] = option.DesyncCandidate{Name: candidate.Name, Profiles: []option.DesyncProfile{}}
+		}
+		snapshot.Candidates = summary
+		snapshot.CandidatesTruncated = true
+	}
 	if len(snapshot.Reason) > 1024 {
 		snapshot.Reason = snapshot.Reason[:1024]
 	}
-	result := desyncDiagnosticSnapshot{Snapshot: snapshot, EntryCount: len(entries), EntriesTruncated: len(entries) > 0}
+	snapshot.EntryCount = len(entries)
+	snapshot.EntriesTruncated = len(entries) > 0
+	result := desyncDiagnosticSnapshot{Snapshot: snapshot}
 	base, _ := json.Marshal(result)
 	used := len(base)
 	if used >= budget {
@@ -113,6 +128,51 @@ func desyncRouter(ctx context.Context) http.Handler {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		render.JSON(w, r, render.M{"capability": desync.Capability, "outbounds": result, "outbound_count": outboundCount, "outbounds_truncated": len(result) < outboundCount})
+	}
+	for _, action := range []string{"pin", "unpin", "forget", "unban", "relearn"} {
+		r.Post("/"+action, func(w http.ResponseWriter, r *http.Request) {
+			var request struct {
+				Outbound string `json:"outbound"`
+				Host     string `json:"host"`
+				Strategy string `json:"strategy,omitempty"`
+				Network  string `json:"network,omitempty"`
+			}
+			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&request); err != nil {
+				render.Status(r, http.StatusBadRequest)
+				render.JSON(w, r, newError(err.Error()))
+				return
+			}
+			if err := decoder.Decode(new(any)); err != io.EOF {
+				render.Status(r, http.StatusBadRequest)
+				render.JSON(w, r, newError("unexpected trailing JSON"))
+				return
+			}
+			manager := service.FromContext[adapter.OutboundManager](ctx)
+			out, ok := manager.Outbound(request.Outbound)
+			if !ok {
+				render.Status(r, http.StatusNotFound)
+				render.JSON(w, r, newError("desync outbound not found"))
+				return
+			}
+			controller, ok := out.(interface {
+				ControlDesync(string, desync.ControlRequest) error
+			})
+			if !ok {
+				render.Status(r, http.StatusBadRequest)
+				render.JSON(w, r, newError("outbound does not support desync control"))
+				return
+			}
+			err := controller.ControlDesync(action, desync.ControlRequest{Host: request.Host, Strategy: request.Strategy, Network: request.Network})
+			if err != nil {
+				render.Status(r, http.StatusBadRequest)
+				render.JSON(w, r, newError(err.Error()))
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			render.JSON(w, r, render.M{"success": true})
+		})
 	}
 	r.Get("/", handler)
 	r.Delete("/", handler)

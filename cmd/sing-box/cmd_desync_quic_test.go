@@ -62,3 +62,26 @@ func TestDesyncQUICProbeReportsEffectiveStrategy(t *testing.T) {
 		check(t, result.Candidates[0].Trials[0])
 	})
 }
+
+func TestDesyncQUICProbeAcceptsAdaptiveSelection(t *testing.T) {
+	globalCtx = include.Context(context.Background())
+	certServer := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certificate := certServer.TLS.Certificates[0]
+	pool := x509.NewCertPool()
+	pool.AddCert(certServer.Certificate())
+	certServer.Close()
+	globalCtx = service.ContextWith[adapter.CertificateStore](globalCtx, desyncProbeTestRoots{pool})
+	listener, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}, NextProtos: []string{"h3"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	data := executeDesyncProbe(t, context.Background(), "--protocol", "quic", "--target", listener.Addr().String(), "--sni", "example.com", "--strategy", "preset=auto")
+	var result desyncProbeResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatal(err)
+	}
+	if !result.Success || len(result.Attempts) != 1 || result.Verified || len(result.Attempts[0].Options.Profiles) != 0 {
+		t.Fatalf("adaptive UDP selection was not reported: %s", data)
+	}
+}

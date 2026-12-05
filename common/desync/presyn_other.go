@@ -17,3 +17,5 @@ func preSYNControl(o option.DesyncOptions) (control.Func, error) {
 	return nil, nil
 }
 func observedIncomingTTL(net.Conn) (int, bool) { return 0, false }
+
+func validateSocketWindow(*option.DesyncSocketOptions) error { return nil }

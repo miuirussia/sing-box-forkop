@@ -13,6 +13,7 @@ import (
 
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	"github.com/sagernet/sing-box/option"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 func chainNeedsTTL(stages []option.DesyncStage) bool {
@@ -239,6 +240,7 @@ func chainFlags(spec string) uint8 {
 type plannedPacket struct {
 	tlsspoof.DesyncPacket
 	delay time.Duration
+	fake  bool
 }
 
 // chainPlan constructs the whole first flight before any injection. Stages
@@ -265,7 +267,7 @@ func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]planne
 	for _, stage := range stages {
 		data := b
 		if stage.Blob != "" {
-			data, err = resolveBlob(b, stage.Blob, stage.TLSMod)
+			data, err = resolveStageBlob(b, stage)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -291,7 +293,10 @@ func chainPlan(b []byte, stages []option.DesyncStage, incomingTTL int) ([]planne
 			for start := 0; start < len(payload); start += 60000 {
 				part := payload[start:min(start+60000, len(payload))]
 				for repeat := 0; repeat < repeats; repeat++ {
-					packets = append(packets, plannedPacket{DesyncPacket: tlsspoof.DesyncPacket{Payload: part, Offset: offset + start, TTL: hopLimit, Modifiers: m}, delay: time.Duration(stage.Delay)})
+					packets = append(packets, plannedPacket{DesyncPacket: tlsspoof.DesyncPacket{
+						Payload: part, Offset: offset + start, TTL: hopLimit, Modifiers: m,
+						Fragment: stage.IPFragment, IPv6Ext: stage.IPv6Ext,
+					}, delay: time.Duration(stage.Delay), fake: fake})
 				}
 			}
 		}
@@ -425,6 +430,14 @@ func (c *Conn) flushStages(b []byte, stages []option.DesyncStage) error {
 	if err != nil {
 		return err
 	}
+	for _, packet := range packets {
+		if packet.IPv6Ext != "" {
+			address := M.SocksaddrFromNet(c.Conn.RemoteAddr())
+			if !address.Addr.Is6() {
+				return fmt.Errorf("desync: IPv6 extensions require an IPv6 destination")
+			}
+		}
+	}
 	requireTimestamps := false
 	for _, packet := range packets {
 		requireTimestamps = requireTimestamps || packet.Modifiers.Timestamp != 0
@@ -446,8 +459,14 @@ func (c *Conn) flushStages(b []byte, stages []option.DesyncStage) error {
 		if err = c.check(); err != nil {
 			return err
 		}
+		packet.ApplicationData = !packet.fake
 		if err = c.raw.Send(packet.DesyncPacket); err != nil {
 			return err
+		}
+		if packet.fake {
+			if observer, _ := c.ctx.Value(fakeSendObserverKey{}).(func()); observer != nil {
+				observer()
+			}
 		}
 		if err = c.pause(packet.delay); err != nil {
 			return err
@@ -459,7 +478,7 @@ func (c *Conn) flushStages(b []byte, stages []option.DesyncStage) error {
 	if err = c.check(); err != nil {
 		return err
 	}
-	return writeAll(c.Conn, b[consumed:])
+	return writeAll(applicationWriter{c}, b[consumed:])
 }
 
 func stagePattern(real []byte, name string) ([]byte, error) {

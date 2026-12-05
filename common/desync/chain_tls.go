@@ -28,8 +28,8 @@ const chainDefaultTLSBase64 = "FgMBAqMBAAKfAwNBiIItT/2BSJ7nkGUfugV7/6da+VuKj0WLQ
 	"G39bQf+vulBRw/EnCSX1YJAJseXAx0J4VDsjGX2OchO0081jtsRKKD1FPovbhE94ZDBp4hs="
 
 type chainTLSMods struct {
-	random, duplicateSID, encapsulate bool
-	sni                               string
+	random, duplicateSID, encapsulate, deleteSNI bool
+	sni                                          string
 }
 
 // Blob names and TLS modifiers follow the Zapret2 strategy library.
@@ -63,6 +63,8 @@ func modifyTLSBlob(real, fake []byte, mods string) ([]byte, error) {
 				m.duplicateSID = true
 			case mod == "padencap":
 				m.encapsulate = true
+			case mod == "sni_del":
+				m.deleteSNI = true
 			case strings.HasPrefix(mod, "sni="):
 				m.sni = strings.TrimPrefix(mod, "sni=")
 				if m.sni == "" || len(m.sni) > 253 || strings.ContainsAny(m.sni, "\x00\r\n \t") {
@@ -131,6 +133,14 @@ func chainTLSModify(real, fake []byte, m chainTLSMods, random io.Reader) ([]byte
 		return nil, err
 	}
 	hasExtensions := h.extStart < len(h.handshake)
+	if m.deleteSNI {
+		for i, ext := range h.extensions {
+			if ext.typeID == 0 {
+				h.extensions = append(h.extensions[:i], h.extensions[i+1:]...)
+				break
+			}
+		}
+	}
 	if (m.sni != "" || m.encapsulate) && !hasExtensions {
 		return nil, fmt.Errorf("desync: chain TLS mods require an extensions vector")
 	}

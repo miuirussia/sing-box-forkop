@@ -5,13 +5,38 @@ package option
 const DesyncFlowsealCommit = "7c8937de28e0cf6534e565f2ee3820450018e7f0"
 const DesyncZapretCommit = "4d635a68095c1828ce715d5a595ffcb4a1671ad7"
 
-var DesyncPresets = []string{"auto", "none", "split", "tlsrec", "flowseal-general", "flowseal-youtube", "flowseal-simple", "flowseal-fake-tls-auto"}
+var DesyncPresets = []string{"auto", "none", "split", "tlsrec", "flowseal-general", "flowseal-youtube", "flowseal-simple", "flowseal-fake-tls-auto", "fake-md5", "fake-autottl", "fake-tlsrec", "seven-disorder", "hostfake-md5", "sni-delete", "oob", "disoob", "ipfrag", "ipv6-hbh", "ipv6-destopt"}
 
 func desyncPreset(name string) ([]DesyncProfile, bool) {
 	tcp := func(stages ...DesyncStage) DesyncProfile {
 		return DesyncProfile{Network: "tcp", Payload: []string{"tls_client_hello", "http_req"}, Stages: stages}
 	}
 	switch name {
+	case "fake-md5", "fake-autottl", "fake-tlsrec", "sni-delete", "ipfrag", "ipv6-hbh", "ipv6-destopt":
+		fake := DesyncStage{Kind: "fake", Blob: "reasm_data", TLSMod: "rnd,sni=www.google.com", TCPMD5: true}
+		switch name {
+		case "fake-autottl":
+			fake.TCPMD5, fake.IPTTL, fake.IPAutoTTL = false, 3, "-1,2-10"
+		case "sni-delete":
+			fake.TLSMod = "rnd,sni_del"
+		case "ipfrag":
+			fake.IPFragment = 48
+		case "ipv6-hbh":
+			fake.IPv6Ext = "hopbyhop2"
+		case "ipv6-destopt":
+			fake.IPv6Ext = "destopt2"
+		}
+		stages := []DesyncStage{fake, {Kind: "multidisorder", Pos: "1,midsld"}}
+		if name == "fake-tlsrec" {
+			stages = append([]DesyncStage{{Kind: "tlsrec", Pos: "midsld"}}, stages...)
+		}
+		return []DesyncProfile{{Network: "tcp", Payload: []string{"tls_client_hello"}, Stages: stages}}, true
+	case "seven-disorder":
+		return []DesyncProfile{tcp(DesyncStage{Kind: "multidisorder", Pos: "1,sniext+1,host+1,midsld-2,midsld,midsld+2,endhost-1"})}, true
+	case "hostfake-md5":
+		return []DesyncProfile{tcp(DesyncStage{Kind: "hostfakesplit", Host: "www.google.com", TCPMD5: true, TCPAck: -66000})}, true
+	case "oob", "disoob":
+		return []DesyncProfile{tcp(DesyncStage{Kind: name, Pos: "midsld"})}, true
 	case "none":
 		return []DesyncProfile{}, true
 	case "auto", "split":

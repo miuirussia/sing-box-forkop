@@ -108,3 +108,63 @@ func TestDesyncAPIAuthenticationStatsClear(t *testing.T) {
 		t.Fatal("missing outbound did not return404")
 	}
 }
+
+func (o *diagnosticDesyncOutbound) ControlDesync(action string, request desync.ControlRequest) error {
+	if request.Host != "example.org" || action != "pin" || request.Strategy != "test-id" {
+		return fmt.Errorf("invalid control request")
+	}
+	o.clears++
+	return nil
+}
+
+func TestDesyncControlRequiresAuthenticationAndValidRequest(t *testing.T) {
+	outbound := &diagnosticDesyncOutbound{linkAPIOutbound: &linkAPIOutbound{Adapter: outboundAdapter.NewAdapter(C.TypeDesync, "dpi", []string{"tcp", "udp"}, nil)}}
+	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), &linkAPIOutboundManager{outbounds: []adapter.Outbound{outbound}})
+	handler := authentication("secret")(desyncRouter(ctx))
+	for _, test := range []struct {
+		name, body, token string
+		status            int
+	}{
+		{name: "unauthenticated", body: `{"outbound":"dpi","host":"example.org","strategy":"test-id"}`, status: 401},
+		{name: "valid pin", body: `{"outbound":"dpi","host":"example.org","strategy":"test-id"}`, token: "secret", status: 200},
+		{name: "unknown field", body: `{"outbound":"dpi","host":"example.org","strategy":"test-id","ignored":true}`, token: "secret", status: 400},
+		{name: "trailing JSON", body: `{"outbound":"dpi"}{}`, token: "secret", status: 400},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/pin", strings.NewReader(test.body))
+			if test.token != "" {
+				request.Header.Set("Authorization", "Bearer "+test.token)
+			}
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != test.status {
+				t.Fatalf("status=%d: %s", response.Code, response.Body)
+			}
+		})
+	}
+	if outbound.clears != 1 {
+		t.Fatal("invalid requests changed learning")
+	}
+}
+
+func TestNestedUDPSnapshotReportsTruncation(t *testing.T) {
+	snapshot := desync.Snapshot{Version: 1, Entries: map[string]*desync.Entry{}, UDP: &desync.Snapshot{Version: 1, Entries: map[string]*desync.Entry{}}}
+	for i := 0; i < 200; i++ {
+		snapshot.UDP.Entries[fmt.Sprintf("host:%d.example:443", i)] = &desync.Entry{Updated: time.Now(), Strategies: map[string]desync.Score{"test": {LastReason: strings.Repeat("details", 100)}}}
+	}
+	bounded, size := boundedDesyncSnapshot(snapshot, 60000)
+	if size > 60000 || bounded.UDP == nil || bounded.UDP.EntryCount != 200 || !bounded.UDP.EntriesTruncated {
+		t.Fatalf("UDP diagnostic bounds lost: %+v bytes=%d", bounded.UDP, size)
+	}
+	if len(snapshot.UDP.Entries) != 200 {
+		t.Fatal("diagnostic view modified live snapshot")
+	}
+	data, err := json.Marshal(bounded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded desync.Snapshot
+	if err = json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -28,6 +28,9 @@ type adaptiveConn struct {
 	retryCancel                                                      context.CancelFunc
 	retryTimer                                                       *time.Timer
 	probeTimer                                                       *time.Timer
+	transferTimer                                                    *time.Timer
+	readEpoch                                                        uint64
+	transferReadStarted                                              time.Time
 	probeExpired                                                     bool
 	stop                                                             func() bool
 	adaptive                                                         *Adaptive
@@ -45,7 +48,179 @@ type adaptiveConn struct {
 	slowSamples                                                      int
 	lastRead, lastWrite                                              time.Time
 	sampledWriteBytes                                                int64
+	tlsFlight, verified, terminalFailure                             bool
+	tlsHeaderBytes, tlsRecordLength                                  int
+	legacySent                                                       bool
+	suspected, transportErrorReported                                bool
+	responseBytes, pendingReadBytes                                  int64
+	writePending                                                     bool
+	readEOF                                                          bool
+	firstResponse, exchangeStarted                                   time.Time
 	writeClosed, reading, writing, initialWriteDone, initialReadDone bool
+}
+
+// Buffered engines report actual sends, including asynchronous assembly flushes
+// and partial sends. Without an observer, retain the call site's legacy policy.
+func (c *adaptiveConn) applicationSentLocked(legacy bool) bool {
+	if observer, ok := common.Cast[interface{ ApplicationDataSent() bool }](c.conn); ok {
+		return observer.ApplicationDataSent()
+	}
+	return legacy
+}
+
+// Only counts are retained while a write is in flight. Reads may complete
+// first; their evidence is committed only after a complete, successful send.
+func (c *adaptiveConn) verificationThreshold() int64 {
+	threshold := int64(c.adaptive.options.Adaptive.VerifyBytes)
+	if threshold == 0 {
+		threshold = 32768
+	}
+	return threshold
+}
+
+func (c *adaptiveConn) responseLimit() int64 {
+	return max(14*1024, c.verificationThreshold())
+}
+
+func (c *adaptiveConn) observeResponseLocked(n int64) {
+	if n <= 0 || c.abortedReadLocked(nil) {
+		return
+	}
+	if c.writePending {
+		c.pendingReadBytes += min(n, c.responseLimit()-c.pendingReadBytes)
+		return
+	}
+	if c.exchangeStarted.IsZero() || !c.applicationSentLocked(true) {
+		return
+	}
+	c.responseBytes += min(n, c.responseLimit()-c.responseBytes)
+	c.verifyTransferLocked()
+}
+
+// Bytes returned with an aborted read still belong to the caller, but cannot
+// supply learning evidence, including credit deferred until a concurrent send.
+func (c *adaptiveConn) abortedReadLocked(err error) bool {
+	var timeout net.Error
+	return c.closed || c.ctx.Err() != nil || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, net.ErrClosed) ||
+		(errors.As(err, &timeout) && timeout.Timeout()) ||
+		(!c.readDeadline.IsZero() && !time.Now().Before(c.readDeadline))
+}
+
+func (c *adaptiveConn) verifyTransferLocked() {
+	// TLS 1.3 hides the inner content type. mTLS and session tickets can exceed
+	// the byte threshold without an application exchange. Passive TLS stays
+	// observed; only application-level/active verification can promote it.
+	if !c.tlsFlight && c.tlsHeaderBytes == 0 && !c.exchangeStarted.IsZero() && !c.verified && !c.terminalFailure && !c.transportErrorReported && !c.probeExpired && !c.closed && c.ctx.Err() == nil && c.responseBytes >= c.verificationThreshold() {
+		c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "verified transfer", true, time.Since(c.started))
+		c.verified = true
+	}
+}
+
+// STARTTLS can begin after replay has been sealed by plaintext traffic. Inspect
+// record prefixes at write boundaries, including prefixes split over writes.
+// Retain only parser position/length, never application or handshake payload.
+func (c *adaptiveConn) observeTLSWriteLocked(p []byte) {
+	if c.tlsFlight {
+		return
+	}
+	for i, b := range p {
+		valid := false
+		switch c.tlsHeaderBytes {
+		case 0:
+			valid = i == 0 && b == 22
+		case 1:
+			valid = b == 3
+		case 2:
+			valid = b <= 3
+		case 3:
+			c.tlsRecordLength = int(b) << 8
+			valid = c.tlsRecordLength <= 18432
+		case 4:
+			c.tlsRecordLength += int(b)
+			valid = c.tlsRecordLength > 0 && c.tlsRecordLength <= 18432
+		case 5:
+			c.tlsFlight = b == 1 // ClientHello, including a TLS upgrade.
+			c.tlsHeaderBytes = 0
+			return
+		}
+		if !valid {
+			c.tlsHeaderBytes = 0
+			return
+		}
+		c.tlsHeaderBytes++
+	}
+}
+
+func (c *adaptiveConn) observeEarlyReadErrorLocked(err error) {
+	now := time.Now()
+	if c.observed || !c.applicationSentLocked(c.legacySent) || c.closed || c.probeExpired || c.ctx.Err() != nil ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, net.ErrClosed) ||
+		(!c.readDeadline.IsZero() && !now.Before(c.readDeadline)) || (!c.writeDeadline.IsZero() && !now.Before(c.writeDeadline)) {
+		return
+	}
+	c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "early read: "+err.Error(), false, time.Since(c.started))
+	c.observed = true
+}
+
+func (c *adaptiveConn) watchTransferLocked() {
+	if c.verified || c.suspected || c.terminalFailure || c.transportErrorReported || c.probeExpired || c.closed || c.ctx.Err() != nil || c.exchangeStarted.IsZero() || c.responseBytes < 14*1024 {
+		return
+	}
+	c.transferReadStarted = time.Now()
+	epoch := c.readEpoch
+	c.transferTimer = time.AfterFunc(15*time.Second, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.observeTransferStallLocked(epoch)
+	})
+}
+
+func (c *adaptiveConn) observeTransferStallLocked(epoch uint64) {
+	now := time.Now()
+	if !c.reading || c.writing || c.readEpoch != epoch || c.closed || c.verified || c.suspected || c.terminalFailure || c.transportErrorReported || c.probeExpired || c.ctx.Err() != nil || c.exchangeStarted.IsZero() || c.responseBytes < 14*1024 || now.Sub(c.transferReadStarted) < 15*time.Second ||
+		(!c.readDeadline.IsZero() && !now.Before(c.readDeadline)) || (!c.writeDeadline.IsZero() && !now.Before(c.writeDeadline)) {
+		return
+	}
+	// An opaque tunnel cannot distinguish an incomplete response from a short
+	// completed response on a persistent connection. Request active verification
+	// without counting passive silence as a failure or changing stream I/O.
+	c.suspectTransferLocked("suspected transfer degradation after partial response", now.Sub(c.transferReadStarted))
+}
+
+func (c *adaptiveConn) suspectTransferLocked(reason string, latency time.Duration) {
+	if c.verified || c.suspected || c.terminalFailure || c.probeExpired || c.closed || c.ctx.Err() != nil || !c.applicationSentLocked(true) {
+		return
+	}
+	c.suspected = true
+	c.adaptive.record(c.keys, strategyID(c.candidates[c.index]), reason, outcomeSuspected, latency)
+}
+
+// After server bytes, an opaque connection cannot distinguish incomplete
+// delivery from a completed short response or a keepalive closed by the peer.
+// A recent transport error requests active verification once, without a failure
+// score or ban. Sharing this path prevents a write reset and its read-side echo
+// from reporting the same broken connection twice.
+func (c *adaptiveConn) reportTransportErrorLocked(err error, callerDeadline time.Time) {
+	var timeout net.Error
+	now := time.Now()
+	if !c.applicationSentLocked(c.legacySent) || err == nil || errors.Is(err, io.EOF) || c.transportErrorReported || c.terminalFailure || c.probeExpired || c.closed || c.ctx.Err() != nil ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, net.ErrClosed) ||
+		(errors.As(err, &timeout) && timeout.Timeout()) || (!callerDeadline.IsZero() && !now.Before(callerDeadline)) {
+		return
+	}
+	c.transportErrorReported = true
+	if c.initialReadDone {
+		if !c.readEOF && !c.verified && now.Sub(c.lastRead) < 10*time.Second {
+			c.suspectTransferLocked("unverified transport degradation: "+err.Error(), 0)
+		}
+		return
+	}
+	if !c.observed {
+		c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "write: "+err.Error(), false, 0)
+		c.observed = true
+		c.terminalFailure = true
+	}
 }
 
 func (c *adaptiveConn) releaseLocked() {
@@ -68,7 +243,7 @@ func (c *adaptiveConn) expireProbeLocked() {
 	if c.closed || c.sealed || time.Now().Before(c.deadline) {
 		return
 	}
-	if !c.observed && c.reading && !c.replacing && !c.writing && c.initialWriteDone && ReplayableClientHello(c.flight) && c.ctx.Err() == nil &&
+	if !c.observed && c.reading && !c.replacing && !c.writing && c.initialWriteDone && c.applicationSentLocked(c.legacySent) && ReplayableClientHello(c.flight) && c.ctx.Err() == nil &&
 		(c.readDeadline.IsZero() || time.Now().Before(c.readDeadline)) &&
 		(c.writeDeadline.IsZero() || time.Now().Before(c.writeDeadline)) {
 		c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "initial probe budget exhausted", false, time.Since(c.started))
@@ -97,22 +272,46 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 		conn := c.conn
 		_ = conn.SetReadDeadline(c.effectiveReadDeadlineLocked())
 		c.reading = true
+		c.readEpoch++
+		c.watchTransferLocked()
 		c.mu.Unlock()
 		start := time.Now()
 		n, err := conn.Read(p)
 		c.mu.Lock()
+		if c.transferTimer != nil {
+			c.transferTimer.Stop()
+			c.transferTimer = nil
+		}
 		c.expireProbeLocked()
 		c.reading = false
+		aborted := c.abortedReadLocked(err)
+		if aborted {
+			c.pendingReadBytes = 0
+		}
+		if errors.Is(err, io.EOF) {
+			c.readEOF = true
+		}
 		if n > 0 {
 			c.initialReadDone = true
 			c.readBytes += int64(n)
-			if !c.observed && !c.closed && c.ctx.Err() == nil {
-				reason, success := "server response", true
-				if len(c.flight) > 0 && p[0] == 21 {
-					reason, success = "TLS alert", false
+			if !c.observed && !aborted {
+				c.firstResponse = time.Now()
+				if c.tlsFlight && p[0] == 21 && c.applicationSentLocked(true) {
+					c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "TLS alert", false, time.Since(c.started))
+					c.terminalFailure = true
+				} else {
+					c.adaptive.record(c.keys, strategyID(c.candidates[c.index]), "server response; transfer unverified", outcomeHandshake, time.Since(c.started))
 				}
-				c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), reason, success, time.Since(c.started))
-				c.observed = true
+			}
+			// Any returned server bytes end early-read failure attribution,
+			// even when cancellation makes their learning evidence neutral.
+			c.observed = true
+			c.lastRead = time.Now()
+			if err != nil {
+				c.reportTransportErrorLocked(err, c.readDeadline)
+			}
+			if !aborted {
+				c.observeResponseLocked(int64(n))
 			}
 			c.sealed = true
 			c.flight = nil
@@ -122,15 +321,14 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 				c.finishInitialWriteLocked()
 			}
 			elapsed := time.Since(start)
-			if elapsed > 2*time.Second && n < 1024 && c.writeBytes > c.sampledWriteBytes && time.Since(c.lastWrite) < 10*time.Second {
+			if !aborted && elapsed > 2*time.Second && n < 1024 && c.writeBytes > c.sampledWriteBytes && time.Since(c.lastWrite) < 10*time.Second {
 				c.slowSamples++
 			} else {
 				c.slowSamples = 0
 			}
-			if c.slowSamples == 3 && !c.probeExpired && !c.closed && c.ctx.Err() == nil {
-				c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "three active slow-read observations", false, elapsed)
+			if c.slowSamples == 3 {
+				c.suspectTransferLocked("three active slow-read observations", elapsed)
 			}
-			c.lastRead = time.Now()
 			c.sampledWriteBytes = c.writeBytes
 			c.mu.Unlock()
 			return n, err
@@ -140,11 +338,8 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 			return n, nil
 		}
 		if c.sealed {
-			if !c.observed && !c.closed && c.ctx.Err() == nil {
-				c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "early read: "+err.Error(), false, time.Since(c.started))
-				c.observed = true
-			}
-			if !errors.Is(err, io.EOF) && !c.probeExpired && !c.closed && c.ctx.Err() == nil && c.readBytes > 0 {
+			c.observeEarlyReadErrorLocked(err)
+			if !errors.Is(err, io.EOF) && !c.terminalFailure && !c.probeExpired && !c.closed && c.ctx.Err() == nil && c.readBytes > 0 {
 				var timeout net.Error
 				if errors.As(err, &timeout) && timeout.Timeout() {
 					if c.writeBytes > c.sampledWriteBytes && time.Since(c.lastWrite) < 10*time.Second {
@@ -153,10 +348,10 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 						c.slowSamples = 0
 					}
 					if c.slowSamples == 3 {
-						c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "three active stalled-read observations", false, 0)
+						c.suspectTransferLocked("three active stalled-read observations", 0)
 					}
 				} else {
-					c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "stream: "+err.Error(), false, 0)
+					c.reportTransportErrorLocked(err, c.readDeadline)
 				}
 			}
 			c.mu.Unlock()
@@ -167,11 +362,8 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 		c.writeMu.Lock()
 		c.mu.Lock()
 		c.expireProbeLocked()
-		eligible := !c.closed && !c.sealed && ReplayableClientHello(c.flight) && c.index+1 < c.attempts && c.index+1 < len(c.candidates) && time.Now().Before(c.deadline) && c.ctx.Err() == nil && (c.readDeadline.IsZero() || time.Now().Before(c.readDeadline))
-		if !c.observed && !c.closed && c.ctx.Err() == nil {
-			c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "early read: "+err.Error(), false, time.Since(c.started))
-			c.observed = true
-		}
+		eligible := c.applicationSentLocked(c.legacySent) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !c.closed && !c.sealed && ReplayableClientHello(c.flight) && c.index+1 < c.attempts && c.index+1 < len(c.candidates) && time.Now().Before(c.deadline) && c.ctx.Err() == nil && (c.readDeadline.IsZero() || time.Now().Before(c.readDeadline))
+		c.observeEarlyReadErrorLocked(err)
 		if !eligible {
 			c.sealed = true
 			c.flight = nil
@@ -182,6 +374,7 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 		}
 		old := c.conn
 		c.replacing = true
+		c.legacySent = false
 		c.index++
 		opts := c.candidates[c.index]
 		flight := append([]byte(nil), c.flight...)
@@ -229,6 +422,7 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 			_, dialErr = writeAll(replacement, flight)
 			c.mu.Lock()
 			c.writing = false
+			c.legacySent = dialErr == nil
 			if !c.closed {
 				c.finishInitialWriteLocked()
 			}
@@ -238,9 +432,7 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 		if dialErr != nil {
 			c.mu.Lock()
 			c.expireProbeLocked()
-			if !c.observed && !c.probeExpired && !c.closed && c.ctx.Err() == nil {
-				c.adaptive.observe(c.keys, strategyID(opts), "retry: "+dialErr.Error(), false, 0)
-			}
+			c.observeEarlyReadErrorLocked(dialErr)
 			c.observed = true
 			c.sealed = true
 			c.flight = nil
@@ -284,6 +476,7 @@ func (c *adaptiveConn) Write(p []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	conn := c.conn
+	afterResponse := c.initialReadDone
 	c.writing = true
 	if !c.initialWriteDone {
 		if err := conn.SetWriteDeadline(c.effectiveWriteDeadlineLocked()); err != nil {
@@ -292,6 +485,7 @@ func (c *adaptiveConn) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
+	c.observeTLSWriteLocked(p)
 	if !c.sealed {
 		if len(c.flight)+len(p) > c.adaptive.options.Adaptive.MaxBuffer {
 			c.sealed = true
@@ -319,27 +513,43 @@ func (c *adaptiveConn) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
+	c.writePending = len(p) > 0
+	c.pendingReadBytes = 0
 	c.mu.Unlock()
 	n, err := conn.Write(p)
 	c.mu.Lock()
 	c.expireProbeLocked()
 	c.writing = false
+	pending := c.pendingReadBytes
+	c.pendingReadBytes = 0
+	c.writePending = false
 	if !c.initialWriteDone {
 		c.finishInitialWriteLocked()
 	}
 	c.writeBytes += int64(n)
-	if n > 0 {
+	if n > 0 && n == len(p) && err == nil && !c.closed && c.ctx.Err() == nil {
+		c.legacySent = c.legacySent || c.initialWriteDone
+		// This is an activity marker for neutral stall observations, not
+		// evidence of an application request inside opaque TLS.
+		if (!c.tlsFlight || afterResponse) && c.exchangeStarted.IsZero() {
+			c.exchangeStarted = time.Now()
+		}
+		c.observeResponseLocked(pending)
 		c.lastWrite = time.Now()
+		if c.transferTimer != nil {
+			c.transferTimer.Stop()
+			c.transferTimer = nil
+		}
+		if c.reading {
+			c.watchTransferLocked()
+		}
 	}
 	if n != len(p) || err != nil {
 		c.sealed = true
 		c.flight = nil
 		c.releaseLocked()
 		_ = conn.SetReadDeadline(c.effectiveReadDeadlineLocked())
-		if !c.observed && !c.closed && c.ctx.Err() == nil && err != nil {
-			c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "write: "+err.Error(), false, 0)
-			c.observed = true
-		}
+		c.reportTransportErrorLocked(err, c.writeDeadline)
 	}
 	c.mu.Unlock()
 	return n, err
@@ -391,6 +601,10 @@ func (c *adaptiveConn) Close() error {
 		return nil
 	}
 	c.closed = true
+	if c.transferTimer != nil {
+		c.transferTimer.Stop()
+		c.transferTimer = nil
+	}
 	if c.retryTimer != nil {
 		c.retryTimer.Stop()
 		c.retryTimer = nil
@@ -490,7 +704,9 @@ func (c *adaptiveConn) effectiveReadDeadlineLocked() time.Time {
 
 func (c *adaptiveConn) updateReadDeadlineLocked() error {
 	if !c.sealed && c.readAttemptDeadline.IsZero() && ReplayableClientHello(c.flight) {
-		c.readAttemptDeadline = time.Now().Add(time.Duration(c.adaptive.options.Adaptive.Timeout) / time.Duration(c.attempts))
+		// Share the remaining total budget among the candidates still available.
+		now := time.Now()
+		c.readAttemptDeadline = now.Add(c.deadline.Sub(now) / time.Duration(c.attempts-c.index))
 	}
 	return c.conn.SetReadDeadline(c.effectiveReadDeadlineLocked())
 }

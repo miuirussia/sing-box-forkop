@@ -2,6 +2,7 @@ package option
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +24,45 @@ type DesyncOptions struct {
 	Profiles []DesyncProfile        `json:"profiles,omitempty"`
 	AutoTune *bool                  `json:"auto_tune,omitempty"`
 	Adaptive *DesyncAdaptiveOptions `json:"adaptive,omitempty"`
+	Socket   *DesyncSocketOptions   `json:"socket,omitempty"`
+}
+
+// Socket options are applied before connect, independently of first-flight stages.
+type DesyncSocketOptions struct {
+	ObserveTTL  bool   `json:"observe_ttl,omitempty"`
+	WindowSize  int    `json:"wsize,omitempty"`
+	WindowScale *int   `json:"wscale,omitempty"`
+	SYNData     string `json:"syndata,omitempty"`
+	SYNTTL      int    `json:"syn_ttl,omitempty"`
+}
+
+func (o *DesyncSocketOptions) UnmarshalJSON(data []byte) error {
+	type socketJSON DesyncSocketOptions
+	var decoded socketJSON
+	if err := decodeDesyncObject(data, &decoded); err != nil {
+		return err
+	}
+	*o = DesyncSocketOptions(decoded)
+	return ValidateDesyncSocket(o)
+}
+
+type DesyncCandidate struct {
+	Name     string               `json:"name,omitempty"`
+	Profiles []DesyncProfile      `json:"profiles"`
+	Socket   *DesyncSocketOptions `json:"socket,omitempty"`
+}
+
+func (o *DesyncCandidate) UnmarshalJSON(data []byte) error {
+	type candidateJSON DesyncCandidate
+	var decoded candidateJSON
+	if err := decodeDesyncObject(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.Profiles == nil {
+		return fmt.Errorf("adaptive program requires profiles (use [] for direct)")
+	}
+	*o = DesyncCandidate(decoded)
+	return nil
 }
 
 type DesyncProfile struct {
@@ -43,6 +83,11 @@ type DesyncAdaptiveOptions struct {
 	MaxBuffer     int                `json:"max_buffer,omitempty"`
 	NetworkID     string             `json:"network_id,omitempty"`
 	Candidates    []string           `json:"candidates,omitempty"`
+	Programs      []DesyncCandidate  `json:"programs,omitempty"`
+	VerifyBytes   int                `json:"verify_bytes,omitempty"`
+	UDP           *bool              `json:"udp,omitempty"`
+	QUICFallback  bool               `json:"quic_fallback,omitempty"`
+	Relearn       *bool              `json:"relearn,omitempty"`
 	present       map[string]json.RawMessage
 }
 
@@ -154,6 +199,9 @@ func desyncContains(values []string, value string) bool { return slices.Contains
 // NormalizeDesyncOptions resolves a preset exactly once. Explicit profiles replace
 // the preset program as a whole; packet modifiers never leak between stages.
 func NormalizeDesyncOptions(o DesyncOptions) (DesyncOptions, error) {
+	if err := validateDesyncSocketDialer(o.Socket, o.Detour); err != nil {
+		return o, err
+	}
 	defaultAuto := o.Profiles == nil && (o.Preset == "" || o.Preset == "auto")
 	if o.Profiles == nil {
 		preset := o.Preset
@@ -211,6 +259,31 @@ func NormalizeDesyncOptions(o DesyncOptions) (DesyncOptions, error) {
 		if a.MaxBuffer == 0 {
 			a.MaxBuffer = 32768
 		}
+		if a.VerifyBytes == 0 {
+			a.VerifyBytes = 32768
+		}
+		if a.VerifyBytes < 1024 || a.VerifyBytes > 1048576 {
+			return o, fmt.Errorf("adaptive verify_bytes must be 1024..1048576")
+		}
+		if len(a.Programs) > 32 {
+			return o, fmt.Errorf("adaptive supports at most 32 programs")
+		}
+		for i, program := range a.Programs {
+			if program.Profiles == nil {
+				return o, fmt.Errorf("adaptive program %d requires profiles (use [] for direct)", i+1)
+			}
+			if len(program.Name) > 128 || len(program.Profiles) > 32 {
+				return o, fmt.Errorf("adaptive program %d exceeds limits", i+1)
+			}
+			if err := validateDesyncSocketDialer(program.Socket, o.Detour); err != nil {
+				return o, fmt.Errorf("adaptive program %d: %w", i+1, err)
+			}
+			for _, profile := range program.Profiles {
+				if err := ValidateDesyncProfile(profile); err != nil {
+					return o, fmt.Errorf("adaptive program %d: %w", i+1, err)
+				}
+			}
+		}
 		if a.MaxAttempts < 1 || a.MaxAttempts > 8 || a.MaxConcurrent < 1 || a.MaxConcurrent > 16 || a.MaxEntries < 16 || a.MaxEntries > 16384 || time.Duration(a.TTL) < time.Minute || time.Duration(a.TTL) > 7*24*time.Hour || time.Duration(a.Timeout) < time.Second || time.Duration(a.Timeout) > time.Minute || a.MaxBuffer < 512 || a.MaxBuffer > 65536 || len(a.NetworkID) > 256 {
 			return o, fmt.Errorf("adaptive limits out of bounds")
 		}
@@ -264,6 +337,15 @@ func ValidateDesyncProfile(p DesyncProfile) error {
 		if s.Kind == "split" && i != len(p.Stages)-1 {
 			return fmt.Errorf("split must be the last stage")
 		}
+		if (s.Kind == "oob" || s.Kind == "disoob") && i != len(p.Stages)-1 {
+			return fmt.Errorf("%s must be the last stage", s.Kind)
+		}
+		if (s.Kind == "oob" || s.Kind == "disoob") && i > 0 && (i != 1 || p.Stages[0].Kind != "tlsrec") {
+			return fmt.Errorf("%s can only follow tlsrec", s.Kind)
+		}
+		if p.Network == "udp" && s.IPFragment != 0 {
+			return fmt.Errorf("ip_fragment requires TCP")
+		}
 		if p.Network == "udp" && s.Kind != "fake" && s.Kind != "udplen" {
 			return fmt.Errorf("%s requires TCP", s.Kind)
 		}
@@ -273,6 +355,48 @@ func ValidateDesyncProfile(p DesyncProfile) error {
 		if p.Network == "udp" && (s.TCPSeq != 0 || s.TCPAck != 0 || s.TCPTS != 0 || s.TCPTSUp || s.TCPMD5 || s.BadSum || s.FlagsSet != "" || s.FlagsUnset != "" || s.IPID != "" || s.TLSMod != "" || s.IPAutoTTL != "" || s.Delay != 0) {
 			return fmt.Errorf("TCP packet modifiers are not supported for UDP")
 		}
+	}
+	return nil
+}
+
+func validateDesyncSocketDialer(s *DesyncSocketOptions, detour string) error {
+	if s != nil && detour != "" {
+		return fmt.Errorf("desync socket controls do not support detour; configure them on the outbound that owns the socket")
+	}
+	return ValidateDesyncSocket(s)
+}
+
+func ValidateDesyncSocket(s *DesyncSocketOptions) error {
+	if s == nil {
+		return nil
+	}
+	if s.WindowSize < 0 || s.WindowSize > 65535 || s.SYNTTL < 0 || s.SYNTTL > 255 {
+		return fmt.Errorf("desync socket numeric parameter outside bounds")
+	}
+	if s.WindowScale != nil && (*s.WindowScale < 0 || *s.WindowScale > 14) {
+		return fmt.Errorf("wscale must be 0..14")
+	}
+	if s.SYNData != "" && (!ValidDesyncBlob(s.SYNData) || s.SYNData == "reasm_data" || s.SYNData == "udp_opaque" || s.SYNData == "quic_initial" || s.SYNData == "quic_initial_v2") {
+		return fmt.Errorf("syndata requires a fixed blob")
+	}
+	if s.SYNTTL > 0 && s.SYNData == "" {
+		return fmt.Errorf("syn_ttl requires syndata")
+	}
+	size := 0
+	switch {
+	case s.SYNData == "quic_google2":
+		size = 1250
+	case strings.HasPrefix(s.SYNData, "hex:"):
+		size = (len(s.SYNData) - 4) / 2
+	case strings.HasPrefix(s.SYNData, "base64:"):
+		decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimPrefix(s.SYNData, "base64:"))
+		if err != nil {
+			return err
+		}
+		size = len(decoded)
+	}
+	if size > 1200 {
+		return fmt.Errorf("syndata exceeds 1200 bytes")
 	}
 	return nil
 }

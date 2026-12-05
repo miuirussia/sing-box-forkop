@@ -27,7 +27,7 @@ import time
 REQUEST_BODY = b"desync body:\x00\x01\xff\n"
 REQUEST = b"POST /desync HTTP/1.1\r\nHost: stream.example.com\r\nConnection: close\r\nContent-Length: " + str(len(REQUEST_BODY)).encode() + b"\r\n\r\n" + REQUEST_BODY
 STUN = struct.pack("!HHI12s", 1, 0, 0x2112A442, b"forkop-probe")
-MODES = ("none", "split", "tlsrec", "fake", "multisplit", "multidisorder", "fakedsplit", "fakeddisorder", "hostfakesplit", "tcpseg")
+MODES = ("none", "split", "tlsrec", "fake", "multisplit", "multidisorder", "fakedsplit", "fakeddisorder", "hostfakesplit", "tcpseg", "oob", "disoob")
 SERVER_HOST = "10.231.2.2"
 SERVER_FAMILY = socket.AF_INET
 
@@ -86,7 +86,7 @@ def packets(path):
                 continue
             ihl, protocol, ttl, address_bytes = 40, ip[6], ip[7], ip[8:40]
             skip = False
-            while protocol in (0, 43, 44, 60):
+            while protocol in (0, 43, 44, 51, 60):
                 if ihl + 8 > len(ip):
                     skip = True
                     break
@@ -97,6 +97,8 @@ def packets(path):
                         skip = True
                         break
                     length = 8
+                elif protocol == 51:
+                    length = (ip[ihl + 1] + 2) * 4
                 else:
                     length = (ip[ihl + 1] + 1) * 8
                 protocol, ihl = ip[ihl], ihl + length
@@ -134,7 +136,7 @@ def packets(path):
             checksum = sum(struct.unpack("!%dH" % (len(checksum_data) // 2), checksum_data))
             while checksum >> 16:
                 checksum = (checksum & 65535) + (checksum >> 16)
-            result.append({"protocol": "tcp", "port": struct.unpack_from("!H", tcp, 2)[0], "source_port": struct.unpack_from("!H", tcp)[0], "ttl": ttl, "seq": struct.unpack_from("!I", tcp, 4)[0], "flags": tcp[13], "scale": scale, "md5": md5, "checksum_valid": checksum == 65535, "ip_id": ip_id, "payload": tcp[header_length:]})
+            result.append({"protocol": "tcp", "port": struct.unpack_from("!H", tcp, 2)[0], "source_port": struct.unpack_from("!H", tcp)[0], "ttl": ttl, "seq": struct.unpack_from("!I", tcp, 4)[0], "flags": tcp[13], "window": struct.unpack_from("!H", tcp, 14)[0], "scale": scale, "md5": md5, "checksum_valid": checksum == 65535, "ip_id": ip_id, "payload": tcp[header_length:]})
         elif protocol == 17 and len(ip) >= ihl + 8:
             udp = ip[ihl:]
             result.append({"protocol": "udp", "port": struct.unpack_from("!H", udp, 2)[0], "source_port": struct.unpack_from("!H", udp)[0], "ttl": ttl, "payload": udp[8:]})
@@ -144,28 +146,43 @@ def packets(path):
 def check_program_capture(options, tcp, syn, protocol):
     if not syn or not tcp or len({p["source_port"] for p in tcp}) != 1:
         raise RuntimeError("program lost its original TCP tuple or produced no data")
-    initial = (syn[0]["seq"] + 1) & 0xFFFFFFFF
+    # These cases disable TFO: the kernel SYN has no payload. Its captured
+    # checksum may still be partial due to veth offload, so do not select the
+    # deliberately invalid payload-bearing SYN decoy as a fallback.
+    real_syn = next((packet for packet in syn if not packet["payload"]), syn[0])
+    initial = (real_syn["seq"] + 1) & 0xFFFFFFFF
     offsets = [((p["seq"] - initial + (1 << 31)) & 0xFFFFFFFF) - (1 << 31) for p in tcp]
     if options.get("preset") == "flowseal-youtube" and protocol == "tls" and SERVER_FAMILY == socket.AF_INET:
         if any(packet["ip_id"] != 0 for packet in tcp[:2]):
             raise RuntimeError("ip_id=zero was replaced by the kernel on raw YouTube segments")
+    controls = options.get("socket", {})
+    if controls.get("syndata") and not any(packet["payload"] and not packet["checksum_valid"] for packet in syn):
+        raise RuntimeError("invalid-checksum SYN payload missing")
+    if "wscale" in controls and (real_syn["scale"] or 0) > controls["wscale"]:
+        raise RuntimeError("receive window scale exceeds configured bound")
+    # TCP_WINDOW_CLAMP is an upper bound; Linux can round the SYN window
+    # down to whole MSS units. It must never silently raise the bound.
+    if controls.get("wsize") and not 0 < real_syn["window"] <= controls["wsize"]:
+        raise RuntimeError("SYN receive window exceeds requested wsize clamp")
     stages = [stage for profile in options.get("profiles", []) for stage in profile["stages"]]
     for stage in stages:
         kind = stage["kind"]
-        if kind in ("multidisorder", "fakeddisorder"):
+        if kind in ("multidisorder", "fakeddisorder", "disoob"):
             real = [offset for offset, packet in zip(offsets, tcp) if packet["checksum_valid"] and offset >= 0]
             if not any(a > b for a, b in zip(real, real[1:])):
                 raise RuntimeError("capture does not show reversed TCP segments")
+        if kind in ("oob", "disoob") and not any(packet["flags"] & 0x20 for packet in tcp):
+            raise RuntimeError("urgent marker missing from capture")
         if stage.get("seqovl"):
             if -stage["seqovl"] not in offsets:
                 raise RuntimeError("sequence overlap missing from capture")
-        if kind == "fake" and stage.get("blob") == "zero4":
+        if kind == "fake" and stage.get("blob") == "zero4" and not stage.get("ip_fragment"):
             fakes = [packet for packet in tcp if packet["payload"] == bytes(4)]
             if len(fakes) != stage.get("repeats", 1):
                 raise RuntimeError("wrong ordered fake burst count")
             if stage.get("ip_autottl") and any(packet["ttl"] != 1 for packet in fakes):
                 raise RuntimeError("AutoTTL did not use route observation")
-        if stage.get("badsum") and not any(not packet["checksum_valid"] for packet in tcp):
+        if stage.get("badsum") and not stage.get("ip_fragment") and not any(not packet["checksum_valid"] for packet in tcp):
             raise RuntimeError("checksum modifier missing from capture")
 
 
@@ -408,6 +425,9 @@ class Stand:
                     syn = [p for p in observed if p["protocol"] == "tcp" and p["port"] == port and p["flags"] == 2]
                     tcp = [p for p in observed if p["protocol"] == "tcp" and p["port"] == port and p["payload"]]
                     check_program_capture(options, tcp, syn, protocol)
+                    if any(stage.get("ip_fragment") for profile in options.get("profiles", []) for stage in profile["stages"]):
+                        if not any(packet["protocol"] == "fragment" for packet in observed):
+                            raise RuntimeError("configured IP fragments missing from capture")
                 print(f"PASS {name}", flush=True)
             except Exception as exc:
                 detail = exc.stderr if isinstance(exc, subprocess.CalledProcessError) else ""
@@ -508,6 +528,22 @@ def main():
             stand.check("record-then-split", program(
                 {"kind": "tlsrec", "pos": "midsld"},
                 {"kind": "multisplit", "pos": "host+1,endhost-1"}), "tls")
+            stand.check("socket-window-syn", {**program({"kind": "split", "pos": "1,midsld"}),
+                "socket": {"wsize": 4096, "wscale": 1, "syndata": "tls_google", "syn_ttl": 1}}, "tls")
+            stand.check("ip-fragment", program(
+                {"kind": "fake", "blob": "zero4", "badsum": True, "ip_fragment": 8},
+                {"kind": "multisplit", "pos": "midsld"}), "tls")
+            stand.check("sni-delete", program(
+                {"kind": "fake", "blob": "reasm_data", "tls_mod": "sni_del", "tcp_md5": True},
+                {"kind": "multidisorder", "pos": "1,midsld"}), "tls")
+            if args.ipv6:
+                for extension in ("hopbyhop", "hopbyhop2", "destopt", "destopt2", "ah"):
+                    stand.check("ipv6-" + extension, program(
+                        {"kind": "fake", "blob": "zero4", "badsum": True, "ipv6_ext": extension},
+                        {"kind": "multisplit", "pos": "midsld"}), "tls")
+                stand.check("udp-ipv6-extension", program(
+                    {"kind": "fake", "blob": "stun", "ip_ttl": 1, "ipv6_ext": "hopbyhop", "repeats": 3},
+                    network="udp", payload=["stun"]), "stun")
             stand.check("pattern-overlap", program(
                 {"kind": "multisplit", "pos": "1,midsld", "seqovl": 681, "seqovl_pattern": "tls_google"}), "tls")
 

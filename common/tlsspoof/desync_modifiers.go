@@ -141,7 +141,11 @@ func buildDesyncFrame(src, dst netip.AddrPort, info spoofPacketInfo, p DesyncPac
 	}
 	if p.Urgent {
 		frame[iplen+13] |= 0x20
-		binary.BigEndian.PutUint16(frame[iplen+18:], uint16(len(p.Payload)))
+		pointer := p.UrgentPointer
+		if pointer == 0 {
+			pointer = len(p.Payload)
+		}
+		binary.BigEndian.PutUint16(frame[iplen+18:], uint16(pointer))
 	}
 	if m := p.Modifiers; m != nil {
 		frame[iplen+13] &^= m.FlagsUnset
@@ -172,4 +176,43 @@ func buildDesyncFrame(src, dst netip.AddrPort, info spoofPacketInfo, p DesyncPac
 		ip.SetChecksum(^ip.CalculateChecksum())
 	}
 	return frame, nil
+}
+
+func addIPv6Extension(frame []byte, kind string) ([]byte, error) {
+	if len(frame) < 40 || frame[0]>>4 != 6 {
+		return nil, fmt.Errorf("desync: IPv6 extensions require an IPv6 destination")
+	}
+	proto, count := byte(0), 1
+	switch kind {
+	case "hopbyhop":
+	case "hopbyhop2":
+		count = 2
+	case "destopt":
+		proto = 60
+	case "destopt2":
+		proto, count = 60, 2
+	case "ah":
+		proto = 51
+	default:
+		return nil, fmt.Errorf("desync: unknown IPv6 extension %q", kind)
+	}
+	next := frame[6]
+	ext := []byte{next, 0, 1, 4, 0, 0, 0, 0}
+	if proto == 51 {
+		// A deliberately unauthenticated AH decoy: the peer cannot accept it.
+		ext = make([]byte, 24)
+		ext[0], ext[1] = next, 4
+	} else if count == 2 {
+		ext = append([]byte{proto, 0, 1, 4, 0, 0, 0, 0}, ext...)
+	}
+	if len(frame)-40+len(ext) > 65535 {
+		return nil, fmt.Errorf("desync: IPv6 extensions exceed payload length limit")
+	}
+	out := make([]byte, 0, len(frame)+len(ext))
+	out = append(out, frame[:40]...)
+	out = append(out, ext...)
+	out = append(out, frame[40:]...)
+	out[6] = proto
+	binary.BigEndian.PutUint16(out[4:], uint16(len(out)-40))
+	return out, nil
 }

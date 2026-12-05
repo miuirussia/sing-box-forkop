@@ -1,6 +1,7 @@
 package desync
 
 import (
+	"crypto/rand"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
@@ -13,6 +14,12 @@ var blobFiles embed.FS
 
 func resolveBlob(real []byte, name, mods string) ([]byte, error) {
 	switch {
+	case name == "quic_initial" || name == "quic_initial_v2":
+		return buildQUICInitial("www.google.com", name == "quic_initial_v2")
+	case name == "udp_opaque":
+		data := make([]byte, 24)
+		_, err := rand.Read(data)
+		return data, err
 	case name == "reasm_data" && !initialTLSRecord(real):
 		return append([]byte(nil), real...), nil
 	case name == "zero4":

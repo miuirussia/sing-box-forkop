@@ -10,14 +10,52 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sagernet/sing-box/common/tlsspoof"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	"golang.org/x/sys/unix"
 )
 
+func validateSocketWindow(s *option.DesyncSocketOptions) error {
+	if s == nil || s.WindowSize == 0 && s.WindowScale == nil {
+		return nil
+	}
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, unix.IPPROTO_TCP)
+	if err != nil {
+		return fmt.Errorf("desync: validate TCP window clamp: %w", err)
+	}
+	defer unix.Close(fd)
+	return setSocketWindow(fd, s)
+}
+
+func setSocketWindow(fd int, s *option.DesyncSocketOptions) error {
+	// wscale bounds the scaling space; Linux chooses the negotiated exponent.
+	clamp := s.WindowSize
+	if s.WindowScale != nil {
+		limit := int64(65535) << *s.WindowScale
+		if clamp == 0 || int64(clamp) > limit {
+			clamp = int(min(limit, int64(1<<31-1)))
+		}
+	}
+	if clamp == 0 {
+		return nil
+	}
+	if err := unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP, clamp); err != nil {
+		return fmt.Errorf("desync: set TCP window clamp %d: %w", clamp, err)
+	}
+	effective, err := unix.GetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_WINDOW_CLAMP)
+	if err != nil {
+		return fmt.Errorf("desync: read effective TCP window clamp: %w", err)
+	}
+	if effective != clamp {
+		return fmt.Errorf("desync: requested TCP window clamp %d, effective %d: %w", clamp, effective, errors.ErrUnsupported)
+	}
+	return nil
+}
+
 func preSYNControl(o option.DesyncOptions) (control.Func, error) {
-	if !needsTTL(o) {
+	if !needsTTL(o) && o.Socket == nil {
 		return nil, nil
 	}
 	return func(network, address string, conn syscall.RawConn) error {
@@ -29,7 +67,34 @@ func preSYNControl(o option.DesyncOptions) (control.Func, error) {
 			return err
 		}
 		var operationErr error
-		err = conn.Control(func(raw uintptr) { operationErr = observeSYNACK(int(raw), dst) })
+		err = conn.Control(func(raw uintptr) {
+			fd := int(raw)
+			if s := o.Socket; s != nil {
+				operationErr = setSocketWindow(fd, s)
+				if operationErr != nil {
+					return
+				}
+				if s.SYNData != "" {
+					var source netip.Addr
+					if dst.Addr().Is4() && o.Inet4BindAddress != nil {
+						source = o.Inet4BindAddress.Build(netip.IPv4Unspecified())
+					} else if dst.Addr().Is6() && o.Inet6BindAddress != nil {
+						source = o.Inet6BindAddress.Build(netip.IPv6Unspecified())
+					}
+					var payload []byte
+					payload, operationErr = resolveBlob(nil, s.SYNData, "")
+					if operationErr == nil {
+						operationErr = tlsspoof.InjectSYNPayload(fd, dst, source, payload, s.SYNTTL)
+					}
+					if operationErr != nil {
+						return
+					}
+				}
+			}
+			if needsTTL(o) {
+				operationErr = observeSYNACK(fd, dst)
+			}
+		})
 		return errors.Join(err, operationErr)
 	}, nil
 }

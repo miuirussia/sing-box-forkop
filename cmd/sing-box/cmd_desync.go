@@ -35,8 +35,8 @@ func newDesyncCommand() *cobra.Command {
 	root.AddCommand(&cobra.Command{Use: "capabilities", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		capabilities := desync.Capabilities()
 		capabilities["protocols"] = desyncProbeProtocols()
-		capabilities["limits"] = map[string]any{"max_bytes": 1048576, "timeout": "1s..15s", "attempts": 1, "adaptive_max_attempts": 8, "sweep_max_attempts": 5, "max_candidates": 32}
-		capabilities["probe_modes"] = []string{"single", "adaptive", "sweep"}
+		capabilities["limits"] = map[string]any{"max_bytes": 1048576, "timeout": "1s..15s", "attempts": 1, "adaptive_max_attempts": 8, "sweep_max_attempts": 5, "max_candidates": 32, "verify_bytes": "0..1048576", "ttl_range": "1..32"}
+		capabilities["probe_modes"] = []string{"single", "adaptive", "sweep", "transfer", "ttl"}
 		return writeDesyncJSON(cmd, capabilities)
 	}})
 	for _, verb := range []string{"import", "export", "check"} {
@@ -71,7 +71,8 @@ func newDesyncCommand() *cobra.Command {
 			return writeDesyncJSON(cmd, o)
 		}})
 	}
-	root.AddCommand(newDesyncProbeCommand())
+	root.AddCommand(newDesyncProbeCommand(), newDesyncTTLCommand())
+	addDesyncControlCommands(root)
 	root.AddCommand(&cobra.Command{
 		Use: "describe", Short: "Describe preset defaults for strategy editors", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {

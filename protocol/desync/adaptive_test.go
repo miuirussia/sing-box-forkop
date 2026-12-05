@@ -364,4 +364,9 @@ func TestAdaptiveDeadlineInterruptsReplacementDial(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("read deadline did not interrupt redial")
 	}
+	for _, entry := range a.Stats().Entries {
+		if len(entry.Strategies) != 1 || entry.Strategies[a.catalogIDs[0]].Failure != 1 {
+			t.Fatalf("caller deadline penalized an unsent replacement: %+v", entry.Strategies)
+		}
+	}
 }

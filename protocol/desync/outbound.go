@@ -32,10 +32,11 @@ func RegisterOutbound(registry *outbound.Registry) {
 type Outbound struct {
 	networkManager adapter.NetworkManager
 	outbound.Adapter
-	ctx      context.Context
-	options  option.DesyncOptions
-	dialer   N.Dialer
-	adaptive *Adaptive
+	ctx         context.Context
+	options     option.DesyncOptions
+	dialer      N.Dialer
+	adaptive    *Adaptive
+	udpAdaptive *Adaptive
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.DesyncOptions) (adapter.Outbound, error) {
@@ -51,6 +52,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	options.SocketControl = socketControl
+	options.SocketControlOwnsBind = options.Socket != nil && options.Socket.SYNData != ""
 	options.UDPFragmentDefault = true
 	d, err := dialer.NewWithOptions(dialer.Options{Context: ctx, Options: options.DialerOptions, RemoteIsDomain: true, DirectOutbound: true})
 	if err != nil {
@@ -59,11 +61,25 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	h := &Outbound{networkManager: service.FromContext[adapter.NetworkManager](ctx), Adapter: outbound.NewAdapterWithDialerOptions(C.TypeDesync, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions), ctx: ctx, options: options, dialer: d}
 	if options.AutoTune != nil && *options.AutoTune {
 		h.adaptive = NewAdaptive(tag, options)
+		h.adaptive.relearnContext, h.adaptive.relearnDone = context.WithCancel(ctx)
+		h.adaptive.onFailure = func(keys []string) { _ = h.scheduleRelearn(keys, false) }
+		if options.Adaptive.UDP == nil || *options.Adaptive.UDP {
+			h.udpAdaptive = newUDPAdaptive(tag, options)
+		}
 	}
 	return h, nil
 }
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if h.udpAdaptive != nil && stage == adapter.StartStateStart {
+		if store, ok := service.FromContext[adapter.CacheFile](h.ctx).(Store); ok {
+			h.udpAdaptive.store = store
+		}
+		if err := h.udpAdaptive.Load(); err != nil {
+			return err
+		}
+		scope.Add(h.udpAdaptive.Close)
+	}
 	if h.adaptive != nil && stage == adapter.StartStateStart {
 		if store, ok := service.FromContext[adapter.CacheFile](h.ctx).(Store); ok {
 			h.adaptive.store = store
@@ -78,14 +94,12 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	if h.adaptive != nil {
 		h.adaptive.interfaceUpdated()
+		if h.udpAdaptive != nil {
+			h.udpAdaptive.interfaceUpdated()
+		}
 	}
 }
-func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	network = N.NetworkName(network)
-	if network != N.NetworkTCP && network != N.NetworkUDP {
-		return nil, fmt.Errorf("desync: unsupported network %q", network)
-	}
-	ctx, metadata := adapter.ExtendContext(ctx)
+func learningIdentity(destination M.Socksaddr, metadata *adapter.InboundContext) M.Socksaddr {
 	identity := destination
 	if destination.IsIP() && metadata.Destination.Port == destination.Port {
 		if metadata.Destination.IsDomain() && slices.Contains(metadata.DestinationAddresses, destination.Addr) {
@@ -97,15 +111,27 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	if identity.IsDomain() {
 		identity.Fqdn = strings.TrimSuffix(strings.ToLower(identity.Fqdn), ".")
 	}
+	return identity
+}
+
+func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	network = N.NetworkName(network)
+	if network != N.NetworkTCP && network != N.NetworkUDP {
+		return nil, fmt.Errorf("desync: unsupported network %q", network)
+	}
+	ctx, metadata := adapter.ExtendContext(ctx)
+	identity := learningIdentity(destination, metadata)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	if network == N.NetworkUDP {
-		reportAttempt(ctx, h.options)
+		if h.udpAdaptive == nil {
+			reportAttempt(ctx, h.options)
+		}
 		c, err := h.dialer.DialContext(ctx, network, destination)
 		if err != nil {
 			return nil, err
 		}
-		wrapped, err := engine.NewUDPConn(ctx, c, h.options)
+		wrapped, err := engine.NewUDPConnWithCallbacks(ctx, c, h.options, h.udpCallbacks(ctx, udpAddress(c.RemoteAddr()), identity))
 		if err != nil {
 			c.Close()
 		}
@@ -128,6 +154,7 @@ func (h *Outbound) dialTCP(ctx context.Context, lifetime context.Context, destin
 		}
 		dialOptions := opts.DialerOptions
 		dialOptions.SocketControl = socketControl
+		dialOptions.SocketControlOwnsBind = opts.Socket != nil && opts.Socket.SYNData != ""
 		tcpDialer, err = dialer.NewWithOptions(dialer.Options{Context: h.ctx, Options: dialOptions, RemoteIsDomain: true, DirectOutbound: true})
 		if err != nil {
 			return nil, err
@@ -145,6 +172,7 @@ func (h *Outbound) dialTCP(ctx context.Context, lifetime context.Context, destin
 }
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	ctx, metadata := adapter.ExtendContext(ctx)
+	identity := learningIdentity(destination, metadata)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
 	if destination.IsDomain() {
@@ -166,19 +194,19 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		if err != nil {
 			return nil, err
 		}
-		wrapped, err := engine.NewPacketConn(ctx, conn, h.options)
+		actual := M.SocksaddrFrom(address, destination.Port)
+		wrapped, err := engine.NewPacketConnWithCallbacks(ctx, conn, h.options, h.udpCallbacks(ctx, actual, identity))
 		if err != nil {
 			conn.Close()
 			return nil, err
 		}
-		actual := M.SocksaddrFrom(address, destination.Port)
 		return newDomainPacketConn(wrapped, actual, destination), nil
 	}
 	conn, err := h.dialer.ListenPacket(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
-	wrapped, err := engine.NewPacketConn(ctx, conn, h.options)
+	wrapped, err := engine.NewPacketConnWithCallbacks(ctx, conn, h.options, h.udpCallbacks(ctx, destination, identity))
 	if err != nil {
 		conn.Close()
 	}
@@ -188,11 +216,21 @@ func (h *Outbound) DesyncStats() Snapshot {
 	if h.adaptive == nil {
 		return Snapshot{Version: 1, Current: strategyID(h.options), Reason: "manual strategy"}
 	}
-	return h.adaptive.Stats()
+	snapshot := h.adaptive.Stats()
+	if h.udpAdaptive != nil {
+		udp := h.udpAdaptive.Stats()
+		snapshot.UDP = &udp
+	}
+	return snapshot
 }
 func (h *Outbound) ClearDesync() error {
 	if h.adaptive == nil {
 		return nil
+	}
+	if h.udpAdaptive != nil {
+		if err := h.udpAdaptive.Clear(); err != nil {
+			return err
+		}
 	}
 	return h.adaptive.Clear()
 }

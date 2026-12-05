@@ -41,3 +41,24 @@ go test -race -tags integration,badlinkname,with_utls,tfogo_checklinkname0,with_
 
 These checks establish transport correctness. Effectiveness against a particular
 provider's DPI needs a separate test on that network.
+
+Fragmented QUIC fallback has full System, GVisor and Mixed stack regressions for
+IPv4/IPv6 and ports 443/8443. The standard integration suite covers System. Run all with the
+optional stack enabled:
+
+```sh
+go test -race -count=1 -tags integration,badlinkname,with_utls,tfogo_checklinkname0,with_clash_api,with_quic,with_gvisor \
+  -ldflags=-checklinkname=0 ./route
+```
+
+All paths verify quoted Initials, checksums, once-only notifications and
+suppression after handshake success, cancellation and context deadline expiry,
+including wrapped errors. GVisor/Mixed retain rejection for other routing errors
+and socket timeouts. Protocol tests also cover real fragmented STARTTLS with
+large certificate flights and UDP recipe isolation across cache reloads.
+
+The matrix also covers socket OOB and raw urgent disorder, pre-SYN fake injection,
+window clamping, SNI deletion, IP fragments, and (with `--ipv6`) IPv6 extension
+fakes for TCP and UDP. The peer must receive exactly the original application
+stream, including when urgent bytes use multiple TCP segments. `--impairments`
+exercises kernel loss recovery for these stages.

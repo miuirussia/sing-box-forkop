@@ -41,6 +41,86 @@ func budgetConn(t *testing.T, a *Adaptive, ctx context.Context) (*adaptiveConn, 
 	return conn.(*adaptiveConn), raw
 }
 
+func TestAdaptiveSmallCandidateBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		candidates   int
+		pin, retry   bool
+		responseWait time.Duration
+	}{
+		{name: "pinned", candidates: 3, pin: true, responseWait: 500 * time.Millisecond},
+		{name: "single candidate", candidates: 1, responseWait: 750 * time.Millisecond},
+		{name: "two candidates", candidates: 2, responseWait: 400 * time.Millisecond},
+		{name: "remaining retry budget", candidates: 2, retry: true, responseWait: 700 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := adaptiveForTest(t)
+				defer a.Close()
+				a.options.Adaptive.Timeout = badoption.Duration(time.Second)
+				a.options.Adaptive.MaxAttempts = 3
+				a.setCatalog(a.catalog[:tc.candidates])
+				destination := M.ParseSocksaddr("example.org:443")
+				if tc.pin {
+					if err := a.control(destinationKeys(destination, 0), "pin", a.catalogIDs[0]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				hello := helloForTest()
+				var peers []net.Conn
+				var servers sync.WaitGroup
+				defer func() {
+					for _, peer := range peers {
+						peer.Close()
+					}
+					servers.Wait()
+				}()
+				conn, err := a.DialContext(context.Background(), destination, 0,
+					func(context.Context, context.Context, M.Socksaddr, option.DesyncOptions) (net.Conn, error) {
+						client, peer := net.Pipe()
+						peers = append(peers, peer)
+						fail := tc.retry && len(peers) == 1
+						servers.Go(func() {
+							defer peer.Close()
+							flight := make([]byte, len(hello))
+							if _, err := io.ReadFull(peer, flight); err != nil {
+								return
+							}
+							if !bytes.Equal(flight, hello) {
+								t.Error("initial or replayed ClientHello changed")
+							}
+							if fail {
+								time.Sleep(100 * time.Millisecond)
+								return
+							}
+							time.Sleep(tc.responseWait)
+							_, _ = peer.Write([]byte{22})
+						})
+						return client, nil
+					})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				if _, err = conn.Write(hello); err != nil {
+					t.Fatal(err)
+				}
+				var reply [1]byte
+				if _, err = io.ReadFull(conn, reply[:]); err != nil {
+					t.Fatalf("response within the configured total budget failed: %v", err)
+				}
+				wantDials := 1
+				if tc.retry {
+					wantDials++
+				}
+				if reply[0] != 22 || len(peers) != wantDials || a.Stats().Active != 0 {
+					t.Fatalf("reply=%x dials=%d active=%d", reply, len(peers), a.Stats().Active)
+				}
+			})
+		})
+	}
+}
+
 func TestAdaptiveProbeBudgetExpiresWithoutFurtherIO(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

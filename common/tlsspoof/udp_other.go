@@ -14,3 +14,7 @@ func NewUDPInjector(any, net.Addr) (*UDPInjector, error) {
 }
 func (*UDPInjector) Send([]byte, int) error { return fmt.Errorf("desync: raw UDP requires Linux") }
 func (*UDPInjector) Close() error           { return nil }
+
+func (*UDPInjector) SendWithExtension([]byte, int, string) error {
+	return fmt.Errorf("desync: UDP IPv6 extensions require Linux with CAP_NET_RAW")
+}

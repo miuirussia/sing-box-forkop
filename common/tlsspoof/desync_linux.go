@@ -30,8 +30,11 @@ type DesyncSession struct {
 	timestamps bool
 	mtu        int
 	// Odd while a repair operation is in progress, even after it finishes.
-	repairEpoch atomic.Uint64
+	repairEpoch     atomic.Uint64
+	applicationSent atomic.Bool
 }
+
+func (d *DesyncSession) ApplicationDataSent() bool { return d.applicationSent.Load() }
 
 func newDesyncSession(conn net.Conn) (*DesyncSession, error) {
 	raw, err := newRawSpoofer(conn, MethodWrongSequence)
@@ -74,7 +77,19 @@ func (d *DesyncSession) Prepare(requireTimestamps bool) error {
 // Call before injecting replacement segments so their ACKs are valid for the
 // kernel. TCP retains the bytes for loss recovery; fake bytes must never enter
 // this queue. The caller must abort the connection on a partial queue/error.
-func (d *DesyncSession) Queue(payload []byte) (err error) {
+func (d *DesyncSession) Queue(payload []byte) error {
+	return d.queue(payload, -1)
+}
+
+// QueueUrgent preserves the extra urgent byte in kernel loss recovery.
+func (d *DesyncSession) QueueUrgent(payload []byte, urgent int) error {
+	if urgent < 0 || urgent >= len(payload) {
+		return fmt.Errorf("desync: invalid urgent byte position")
+	}
+	return d.queue(payload, urgent)
+}
+
+func (d *DesyncSession) queue(payload []byte, urgent int) (err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err = d.prepareLocked(false); err != nil {
@@ -136,9 +151,20 @@ func (d *DesyncSession) Queue(payload []byte) (err error) {
 	err = rawConn.Write(func(fd uintptr) bool {
 		send := func() {
 			for {
-				n, e := unix.SendmsgN(int(fd), payload[queued:], nil, nil, unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
+				end, flags := len(payload), unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL
+				if urgent >= 0 {
+					if queued < urgent {
+						end = urgent
+					} else if queued == urgent {
+						end, flags = urgent+1, flags|unix.MSG_OOB
+					}
+				}
+				n, e := unix.SendmsgN(int(fd), payload[queued:end], nil, nil, flags)
 				queued += max(0, n)
 				writeErr = e
+				if e == nil && n > 0 && queued < len(payload) {
+					continue
+				}
 				if !errors.Is(e, unix.EINTR) {
 					return
 				}
@@ -229,9 +255,6 @@ func (d *DesyncSession) sendLocked(p DesyncPacket) error {
 	if len(p.Payload) == 0 {
 		return fmt.Errorf("desync: empty raw payload")
 	}
-	if len(p.Payload) > 60000 {
-		return fmt.Errorf("desync: raw payload exceeds 60000 bytes")
-	}
 	// Raw IP_HDRINCL does not provide TCP segmentation. Respect path MTU,
 	// including worst-case TCP options, on both address families.
 	ipSize := 20
@@ -241,6 +264,9 @@ func (d *DesyncSession) sendLocked(p DesyncPacket) error {
 	maxPayload := 1120
 	if d.mtu > 0 {
 		extSize := 0
+		if p.IPv6Ext != "" {
+			extSize = 24
+		}
 		if ipSize == 40 && (strings.Contains(p.Fooling, "hopbyhop") || strings.Contains(p.Fooling, "destopt")) {
 			extSize = 8
 		}
@@ -255,14 +281,24 @@ func (d *DesyncSession) sendLocked(p DesyncPacket) error {
 	if p.Fragment == 0 && !strings.Contains(p.Fooling, "ipfrag") && len(p.Payload) > maxPayload {
 		original := p.Payload
 		offset := p.Offset
+		urgent := p.UrgentPointer
+		if p.Urgent && urgent == 0 {
+			urgent = len(original)
+		}
 		for off := 0; off < len(original); off += maxPayload {
 			p.Payload = original[off:min(off+maxPayload, len(original))]
 			p.Offset = offset + off
+			p.Urgent = urgent > off
+			p.UrgentPointer = max(0, urgent-off)
 			if err := d.sendLocked(p); err != nil {
 				return err
 			}
 		}
 		return nil
+	}
+	// Limit individual raw frames after TCP segmentation, not the input flight.
+	if len(p.Payload) > 60000 {
+		return fmt.Errorf("desync: raw payload exceeds 60000 bytes")
 	}
 	info, err := resolveDesyncPacketInfo(p, s.sendNext, s.receiveNext, s.timestamp, d.timestamps)
 	if err != nil {
@@ -276,19 +312,21 @@ func (d *DesyncSession) sendLocked(p DesyncPacket) error {
 		return err
 	}
 	iplen := ipSize
-	if strings.Contains(p.Fooling, "hopbyhop") || strings.Contains(p.Fooling, "destopt") {
-		if iplen != 40 {
-			return fmt.Errorf("desync: IPv6 extension fooling needs IPv6 destination")
+	extension := p.IPv6Ext
+	if extension == "" {
+		if strings.Contains(p.Fooling, "hopbyhop") {
+			extension = "hopbyhop"
+		} else if strings.Contains(p.Fooling, "destopt") {
+			extension = "destopt"
 		}
-		typ := byte(0)
-		if strings.Contains(p.Fooling, "destopt") {
-			typ = 60
-		}
-		ext := []byte{6, 0, 1, 4, 0, 0, 0, 0}
-		frame = append(append(append([]byte(nil), frame[:40]...), ext...), frame[40:]...)
-		frame[6] = typ
-		binary.BigEndian.PutUint16(frame[4:], uint16(len(frame)-40))
 	}
+	if extension != "" {
+		frame, err = addIPv6Extension(frame, extension)
+		if err != nil {
+			return err
+		}
+	}
+
 	fragment := p.Fragment
 	if fragment == 0 && strings.Contains(p.Fooling, "ipfrag") {
 		fragment = 48
@@ -310,6 +348,9 @@ func (d *DesyncSession) sendLocked(p DesyncPacket) error {
 	for _, f := range frames {
 		if err = unix.Sendto(s.rawFD, f, 0, s.rawSockAddr); err != nil {
 			return fmt.Errorf("desync: raw send: %w", err)
+		}
+		if p.ApplicationData {
+			d.applicationSent.Store(true)
 		}
 	}
 	return nil

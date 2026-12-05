@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/common/tlsspoof"
@@ -16,6 +17,14 @@ import (
 )
 
 const assemblyTimeout = 250 * time.Millisecond
+
+type fakeSendObserverKey struct{}
+
+// WithFakeSendObserver reports each successfully emitted logical TCP fake.
+// The observer may run from the first-flight assembly timer.
+func WithFakeSendObserver(ctx context.Context, observer func()) context.Context {
+	return context.WithValue(ctx, fakeSendObserverKey{}, observer)
+}
 
 type Conn struct {
 	net.Conn
@@ -38,6 +47,23 @@ type Conn struct {
 	firstFlightFinished bool
 	changed             chan struct{}
 	incomingTTL         int
+	applicationSent     atomic.Bool
+}
+
+// ApplicationDataSent excludes buffered acceptance and fake-only sends. It is
+// safe to query while the assembly timer or a concurrent Write is sending.
+func (c *Conn) ApplicationDataSent() bool {
+	return c.applicationSent.Load() || c.raw != nil && c.raw.ApplicationDataSent()
+}
+
+type applicationWriter struct{ conn *Conn }
+
+func (w applicationWriter) Write(b []byte) (int, error) {
+	n, err := w.conn.Conn.Write(b)
+	if n > 0 {
+		w.conn.applicationSent.Store(true)
+	}
+	return n, err
 }
 
 func NewConn(ctx context.Context, conn net.Conn, o option.DesyncOptions) (net.Conn, error) {
@@ -118,14 +144,14 @@ func (c *Conn) Write(b []byte) (int, error) {
 		return 0, nil
 	}
 	if c.finished {
-		return c.Conn.Write(b)
+		return applicationWriter{c}.Write(b)
 	}
 	if len(c.buffer)+len(b) > maxFlight {
 		err := c.flush(false)
 		if err != nil {
 			return 0, err
 		}
-		return c.Conn.Write(b)
+		return applicationWriter{c}.Write(b)
 	}
 	if c.started.IsZero() {
 		c.started = time.Now()
@@ -190,11 +216,11 @@ func (c *Conn) flush(transform bool) (err error) {
 		if err := c.check(); err != nil {
 			return err
 		}
-		return writeAll(c.Conn, b)
+		return writeAll(applicationWriter{c}, b)
 	}
 	profile := selectProfile(c.opts, "tcp", c.Conn.RemoteAddr(), payloadType(b))
 	if profile == nil {
-		return writeAll(c.Conn, b)
+		return writeAll(applicationWriter{c}, b)
 	}
 	stages := matchingStages(profile.Stages, payloadType(b))
 	// Record layout is a preprocessing step; validation requires it before sends.
@@ -209,7 +235,10 @@ func (c *Conn) flush(transform bool) (err error) {
 		stages = stages[1:]
 	}
 	if len(stages) == 0 {
-		return writeAll(c.Conn, b)
+		return writeAll(applicationWriter{c}, b)
+	}
+	if len(stages) == 1 && (stages[0].Kind == "oob" || stages[0].Kind == "disoob") {
+		return c.flushOOB(b, stages[0])
 	}
 	if len(stages) == 1 && stages[0].Kind == "split" {
 		start := 0
@@ -217,7 +246,7 @@ func (c *Conn) flush(transform bool) (err error) {
 			if err = c.check(); err != nil {
 				return err
 			}
-			if err = writeAll(c.Conn, b[start:end]); err != nil {
+			if err = writeAll(applicationWriter{c}, b[start:end]); err != nil {
 				return err
 			}
 			start = end
@@ -399,3 +428,21 @@ func (c *Conn) WriterReplaceable() bool {
 // including a timer flush. Adaptive remains outside this wrapper and owns I/O.
 func (c *Conn) NeedHandshakeForWrite() bool { return !c.WriterReplaceable() }
 func (c *Conn) NeedHandshakeForRead() bool  { return !c.ReaderReplaceable() }
+
+// ObservedRouteHops estimates distance from the reverse-path SYN-ACK TTL.
+// This is an estimate, since forward and reverse paths may differ.
+func (c *Conn) ObservedRouteHops() (int, bool) {
+	incoming := c.incomingTTL
+	initial := 0
+	switch {
+	case incoming > 223:
+		initial = 255
+	case incoming > 96 && incoming <= 128:
+		initial = 128
+	case incoming > 32 && incoming <= 64:
+		initial = 64
+	default:
+		return 0, false
+	}
+	return initial - incoming, true
+}

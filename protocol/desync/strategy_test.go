@@ -56,7 +56,7 @@ func TestAdaptiveSameModeLearningAndReload(t *testing.T) {
 	}
 	for _, key := range keys {
 		scores := snapshot.Entries[key].Strategies
-		if len(scores) != 2 || scores[first].Failure != 1 || scores[second].Success != 1 {
+		if len(scores) != 2 || scores[first].Failure != 1 || scores[second].Handshakes != 1 {
 			t.Fatalf("observations shared a mode-only score: %+v", scores)
 		}
 	}
@@ -112,7 +112,7 @@ func TestAdaptiveSameModeReplayObservations(t *testing.T) {
 		t.Fatal("same-mode replay did not switch to the second configuration")
 	}
 	for _, entry := range snapshot.Entries {
-		if len(entry.Strategies) != 2 || entry.Strategies[first].Failure != 1 || entry.Strategies[second].Success != 1 {
+		if len(entry.Strategies) != 2 || entry.Strategies[first].Failure != 1 || entry.Strategies[second].Handshakes != 1 {
 			t.Fatalf("read/replay observations conflated configurations: %+v", entry.Strategies)
 		}
 	}

@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -176,7 +178,7 @@ func TestDesyncProbeRejectsInvalidSweepBeforeNetwork(t *testing.T) {
 		{name: "ambiguous strategy", args: []string{"--sweep", "--strategy", "preset=auto"}},
 		{name: "adaptive candidate", args: []string{"--candidate", "preset=auto"}},
 		{name: "unknown candidate", args: []string{"--candidate", "preset=unknown"}},
-		{name: "adaptive QUIC", args: []string{"--protocol", "quic", "--strategy", "preset=auto"}},
+		{name: "QUIC body verification", args: []string{"--protocol", "quic", "--strategy", "preset=auto", "--verify-bytes", "1024"}},
 		{name: "invalid port", args: []string{"--target", "localhost:65536"}},
 		{name: "overflowing port", args: []string{"--target", "localhost:65537"}},
 		{name: "host without HTTP", args: []string{"--http-host", "example.com"}},
@@ -401,5 +403,107 @@ func TestDesyncProbeReportsTimeout(t *testing.T) {
 	_ = json.Unmarshal(data, &result)
 	if result.Success || result.ErrorKind != "timeout" {
 		t.Fatalf("timeout was not distinguished: %s", data)
+	}
+}
+
+func TestDesyncProbeRequiresRequestedBodySize(t *testing.T) {
+	globalCtx = include.Context(context.Background())
+	for _, test := range []struct {
+		name    string
+		size    int
+		success bool
+	}{
+		{name: "short response", size: 16384},
+		{name: "verified response", size: 65536, success: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(bytes.Repeat([]byte("x"), test.size)) }))
+			defer server.Close()
+			data := executeDesyncProbe(t, context.Background(), "--strategy", "preset=none", "--target", server.URL, "--verify-bytes", "32768")
+			var result desyncProbeResult
+			if err := json.Unmarshal(data, &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Success != test.success || result.Verified != test.success || result.Verification != "transfer" {
+				t.Fatalf("incorrect verification: %s", data)
+			}
+		})
+	}
+}
+
+func TestDesyncProbeCountsEncodedBodyBytes(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		for _, compressed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("TLS=%v/gzip=%v", encrypted, compressed), func(t *testing.T) {
+				body := bytes.Repeat([]byte("x"), 192*1024)
+				if compressed {
+					var encoded bytes.Buffer
+					writer := gzip.NewWriter(&encoded)
+					if _, err := writer.Write(body); err != nil {
+						t.Fatal(err)
+					}
+					if err := writer.Close(); err != nil {
+						t.Fatal(err)
+					}
+					body = encoded.Bytes()
+				}
+				server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if got := r.Header.Get("Accept-Encoding"); got != "identity" {
+						t.Errorf("Accept-Encoding=%q, want identity", got)
+					}
+					if compressed {
+						// Ignore the client's encoding preference to check that an
+						// unsolicited gzip body cannot inflate verified transfer bytes.
+						w.Header().Set("Content-Encoding", "gzip")
+					}
+					_, _ = w.Write(body)
+				}))
+				globalCtx = include.Context(context.Background())
+				if encrypted {
+					server.StartTLS()
+					pool := x509.NewCertPool()
+					pool.AddCert(server.Certificate())
+					globalCtx = service.ContextWith[adapter.CertificateStore](globalCtx, desyncProbeTestRoots{pool})
+				} else {
+					server.Start()
+				}
+				defer server.Close()
+				data := executeDesyncProbe(t, context.Background(), "--strategy", "preset=none", "--target", server.URL, "--stream-192k")
+				var result desyncProbeResult
+				if err := json.Unmarshal(data, &result); err != nil {
+					t.Fatal(err)
+				}
+				if result.Success == compressed || result.Verified == compressed || result.Bytes != int64(len(body)) {
+					t.Fatalf("verification counted decoded bytes: %s", data)
+				}
+			})
+		}
+	}
+}
+
+func TestDesyncControlCLIUsesAuthenticatedAPI(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/desync/pin" || r.Header.Get("Authorization") != "Bearer test-secret" {
+			t.Errorf("unexpected control request: %s %s", r.Method, r.URL)
+		}
+		var request map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		if request["outbound"] != "dpi" || request["host"] != "example.org:443" || request["strategy"] != "v2:test" {
+			t.Errorf("bad body: %+v", request)
+		}
+		_, _ = io.WriteString(w, `{"success":true}`)
+	}))
+	defer server.Close()
+	command := newDesyncCommand()
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetArgs([]string{"pin", "example.org:443", "v2:test", "--outbound", "dpi", "--api", server.URL, "--secret", "test-secret"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), `"success": true`) {
+		t.Fatal(output.String())
 	}
 }

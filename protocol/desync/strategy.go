@@ -28,6 +28,12 @@ func strategyID(o option.DesyncOptions) string {
 		}
 	}
 	data, _ := json.Marshal(profiles)
+	if o.Socket != nil {
+		data, _ = json.Marshal(struct {
+			Profiles []option.DesyncProfile
+			Socket   *option.DesyncSocketOptions
+		}{Profiles: profiles, Socket: o.Socket})
+	}
 	sum := sha256.Sum256(data)
 	return "v2:" + hex.EncodeToString(sum[:16])
 }
@@ -64,7 +70,7 @@ func adaptiveCatalog(o option.DesyncOptions) []option.DesyncOptions {
 		catalog = append(catalog, cloneDesyncOptions(candidate))
 	}
 	add(o)
-	names := []string{"split", "tlsrec", "flowseal-general", "flowseal-youtube", "flowseal-simple", "flowseal-fake-tls-auto"}
+	names := []string{"split", "tlsrec", "flowseal-general", "flowseal-youtube", "flowseal-simple", "flowseal-fake-tls-auto", "fake-md5", "fake-autottl", "fake-tlsrec", "seven-disorder", "hostfake-md5", "sni-delete", "oob", "disoob", "ipfrag"}
 	if o.Adaptive != nil && o.Adaptive.Candidates != nil {
 		names = o.Adaptive.Candidates
 	}
@@ -87,7 +93,29 @@ func adaptiveCatalog(o option.DesyncOptions) []option.DesyncOptions {
 		}
 		candidate.Profiles = profiles
 		candidate.DialerOptions = o.DialerOptions
+		candidate.Socket = o.Socket
 		add(candidate)
+	}
+	if o.Adaptive != nil {
+		for _, program := range o.Adaptive.Programs {
+			candidate := option.DesyncOptions{Profiles: program.Profiles, Socket: program.Socket, DialerOptions: o.DialerOptions}
+			if candidate.Socket == nil {
+				candidate.Socket = o.Socket
+			}
+			profiles := make([]option.DesyncProfile, 0, len(program.Profiles)+len(o.Profiles))
+			for _, profile := range candidate.Profiles {
+				if profile.Network == "tcp" {
+					profiles = append(profiles, profile)
+				}
+			}
+			for _, profile := range o.Profiles {
+				if profile.Network == "udp" {
+					profiles = append(profiles, profile)
+				}
+			}
+			candidate.Profiles = profiles
+			add(candidate)
+		}
 	}
 	if len(catalog) == 0 {
 		catalog = append(catalog, cloneDesyncOptions(o))

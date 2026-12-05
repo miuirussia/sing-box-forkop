@@ -47,6 +47,9 @@ type DesyncStage struct {
 	IPTTL         int                `json:"ip_ttl,omitempty"`
 	IPAutoTTL     string             `json:"ip_autottl,omitempty"`
 	IPID          string             `json:"ip_id,omitempty"`
+	IPFragment    int                `json:"ip_fragment,omitempty"`
+	IPv6Ext       string             `json:"ipv6_ext,omitempty"`
+	SNIPool       []string           `json:"sni_pool,omitempty"`
 }
 
 type desyncStageJSON DesyncStage
@@ -84,7 +87,7 @@ func (s *DesyncStage) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-var desyncChainKinds = []string{"fake", "multisplit", "multidisorder", "hostfakesplit", "fakeddisorder", "fakedsplit", "tcpseg", "split", "tlsrec", "udplen"}
+var desyncChainKinds = []string{"fake", "multisplit", "multidisorder", "hostfakesplit", "fakeddisorder", "fakedsplit", "tcpseg", "split", "tlsrec", "udplen", "oob", "disoob"}
 
 // desyncStageArgument is the supported subset of Zapret2, rather than a pass
 // through for arbitrary Lua arguments. The same check covers JSON and source Args.
@@ -92,7 +95,14 @@ func desyncStageArgument(kind, key string) bool {
 	if !desyncContains(desyncChainKinds, kind) {
 		return false
 	}
+	if kind == "oob" || kind == "disoob" {
+		return key == "kind" || key == "pos" || key == "delay" || key == "payload"
+	}
 	switch key {
+	case "sni_pool":
+		return kind == "fake" || kind == "multisplit"
+	case "ip_fragment", "ipv6_ext":
+		return kind != "split" && kind != "tlsrec" && kind != "udplen" && kind != "oob"
 	case "delay":
 		return kind != "udplen" && kind != "tlsrec"
 	case "payload":
@@ -190,7 +200,7 @@ func validateDesyncStage(s DesyncStage) error {
 				if !validDesyncStageHost(strings.TrimPrefix(mod, "sni=")) {
 					return fmt.Errorf("invalid tls_mod SNI")
 				}
-			} else if !desyncContains([]string{"rnd", "dupsid", "padencap"}, mod) {
+			} else if !desyncContains([]string{"rnd", "dupsid", "padencap", "sni_del"}, mod) {
 				return fmt.Errorf("unsupported tls_mod %q", mod)
 			}
 			if seen[key] {
@@ -198,6 +208,26 @@ func validateDesyncStage(s DesyncStage) error {
 			}
 			seen[key] = true
 		}
+		if (seen["sni_del"] && (seen["sni"] || len(s.SNIPool) > 0)) || (seen["sni"] && len(s.SNIPool) > 0) {
+			return fmt.Errorf("sni_del cannot be combined with SNI replacement")
+		}
+	}
+	if len(s.SNIPool) > 32 {
+		return fmt.Errorf("sni_pool supports at most 32 hosts")
+	}
+	for _, host := range s.SNIPool {
+		if !validDesyncStageHost(host) {
+			return fmt.Errorf("invalid sni_pool host %q", host)
+		}
+	}
+	if len(s.SNIPool) > 0 && !strings.HasPrefix(s.Blob, "tls_") && s.Blob != "reasm_data" && s.Blob != "fake_default_tls" && s.Blob != "quic_initial" && s.Blob != "quic_initial_v2" {
+		return fmt.Errorf("sni_pool requires a TLS or generated QUIC blob")
+	}
+	if s.IPFragment != 0 && (s.IPFragment < 8 || s.IPFragment > 65528 || s.IPFragment%8 != 0) {
+		return fmt.Errorf("ip_fragment must be a multiple of 8 in 8..65528")
+	}
+	if !desyncContains([]string{"", "hopbyhop", "hopbyhop2", "destopt", "destopt2", "ah"}, s.IPv6Ext) {
+		return fmt.Errorf("unsupported ipv6_ext %q", s.IPv6Ext)
 	}
 	if err := validateDesyncPayloads(s.Payload); err != nil {
 		return err
@@ -295,7 +325,7 @@ func validateDesyncStagePositions(spec string, tcpRange bool) error {
 }
 
 // Named blobs are pinned Flowseal fixtures; custom data uses hex: or base64:.
-var DesyncBlobs = []string{"fake_default_tls", "reasm_data", "0x00000000", "zero4", "tls_google", "tls_4pda", "tls_sferum", "quic_google", "quic_google2", "quic_google3", "discord", "stun"}
+var DesyncBlobs = []string{"fake_default_tls", "reasm_data", "0x00000000", "zero4", "tls_google", "tls_4pda", "tls_sferum", "quic_google", "quic_google2", "quic_google3", "quic_initial", "quic_initial_v2", "udp_opaque", "discord", "stun"}
 
 func ValidDesyncBlob(name string) bool {
 	if desyncContains(DesyncBlobs, name) {

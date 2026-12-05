@@ -147,6 +147,9 @@ func NewUDPInjector(conn any, addr net.Addr) (*UDPInjector, error) {
 	return injector, nil
 }
 func (u *UDPInjector) Send(payload []byte, ttl int) error {
+	return u.SendWithExtension(payload, ttl, "")
+}
+func (u *UDPInjector) SendWithExtension(payload []byte, ttl int, extension string) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.fd < 0 {
@@ -192,11 +195,23 @@ func (u *UDPInjector) Send(payload []byte, ttl int) error {
 		sum = 0xffff
 	}
 	binary.BigEndian.PutUint16(udp[6:], sum)
+	if extension != "" {
+		var err error
+		frame, err = addIPv6Extension(frame, extension)
+		if err != nil {
+			return err
+		}
+	}
 	frames := [][]byte{frame}
 	if u.mtu > 0 && len(frame) > u.mtu {
 		overhead := iplen
 		if iplen == 40 {
 			overhead += 8
+			// fragmentFrames retains the first Hop-by-Hop header before the
+			// Fragment header; it is not part of the fragmentable payload.
+			if frame[6] == 0 {
+				overhead += 8 * (int(frame[41]) + 1)
+			}
 		}
 		var err error
 		frames, err = fragmentFrames(frame, (u.mtu-overhead)&^7)

@@ -83,3 +83,16 @@ func matchingStages(stages []option.DesyncStage, kind string) []option.DesyncSta
 	}
 	return result
 }
+
+// UDPExpectsReply restricts timeout learning to recognizable request protocols.
+// One-way voice packets, STUN indications and arbitrary UDP are inconclusive.
+func UDPExpectsReply(b []byte) bool {
+	switch udpPayloadType(b) {
+	case "quic_initial", "discord_ip_discovery":
+		return true
+	case "stun":
+		return binary.BigEndian.Uint16(b)&0x0110 == 0
+	default:
+		return false
+	}
+}

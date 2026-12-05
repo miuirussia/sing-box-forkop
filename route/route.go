@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -347,6 +348,15 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err
 	}
+	// PreMatch cannot finish sniffing a ClientHello split across datagrams.
+	// Check again with the assembled identity before handshake success releases
+	// the TUN stack's original packet needed for ICMP port-unreachable.
+	if rejector, ok := chain[len(chain)-1].(interface {
+		RejectFlow(*adapter.InboundContext, []byte) bool
+	}); ok && len(packetBuffers) > 0 && rejector.RejectFlow(&metadata, packetBuffers[0].Buffer.Bytes()) {
+		N.ReleaseMultiPacketBuffer(packetBuffers)
+		return &R.RejectedError{Cause: syscall.ECONNREFUSED}
+	}
 	for _, buffer := range packetBuffers {
 		conn = bufio.NewCachedPacketConn(conn, buffer.Buffer, buffer.Destination)
 		N.PutPacketBuffer(buffer)
@@ -444,7 +454,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 			applyRouteOptionsOverride(&metadata, action)
 		case *R.RuleActionRoute:
 			applyRouteOptionsOverride(&metadata, &action.RuleActionRouteOptions)
-			return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
+			return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound, firstPacket)
 		case *R.RuleActionBypass:
 			applyRouteOptionsOverride(&metadata, &action.RuleActionRouteOptions)
 			if action.Outbound == "" {
@@ -454,9 +464,9 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 				return adapter.PreMatchResult{Action: adapter.PreMatchBypass}
 			}
 			if metadata.Destination.IsDomain() || metadata.Destination != packetDestination {
-				return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
+				return r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound, firstPacket)
 			}
-			result := r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound)
+			result := r.preMatchFlow(ctx, &metadata, packetDestination, currentRule, action.Outbound, firstPacket)
 			if result.Action != adapter.PreMatchFlow {
 				return adapter.PreMatchResult{Action: adapter.PreMatchBypass}
 			}
@@ -486,7 +496,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 			return continueResult
 		}
 	}
-	return r.preMatchFlow(ctx, &metadata, packetDestination, nil, "")
+	return r.preMatchFlow(ctx, &metadata, packetDestination, nil, "", firstPacket)
 }
 
 func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R.RuleActionRouteOptions) {
@@ -509,7 +519,7 @@ func applyRouteOptionsOverride(metadata *adapter.InboundContext, routeOptions *R
 	}
 }
 
-func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundContext, packetDestination M.Socksaddr, matchedRule adapter.Rule, outboundTag string) adapter.PreMatchResult {
+func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundContext, packetDestination M.Socksaddr, matchedRule adapter.Rule, outboundTag string, firstPacket []byte) adapter.PreMatchResult {
 	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
 	var outbound adapter.Outbound
 	if outboundTag == "" {
@@ -526,6 +536,11 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 		return continueResult
 	}
 	outbound = chain[len(chain)-1]
+	if rejector, ok := outbound.(interface {
+		RejectFlow(*adapter.InboundContext, []byte) bool
+	}); ok && metadata.Network == N.NetworkUDP && rejector.RejectFlow(metadata, firstPacket) {
+		return adapter.PreMatchResult{Action: adapter.PreMatchReject}
+	}
 	flowOutbound, isFlowOutbound := outbound.(adapter.FlowOutbound)
 	if !isFlowOutbound {
 		return continueResult

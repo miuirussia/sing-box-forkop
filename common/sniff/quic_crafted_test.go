@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/qtls"
 	"github.com/sagernet/sing-box/common/sniff"
-	"github.com/sagernet/sing-box/common/sniff/internal/qtls"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/hkdf"

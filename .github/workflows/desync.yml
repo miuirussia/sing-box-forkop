@@ -4,6 +4,12 @@ on:
   pull_request:
     paths:
       - 'common/desync/**'
+      - 'third_party/sing-tun/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'common/qtls/**'
+      - 'common/sniff/**'
+      - 'route/**'
       - 'common/tlsspoof/**'
       - 'common/dialer/**'
       - 'option/**'
@@ -22,6 +28,12 @@ on:
     branches: [main]
     paths:
       - 'common/desync/**'
+      - 'third_party/sing-tun/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'common/qtls/**'
+      - 'common/sniff/**'
+      - 'route/**'
       - 'common/tlsspoof/**'
       - 'common/dialer/**'
       - 'option/**'
@@ -55,7 +67,9 @@ jobs:
       - name: Install network tools
         run: sudo apt-get update && sudo apt-get install -y iproute2 nftables tcpdump openssl
       - name: Check concurrent stream, UDP and cache behavior
-        run: go test -exec 'sudo -E' -race -tags integration,badlinkname,with_utls,tfogo_checklinkname0,with_clash_api,with_quic -ldflags=-checklinkname=0 ./common/desync ./common/tlsspoof ./common/tlsfragment ./option ./protocol/desync ./experimental/cachefile ./include ./cmd/sing-box ./experimental/clashapi
+        run: go test -exec 'sudo -E' -race -tags integration,badlinkname,with_utls,tfogo_checklinkname0,with_clash_api,with_quic -ldflags=-checklinkname=0 ./common/desync ./common/qtls ./common/sniff ./route ./common/tlsspoof ./common/tlsfragment ./option ./protocol/desync ./experimental/cachefile ./include ./cmd/sing-box ./experimental/clashapi
+      - name: Check fragmented QUIC rejection through gVisor
+        run: go test -exec 'sudo -E' -race -count=1 -tags integration,badlinkname,with_utls,tfogo_checklinkname0,with_clash_api,with_quic,with_gvisor -ldflags=-checklinkname=0 ./route
       - name: Build the tested core
         run: go build -tags badlinkname,with_utls,tfogo_checklinkname0,with_clash_api,with_quic -ldflags=-checklinkname=0 -o /tmp/desync-sing-box ./cmd/sing-box
       - name: Verify all modes through a Linux router

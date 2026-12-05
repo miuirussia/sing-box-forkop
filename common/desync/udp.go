@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-box/common/tlsspoof"
 	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -15,9 +16,10 @@ import (
 const maxDestinations = 1024
 
 type udpAction struct {
-	data    []byte
-	ttl     int
-	repeats int
+	extension string
+	data      []byte
+	ttl       int
+	repeats   int
 }
 
 // UDP programs operate on datagram payloads, just like Zapret2's fake/udplen.
@@ -34,7 +36,7 @@ func planUDP(b []byte, stages []option.DesyncStage) ([]udpAction, []byte, error)
 			if stage.Blob == "reasm_data" {
 				fake = append([]byte(nil), wire...)
 			} else {
-				fake, err = resolveBlob(wire, stage.Blob, "")
+				fake, err = resolveStageBlob(wire, stage)
 			}
 			if err != nil {
 				return nil, nil, err
@@ -42,7 +44,7 @@ func planUDP(b []byte, stages []option.DesyncStage) ([]udpAction, []byte, error)
 			if len(fake) > 65507 {
 				return nil, nil, fmt.Errorf("desync: fake exceeds UDP payload size")
 			}
-			actions = append(actions, udpAction{data: fake, ttl: stage.IPTTL, repeats: max(1, stage.Repeats)})
+			actions = append(actions, udpAction{data: fake, ttl: stage.IPTTL, extension: stage.IPv6Ext, repeats: max(1, stage.Repeats)})
 		case "udplen":
 			if len(wire) < stage.Min || stage.Max > 0 && len(wire) > stage.Max {
 				continue
@@ -68,8 +70,35 @@ func planUDP(b []byte, stages []option.DesyncStage) ([]udpAction, []byte, error)
 	return actions, wire, nil
 }
 
+// UDPCallbacks observes application sends, injected fakes and received datagrams.
+// Select runs under the session write lock; Receive can run concurrently.
+type UDPCallbacks struct {
+	Select  func([]byte, net.Addr) (option.DesyncOptions, error)
+	Receive func(int, net.Addr)
+	// ReadStart/ReadDone bracket each caller read, including errors and empty
+	// results. ReadDone borrows the returned bytes only for this call.
+	ReadStart func()
+	ReadDone  func([]byte, net.Addr, error)
+	// WriteDone includes early deadline errors, before Select can run. Its
+	// payload is the original application datagram, borrowed until return.
+	WriteDone func([]byte, net.Addr, int, error)
+	// Deadlines reports successfully installed caller read/write deadlines.
+	Deadlines func(time.Time, time.Time)
+	// ReceivePacket borrows the caller's read buffer for protocol correlation.
+	ReceivePacket func([]byte, net.Addr)
+	// Fake runs before injection, so a fast decoy response can be excluded.
+	Fake func([]byte, net.Addr)
+	// Sent reports completion of the application send, including transformations.
+	// False includes errors and short/unsent datagrams; fakes never invoke Sent.
+	Sent  func([]byte, net.Addr, bool)
+	Close func()
+}
+
 type udpState struct {
+	socket        any
+	callbacks     *UDPCallbacks
 	deadlineMu    sync.Mutex
+	readDeadline  time.Time
 	writeDeadline time.Time
 	closed        chan struct{}
 	mu            sync.Mutex
@@ -82,33 +111,53 @@ type udpState struct {
 	close         func() error
 }
 
-func newUDPState(ctx context.Context, o option.DesyncOptions, closeConn func() error) (*udpState, error) {
+func newUDPState(ctx context.Context, o option.DesyncOptions, closeConn func() error, callbacks *UDPCallbacks, socket any) (*udpState, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := Validate(o); err != nil {
 		return nil, err
 	}
-	s := &udpState{ctx: ctx, opts: o, counts: make(map[string]uint64), closed: make(chan struct{}), close: closeConn}
+	s := &udpState{ctx: ctx, opts: o, callbacks: callbacks, socket: socket, counts: make(map[string]uint64), closed: make(chan struct{}), close: closeConn}
 	s.stop = context.AfterFunc(ctx, func() { s.Close() })
 	return s, nil
 }
 func (s *udpState) Close() error {
-	s.closeOnce.Do(func() { close(s.closed); s.closeErr = s.close() })
+	s.closeOnce.Do(func() {
+		close(s.closed)
+		s.closeErr = s.close()
+		if s.callbacks != nil && s.callbacks.Close != nil {
+			s.callbacks.Close()
+		}
+	})
 	s.mu.Lock()
 	s.mu.Unlock()
 	return s.closeErr
 }
 
-func (s *udpState) write(b []byte, key string, addr net.Addr, send func([]byte) (int, error), ttl func(int, func([]byte) (int, error), func(func([]byte) (int, error)) error) error) (int, error) {
+func (s *udpState) write(b []byte, key string, addr net.Addr, send func([]byte) (int, error), ttl func(int, func([]byte) (int, error), func(func([]byte) (int, error)) error) error) (written int, writeErr error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.callbacks != nil && s.callbacks.WriteDone != nil {
+		defer func() { s.callbacks.WriteDone(b, addr, written, writeErr) }()
+	}
 	if err := s.writeError(); err != nil {
 		return 0, err
 	}
+	opts := s.opts
+	if s.callbacks != nil && s.callbacks.Select != nil {
+		var err error
+		opts, err = s.callbacks.Select(b, addr)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if s.callbacks != nil && s.callbacks.Sent != nil {
+		defer func() { s.callbacks.Sent(b, addr, writeErr == nil && written == len(b)) }()
+	}
 	// The range counts outgoing datagrams, including earlier payloads that did
 	// not match a stage. Ports outside every UDP profile need no flow state.
-	if selectProfile(s.opts, "udp", addr, "") == nil {
+	if selectProfile(opts, "udp", addr, "") == nil {
 		return send(b)
 	}
 	count, exists := s.counts[key]
@@ -117,7 +166,7 @@ func (s *udpState) write(b []byte, key string, addr net.Addr, send func([]byte) 
 	}
 	count++
 	s.counts[key] = count
-	p := selectProfile(s.opts, "udp", addr, udpPayloadType(b))
+	p := selectProfile(opts, "udp", addr, udpPayloadType(b))
 	if p == nil {
 		return send(b)
 	}
@@ -129,7 +178,40 @@ func (s *udpState) write(b []byte, key string, addr net.Addr, send func([]byte) 
 	if err != nil {
 		return 0, err
 	}
-	for _, action := range actions {
+	injectors := make(map[int]*tlsspoof.UDPInjector)
+	defer func() {
+		for _, injector := range injectors {
+			injector.Close()
+		}
+	}()
+	for i, action := range actions {
+		if action.extension == "" {
+			continue
+		}
+		if !M.SocksaddrFromNet(addr).Addr.Is6() {
+			return 0, fmt.Errorf("desync: UDP IPv6 extensions require an IPv6 destination")
+		}
+		injector, err := tlsspoof.NewUDPInjector(s.socket, addr)
+		if err != nil {
+			return 0, err
+		}
+		injectors[i] = injector
+	}
+	for index, action := range actions {
+		if s.callbacks != nil && s.callbacks.Fake != nil {
+			s.callbacks.Fake(action.data, addr)
+		}
+		if injector := injectors[index]; injector != nil {
+			for range action.repeats {
+				if err := s.writeError(); err != nil {
+					return 0, err
+				}
+				if err := injector.SendWithExtension(action.data, action.ttl, action.extension); err != nil {
+					return 0, err
+				}
+			}
+			continue
+		}
 		err = ttl(action.ttl, send, func(write func([]byte) (int, error)) error {
 			for range action.repeats {
 				if err := s.writeError(); err != nil {
@@ -168,12 +250,30 @@ type UDPConn struct {
 }
 
 func NewUDPConn(ctx context.Context, conn net.Conn, o option.DesyncOptions) (net.Conn, error) {
-	s, err := newUDPState(ctx, o, conn.Close)
+	return NewUDPConnWithCallbacks(ctx, conn, o, nil)
+}
+func NewUDPConnWithCallbacks(ctx context.Context, conn net.Conn, o option.DesyncOptions, callbacks *UDPCallbacks) (net.Conn, error) {
+	s, err := newUDPState(ctx, o, conn.Close, callbacks, conn)
 	if err != nil {
 		return nil, err
 	}
 	return &UDPConn{conn, s}, nil
 }
+func (c *UDPConn) Read(b []byte) (int, error) {
+	c.state.beginRead()
+	n, err := c.Conn.Read(b)
+	if c.state.callbacks != nil && c.state.callbacks.ReadDone != nil {
+		c.state.endRead(b[:n], c.RemoteAddr(), err)
+	}
+	if n > 0 && c.state.callbacks != nil && c.state.callbacks.ReceivePacket != nil {
+		c.state.callbacks.ReceivePacket(b[:n], c.RemoteAddr())
+	}
+	if n > 0 && c.state.callbacks != nil && c.state.callbacks.Receive != nil {
+		c.state.callbacks.Receive(n, c.RemoteAddr())
+	}
+	return n, err
+}
+func (c *UDPConn) ReaderReplaceable() bool { return false }
 func (c *UDPConn) Write(b []byte) (int, error) {
 	return c.state.write(b, c.RemoteAddr().String(), c.RemoteAddr(), c.Conn.Write, func(ttl int, send func([]byte) (int, error), burst func(func([]byte) (int, error)) error) error {
 		return withUDPTTL(c.Conn, c.RemoteAddr(), ttl, send, burst)
@@ -194,12 +294,28 @@ type PacketConn struct {
 }
 
 func NewPacketConn(ctx context.Context, conn net.PacketConn, o option.DesyncOptions) (net.PacketConn, error) {
-	s, err := newUDPState(ctx, o, conn.Close)
+	return NewPacketConnWithCallbacks(ctx, conn, o, nil)
+}
+func NewPacketConnWithCallbacks(ctx context.Context, conn net.PacketConn, o option.DesyncOptions, callbacks *UDPCallbacks) (net.PacketConn, error) {
+	s, err := newUDPState(ctx, o, conn.Close, callbacks, conn)
 	if err != nil {
 		return nil, err
 	}
 	return &PacketConn{conn, s}, nil
 }
+func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	c.state.beginRead()
+	n, addr, err := c.PacketConn.ReadFrom(b)
+	c.state.endRead(b[:n], addr, err)
+	if n > 0 && c.state.callbacks != nil && c.state.callbacks.ReceivePacket != nil {
+		c.state.callbacks.ReceivePacket(b[:n], addr)
+	}
+	if n > 0 && c.state.callbacks != nil && c.state.callbacks.Receive != nil {
+		c.state.callbacks.Receive(n, addr)
+	}
+	return n, addr, err
+}
+func (c *PacketConn) ReaderReplaceable() bool { return false }
 func (c *PacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if addr == nil {
 		return 0, fmt.Errorf("desync: missing UDP destination")
@@ -249,22 +365,50 @@ func (s *udpState) writeError() error {
 	}
 	return nil
 }
-func (s *udpState) setDeadline(t time.Time, set func(time.Time) error) error {
+func (s *udpState) beginRead() {
+	if s.callbacks != nil && s.callbacks.ReadStart != nil {
+		s.callbacks.ReadStart()
+	}
+}
+
+func (s *udpState) endRead(payload []byte, addr net.Addr, err error) {
+	if s.callbacks != nil && s.callbacks.ReadDone != nil {
+		s.callbacks.ReadDone(payload, addr, err)
+	}
+}
+
+func (s *udpState) setDeadline(t time.Time, read, write bool, set func(time.Time) error) error {
 	s.deadlineMu.Lock()
 	defer s.deadlineMu.Unlock()
 	if err := set(t); err != nil {
 		return err
 	}
-	s.writeDeadline = t
+	if read {
+		s.readDeadline = t
+	}
+	if write {
+		s.writeDeadline = t
+	}
+	if s.callbacks != nil && s.callbacks.Deadlines != nil {
+		s.callbacks.Deadlines(s.readDeadline, s.writeDeadline)
+	}
 	return nil
 }
-func (c *UDPConn) SetWriteDeadline(t time.Time) error {
-	return c.state.setDeadline(t, c.Conn.SetWriteDeadline)
+func (c *UDPConn) SetReadDeadline(t time.Time) error {
+	return c.state.setDeadline(t, true, false, c.Conn.SetReadDeadline)
 }
-func (c *UDPConn) SetDeadline(t time.Time) error { return c.state.setDeadline(t, c.Conn.SetDeadline) }
+func (c *UDPConn) SetWriteDeadline(t time.Time) error {
+	return c.state.setDeadline(t, false, true, c.Conn.SetWriteDeadline)
+}
+func (c *UDPConn) SetDeadline(t time.Time) error {
+	return c.state.setDeadline(t, true, true, c.Conn.SetDeadline)
+}
+func (c *PacketConn) SetReadDeadline(t time.Time) error {
+	return c.state.setDeadline(t, true, false, c.PacketConn.SetReadDeadline)
+}
 func (c *PacketConn) SetWriteDeadline(t time.Time) error {
-	return c.state.setDeadline(t, c.PacketConn.SetWriteDeadline)
+	return c.state.setDeadline(t, false, true, c.PacketConn.SetWriteDeadline)
 }
 func (c *PacketConn) SetDeadline(t time.Time) error {
-	return c.state.setDeadline(t, c.PacketConn.SetDeadline)
+	return c.state.setDeadline(t, true, true, c.PacketConn.SetDeadline)
 }
