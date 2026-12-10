@@ -463,6 +463,10 @@ func (a *autodetector) probe(ctx context.Context, domain string, target M.Socksa
 	result.Status = response.StatusCode
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		_, err = io.Copy(io.Discard, io.LimitReader(response.Body, int64(a.options.ResponseLimit)))
+		// Cancellation can race with a clean EOF from the closing TLS peer.
+		if err == nil {
+			err = ctx.Err()
+		}
 		if err != nil {
 			result.Stage = "body"
 			result.Error = err.Error()
