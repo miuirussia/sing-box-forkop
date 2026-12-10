@@ -1,13 +1,28 @@
 package endpoint
 
-import "github.com/sagernet/sing-box/option"
+import (
+	"context"
+
+	"github.com/sagernet/sing-box/option"
+)
 
 type Adapter struct {
-	endpointType   string
-	endpointTag    string
-	network        []string
-	dependencies   []string
-	detourNetworks []string
+	endpointType         string
+	endpointTag          string
+	network              []string
+	dependencies         []string
+	detourNetworks       []string
+	detourFailureTracker func(context.Context)
+}
+
+func (a *Adapter) SetDetourFailureTracker(track func(context.Context)) {
+	a.detourFailureTracker = track
+}
+
+func (a *Adapter) TrackDetourFailure(ctx context.Context) {
+	if a.detourFailureTracker != nil {
+		a.detourFailureTracker(ctx)
+	}
 }
 
 func NewAdapter(endpointType string, endpointTag string, network []string, dependencies []string) Adapter {

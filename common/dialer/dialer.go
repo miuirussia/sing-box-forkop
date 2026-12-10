@@ -74,6 +74,11 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 			return nil, err
 		}
 	}
+	if detour, ok := dialer.(*DetourDialer); ok {
+		if owner, _ := options.Context.Value(detourOwnerKey{}).(*detourOwner); owner != nil {
+			detour.owner = owner
+		}
+	}
 	if options.RemoteIsDomain && (!hasDetour || options.ResolverOnDetour || dialOptions.DomainResolver != nil && dialOptions.DomainResolver.Server != "") {
 		var (
 			server          string

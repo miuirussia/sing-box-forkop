@@ -101,6 +101,14 @@ func (m *ConnectionManager) TrackPacketConn(conn net.PacketConn) net.PacketConn 
 
 func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
+	ctx, finish := dialer.ContextWithDetourFailure(ctx)
+	dialer.TrackOutboundDetours(ctx, this)
+	var readHandshakeFinish func(error)
+	defer func() {
+		if readHandshakeFinish == nil {
+			finish(nil)
+		}
+	}()
 	var (
 		remoteConn net.Conn
 		err        error
@@ -111,6 +119,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		remoteConn, err = this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
 	}
 	if err != nil {
+		finish(err)
 		var remoteString string
 		if len(metadata.DestinationAddresses) > 0 {
 			remoteString = "[" + strings.Join(common.Map(metadata.DestinationAddresses, netip.Addr.String), ",") + "]"
@@ -157,12 +166,23 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 	if m.kickWriteHandshake(ctx, remoteConn, conn, serverFirst, true, &done, onClose) {
 		return
 	}
-	go m.connectionCopy(ctx, conn, remoteConn, false, &done, onClose)
-	go m.connectionCopy(ctx, remoteConn, conn, true, &done, onClose)
+	if N.NeedHandshakeForRead(remoteConn) {
+		readHandshakeFinish = finish
+	}
+	go m.connectionCopy(ctx, conn, remoteConn, false, &done, onClose, nil)
+	go m.connectionCopy(ctx, remoteConn, conn, true, &done, onClose, readHandshakeFinish)
 }
 
 func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = adapter.WithContext(ctx, &metadata)
+	ctx, finish := dialer.ContextWithDetourFailure(ctx)
+	dialer.TrackOutboundDetours(ctx, this)
+	var copyStarted bool
+	defer func() {
+		if !copyStarted {
+			finish(nil)
+		}
+	}()
 	var (
 		remotePacketConn   net.PacketConn
 		remoteConn         net.Conn
@@ -187,6 +207,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			remoteConn, err = this.DialContext(ctx, N.NetworkUDP, metadata.Destination)
 		}
 		if err != nil {
+			finish(err)
 			var remoteString string
 			if len(metadata.DestinationAddresses) > 0 {
 				remoteString = "[" + strings.Join(common.Map(metadata.DestinationAddresses, netip.Addr.String), ",") + "]"
@@ -217,6 +238,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			remotePacketConn, err = this.ListenPacket(ctx, metadata.Destination)
 		}
 		if err != nil {
+			finish(err)
 			var dialerString string
 			if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
@@ -275,7 +297,8 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	if udpTimeout > 0 {
 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
 	}
-	destination := bufio.NewPacketConn(remotePacketConn)
+	destination := &detourHandshakePacketConn{PacketConn: bufio.NewPacketConn(remotePacketConn), finish: finish}
+	copyStarted = true
 	var done atomic.Bool
 	go m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose)
 	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)
@@ -290,8 +313,12 @@ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound) {
 	}
 }
 
-func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
-	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
+func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc, handshakeFinish func(error)) {
+	var reader io.Reader = source
+	if handshakeFinish != nil {
+		reader = &detourHandshakeReader{Reader: source, finish: handshakeFinish}
+	}
+	_, err := bufio.CopyWithIncreateBuffer(destination, reader, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
 	if err != nil {
 		common.Close(source, destination)
 	} else {
@@ -330,6 +357,70 @@ func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn,
 		}
 	}
 }
+
+// Observe only the response handshake. Once it completes the copy loop can
+// unwrap to the original connection and recover its optimized I/O methods.
+type detourHandshakeReader struct {
+	io.Reader
+	finish func(error)
+	done   bool
+}
+
+func (r *detourHandshakeReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	complete := n > 0 || !N.NeedHandshakeForRead(r.Reader)
+	if !r.done && (complete || err != nil) {
+		r.done = true
+		handshakeErr := err
+		if complete || E.IsMulti(err, net.ErrClosed, os.ErrClosed, io.ErrClosedPipe, context.Canceled) {
+			handshakeErr = nil
+		}
+		r.finish(handshakeErr)
+	}
+	return n, err
+}
+
+func (r *detourHandshakeReader) NeedHandshakeForRead() bool { return !r.done }
+func (r *detourHandshakeReader) ReaderReplaceable() bool    { return r.done }
+func (r *detourHandshakeReader) Upstream() any              { return r.Reader }
+
+// Packet protocols can defer both request and response handshakes until their
+// first packet. A reply completes the attempt; later disconnects cannot fail it.
+type detourHandshakePacketConn struct {
+	N.PacketConn
+	finish func(error)
+	done   atomic.Bool
+}
+
+func (c *detourHandshakePacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	destination, err := c.PacketConn.ReadPacket(buffer)
+	c.complete(err)
+	return destination, err
+}
+
+func (c *detourHandshakePacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	err := c.PacketConn.WritePacket(buffer, destination)
+	if err != nil {
+		c.complete(err)
+	}
+	return err
+}
+
+func (c *detourHandshakePacketConn) complete(err error) {
+	if c.done.Swap(true) {
+		return
+	}
+	if E.IsMulti(err, net.ErrClosed, os.ErrClosed, io.ErrClosedPipe, context.Canceled) {
+		err = nil
+	}
+	c.finish(err)
+}
+
+func (c *detourHandshakePacketConn) NeedHandshakeForRead() bool  { return !c.done.Load() }
+func (c *detourHandshakePacketConn) NeedHandshakeForWrite() bool { return !c.done.Load() }
+func (c *detourHandshakePacketConn) ReaderReplaceable() bool     { return c.done.Load() }
+func (c *detourHandshakePacketConn) WriterReplaceable() bool     { return c.done.Load() }
+func (c *detourHandshakePacketConn) Upstream() any               { return c.PacketConn }
 
 func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, serverFirst bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) bool {
 	if !N.NeedHandshakeForWrite(destination) {
@@ -374,6 +465,9 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
 	}
 	if !wrotePayload && (E.IsMulti(err, os.ErrInvalid, context.DeadlineExceeded, io.EOF) || E.IsTimeout(err)) {
 		return false
+	}
+	if !direction {
+		dialer.ReportDetourFailure(ctx, err)
 	}
 	if !done.Swap(true) {
 		if onClose != nil {

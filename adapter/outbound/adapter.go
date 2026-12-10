@@ -1,18 +1,30 @@
 package outbound
 
 import (
+	"context"
 	"slices"
 
 	"github.com/sagernet/sing-box/option"
 )
 
 type Adapter struct {
-	outboundType   string
-	outboundTag    string
-	network        []string
-	dependencies   []string
-	detourNetworks []string
-	detourPaths    map[string][]string
+	outboundType         string
+	outboundTag          string
+	network              []string
+	dependencies         []string
+	detourNetworks       []string
+	detourPaths          map[string][]string
+	detourFailureTracker func(context.Context)
+}
+
+func (a *Adapter) SetDetourFailureTracker(track func(context.Context)) {
+	a.detourFailureTracker = track
+}
+
+func (a *Adapter) TrackDetourFailure(ctx context.Context) {
+	if a.detourFailureTracker != nil {
+		a.detourFailureTracker(ctx)
+	}
 }
 
 func NewAdapter(outboundType string, outboundTag string, network []string, dependencies []string) Adapter {

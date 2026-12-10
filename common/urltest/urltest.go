@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-mux"
 	"github.com/sagernet/sing-snell"
@@ -143,6 +144,24 @@ func (s *HistoryStorage) DeleteURLTestHistoryIfCurrent(tag string, history *adap
 	}
 }
 
+// DeleteURLTestHistoryIfCurrentAt also fences older results still awaiting
+// publication. A newer observation keeps both its history and pending probes.
+func (s *HistoryStorage) DeleteURLTestHistoryIfCurrentAt(tag string, history *adapter.URLTestHistory, at time.Time) bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	if s.delayHistory[tag] != history {
+		return false
+	}
+	if probes, active := s.activeProbes[tag]; active && at.After(probes.lastFailed) {
+		probes.lastFailed = at
+		s.activeProbes[tag] = probes
+	}
+	if history != nil {
+		s.deleteURLTestHistoryLocked(tag)
+	}
+	return true
+}
+
 func (s *HistoryStorage) deleteURLTestHistoryLocked(tag string) {
 	delete(s.delayHistory, tag)
 	delete(s.delaySamples, tag)
@@ -194,7 +213,10 @@ func URLTestWithExpectedStatus(ctx context.Context, link string, detour N.Dialer
 	return urlTestWithTimeout(ctx, link, detour, expectedStatus, C.TCPTimeout)
 }
 
-func urlTestWithTimeout(ctx context.Context, link string, detour N.Dialer, expectedStatus ExpectedStatus, timeout time.Duration) (uint16, error) {
+func urlTestWithTimeout(ctx context.Context, link string, detour N.Dialer, expectedStatus ExpectedStatus, timeout time.Duration) (delay uint16, err error) {
+	ctx, finish := dialer.ContextWithDetourFailure(ctx)
+	defer func() { finish(err) }()
+	dialer.TrackOutboundDetours(ctx, detour)
 	ctx = context.WithValue(ctx, contextKeyOutbound{}, detour)
 	multiplexOutbound, isMultiplexOutbound := common.Cast[adapter.OutboundWithMultiplex](detour)
 	if isMultiplexOutbound && multiplexOutbound.MultiplexEnabled() {
@@ -202,7 +224,7 @@ func urlTestWithTimeout(ctx context.Context, link string, detour N.Dialer, expec
 		warmContext = mux.ContextWithKeepSession(warmContext)
 		warmContext = contextWithQUICKeepSession(warmContext)
 		warmContext = snell.ContextWithKeepSession(warmContext)
-		_, err := urlTest(warmContext, link, detour, expectedStatus, timeout)
+		_, err = urlTest(warmContext, link, detour, expectedStatus, timeout)
 		if err != nil {
 			return 0, err
 		}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sagernet/sing-box/common/dialer"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -38,6 +39,7 @@ func (p *UDPProbe) Check(ctx context.Context, detour N.Dialer, timeout time.Dura
 }
 
 func (p *UDPProbe) check(ctx context.Context, detour N.Dialer) (uint16, error) {
+	dialer.TrackOutboundDetours(ctx, detour)
 	ctx = context.WithValue(ctx, contextKeyOutbound{}, detour)
 	query := new(dns.Msg).SetQuestion(p.domain, dns.TypeA)
 	payload, err := query.Pack()

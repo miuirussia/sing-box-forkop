@@ -103,6 +103,11 @@ func IsRetired(conn net.Conn) bool {
 	return loaded && (tracked.element.Value.retired.Load() || IsRetired(tracked.Conn))
 }
 
+func IsPacketRetired(conn net.PacketConn) bool {
+	tracked, loaded := common.Cast[*PacketConn](conn)
+	return loaded && (tracked.element.Value.retired.Load() || IsPacketRetired(tracked.NetPacketConn))
+}
+
 func (c *Conn) ReaderReplaceable() bool {
 	// Captured socket handles are safe: retirement closes the socket before
 	// waiting for any wrapper. Opaque transports retain the logical I/O fence.

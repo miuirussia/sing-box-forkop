@@ -2,6 +2,7 @@ package hysteria2
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/sagernet/quic-go/quicvarint"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
@@ -206,7 +208,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		if err != nil {
 			return nil, err
 		}
-		return readwait.NewQUICStreamConn(conn), nil
+		return readwait.NewQUICStreamConnWithHandshake(conn, 1+8+2048+8+4096, acceptedTCPResponse), nil
 	case N.NetworkUDP:
 		conn, err := h.ListenPacket(ctx, destination)
 		if err != nil {
@@ -216,6 +218,27 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	default:
 		return nil, E.New("unsupported network: ", network)
 	}
+}
+
+// Mirrors the response framing and limits in sing-quic/hysteria2/internal/protocol.
+// Its parser is internal; the native client still validates and consumes the
+// response. Peeking only distinguishes an accepted empty stream from truncation.
+func acceptedTCPResponse(reader io.Reader) bool {
+	var status [1]byte
+	if _, err := io.ReadFull(reader, status[:]); err != nil || status[0] != 0 {
+		return false
+	}
+	byteReader := quicvarint.NewReader(reader)
+	for _, limit := range []uint64{2048, 4096} {
+		size, err := quicvarint.Read(byteReader)
+		if err != nil || size > limit {
+			return false
+		}
+		if _, err = io.CopyN(io.Discard, reader, int64(size)); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {

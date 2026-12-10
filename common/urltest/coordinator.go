@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -181,7 +182,8 @@ func coordinate[K comparable](ctx context.Context, c *Coordinator, checks map[K]
 	c.pruneLocked()
 	c.access.Unlock()
 
-	testCtx, cancel := context.WithTimeout(ctx, timeout)
+	attemptCtx, finish := dialer.ContextWithDetourFailure(ctx)
+	testCtx, cancel := context.WithTimeout(attemptCtx, timeout)
 	testDone := make(chan struct{})
 	var (
 		delay   uint16
@@ -201,6 +203,7 @@ func coordinate[K comparable](ctx context.Context, c *Coordinator, checks map[K]
 	check.at = time.Now()
 	// A caller that walked away says nothing about the node.
 	check.abandoned = ctx.Err() != nil
+	finish(check.err)
 	if !retain || check.abandoned {
 		c.access.Lock()
 		if checks[key] == check {

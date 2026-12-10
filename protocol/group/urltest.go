@@ -15,6 +15,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
@@ -472,12 +473,14 @@ func withoutUDPDialHistory(ctx context.Context) context.Context {
 }
 
 func dialGroupMember(ctx context.Context, member adapter.Outbound, network string, destination M.Socksaddr) (net.Conn, error) {
+	dialer.TrackDetourMember(ctx, member, N.NetworkName(network))
 	return openGroupMember(ctx, network, member, func(ctx context.Context) (net.Conn, error) {
 		return member.DialContext(ctx, network, destination)
 	})
 }
 
 func listenPacketGroupMember(ctx context.Context, member adapter.Outbound, destination M.Socksaddr) (net.PacketConn, error) {
+	dialer.TrackDetourMember(ctx, member, N.NetworkUDP)
 	return openGroupMember(ctx, N.NetworkUDP, member, func(ctx context.Context) (net.PacketConn, error) {
 		return member.ListenPacket(ctx, destination)
 	})

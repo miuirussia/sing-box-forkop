@@ -126,6 +126,14 @@ func (c *HTTPConn) NeedHandshake() bool {
 	return !c.requestWritten
 }
 
+func (c *HTTPConn) NeedHandshakeForRead() bool {
+	return !c.responseRead
+}
+
+func (c *HTTPConn) NeedHandshakeForWrite() bool {
+	return !c.requestWritten
+}
+
 func (c *HTTPConn) Upstream() any {
 	return c.Conn
 }
@@ -169,6 +177,19 @@ func (c *HTTP2Conn) Read(b []byte) (n int, err error) {
 	}
 	n, err = c.reader.Read(b)
 	return n, badh2.HideStreamError(baderror.WrapH2(err))
+}
+
+func (c *HTTP2Conn) NeedHandshakeForRead() bool {
+	if c.create == nil {
+		return false
+	}
+	select {
+	case <-c.create:
+		// A failed setup must still be observed by the first reader.
+		return c.err != nil
+	default:
+		return true
+	}
 }
 
 func (c *HTTP2Conn) Write(b []byte) (n int, err error) {

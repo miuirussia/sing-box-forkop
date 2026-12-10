@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	N "github.com/sagernet/sing/common/network"
+
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
 )
@@ -28,7 +30,13 @@ func TestHTTP2ConnHidesStreamError(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			conn := NewLateHTTPConn(io.Discard, func() {})
+			if !N.NeedHandshakeForRead(conn) {
+				t.Fatal("pending HTTP response was not exposed as a handshake")
+			}
 			setup(conn)
+			if N.NeedHandshakeForRead(conn) != (name == "late setup") {
+				t.Fatal("HTTP response handshake did not distinguish setup failure from a later body error")
+			}
 			_, err := conn.Read(make([]byte, 16))
 			var streamError http2.StreamError
 			if err == nil || errors.As(err, &streamError) {

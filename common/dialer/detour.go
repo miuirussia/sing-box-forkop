@@ -24,6 +24,7 @@ type DetourDialer struct {
 	dialer                  N.Dialer
 	initOnce                sync.Once
 	initErr                 error
+	owner                   *detourOwner
 }
 
 func NewDetour(outboundManager adapter.OutboundManager, detour string, disableEmptyDirectCheck bool) N.Dialer {
@@ -74,7 +75,19 @@ func (d *DetourDialer) DialContext(ctx context.Context, network string, destinat
 	if err != nil {
 		return nil, err
 	}
-	return dialer.DialContext(ctx, network, destination)
+	ctx, connection := contextWithDetourConnection(ctx, d, N.NetworkName(network))
+	if outbound, ok := dialer.(adapter.Outbound); ok {
+		TrackDetourMember(ctx, outbound, N.NetworkName(network))
+	}
+	conn, err := dialer.DialContext(ctx, network, destination)
+	if err != nil {
+		connection.track(nil)
+		return nil, err
+	}
+	if connection.track(conn) {
+		conn = &detourOwnedConn{Conn: conn, connection: connection}
+	}
+	return conn, nil
 }
 
 func (d *DetourDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -82,7 +95,19 @@ func (d *DetourDialer) ListenPacket(ctx context.Context, destination M.Socksaddr
 	if err != nil {
 		return nil, err
 	}
-	return dialer.ListenPacket(ctx, destination)
+	ctx, connection := contextWithDetourConnection(ctx, d, N.NetworkUDP)
+	if outbound, ok := dialer.(adapter.Outbound); ok {
+		TrackDetourMember(ctx, outbound, N.NetworkUDP)
+	}
+	conn, err := dialer.ListenPacket(ctx, destination)
+	if err != nil {
+		connection.track(nil)
+		return nil, err
+	}
+	if connection.track(conn) {
+		conn = &detourOwnedPacketConn{PacketConn: conn, connection: connection}
+	}
+	return conn, nil
 }
 
 func (d *DetourDialer) Upstream() any {

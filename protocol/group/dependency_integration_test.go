@@ -168,8 +168,11 @@ func TestSOCKSChainRecoversThroughFallbackBackup(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return dependent.(*group.URLTest).Selected(N.NetworkTCP).Tag() == "compatible"
 	}, 8*time.Second, 10*time.Millisecond)
-	// The general health check still prefers primary; only this destination needs backup.
-	require.Equal(t, "primary", carrier.(*group.Fallback).Selected(N.NetworkTCP).Tag())
+	// A failed dependent handshake also invalidates its carrier, even though
+	// the carrier's own health URL remains reachable.
+	require.Eventually(t, func() bool {
+		return carrier.(*group.Fallback).Selected(N.NetworkTCP).Tag() == "External"
+	}, time.Second, 10*time.Millisecond)
 }
 
 func TestDependentFallbackRecoversOnDetourEvent(t *testing.T) {

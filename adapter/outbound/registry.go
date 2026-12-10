@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -73,7 +74,12 @@ func (r *Registry) UnsafeCreateOutbound(ctx context.Context, router adapter.Rout
 	if !loaded {
 		return nil, E.New("outbound type not found: " + outboundType)
 	}
-	return constructor(ctx, router, logger, tag, options)
+	ctx, bind := dialer.ContextWithOutboundDetours(ctx)
+	instance, err := constructor(ctx, router, logger, tag, options)
+	if err == nil {
+		bind(instance)
+	}
+	return instance, err
 }
 
 func (r *Registry) register(outboundType string, optionsConstructor optionsConstructorFunc, constructor constructorFunc) {

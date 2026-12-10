@@ -61,6 +61,12 @@ type Referrer interface {
 	References() []string
 }
 
+// DetourFailureReporter captures a member's health before a dependent outbound
+// connects. The handler invalidates that observation if the dependent fails.
+type DetourFailureReporter interface {
+	DetourFailureHandler(member Outbound, network string) func(error)
+}
+
 // DetourNetwork reports the outer networks used to reach a dependency for a
 // payload network. A nil result means either TCP or UDP may be used; a non-nil
 // empty result means the dependency is inactive. Network describes payloads only.
