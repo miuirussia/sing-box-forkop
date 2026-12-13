@@ -21,6 +21,7 @@ import (
 type DesyncOptions struct {
 	DialerOptions
 	Preset   string                 `json:"preset,omitempty"`
+	Fallback string                 `json:"fallback,omitempty"`
 	Profiles []DesyncProfile        `json:"profiles,omitempty"`
 	AutoTune *bool                  `json:"auto_tune,omitempty"`
 	Adaptive *DesyncAdaptiveOptions `json:"adaptive,omitempty"`
@@ -230,6 +231,9 @@ func NormalizeDesyncOptions(o DesyncOptions) (DesyncOptions, error) {
 	}
 	if o.Adaptive != nil && !*o.AutoTune {
 		return o, fmt.Errorf("adaptive requires auto_tune=true")
+	}
+	if o.Fallback != "" && !*o.AutoTune {
+		return o, fmt.Errorf("fallback requires auto_tune=true")
 	}
 	if *o.AutoTune {
 		a := DesyncAdaptiveOptions{}

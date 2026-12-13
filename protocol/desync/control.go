@@ -66,6 +66,7 @@ func (a *Adaptive) control(keys []string, action, id string) error {
 			a.entries[keys[0]] = entry
 		}
 		entry.Pinned = id
+		entry.Fallback = false
 		entry.Updated = time.Now()
 		if _, ok := entry.Strategies[id]; !ok {
 			entry.Strategies[id] = Score{}
@@ -74,6 +75,7 @@ func (a *Adaptive) control(keys []string, action, id string) error {
 		delete(a.entries, keys[0])
 	case "unban":
 		if entry != nil {
+			entry.Fallback = false
 			for known, score := range entry.Strategies {
 				if id != "" && known != id {
 					continue

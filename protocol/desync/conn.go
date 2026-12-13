@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/option"
@@ -32,6 +33,7 @@ type adaptiveConn struct {
 	readEpoch                                                        uint64
 	transferReadStarted                                              time.Time
 	probeExpired                                                     bool
+	pendingRetryFailure                                              bool
 	stop                                                             func() bool
 	adaptive                                                         *Adaptive
 	keys                                                             []string
@@ -189,15 +191,43 @@ func (c *adaptiveConn) observeTLSWriteLocked(p []byte) {
 	}
 }
 
-func (c *adaptiveConn) observeEarlyReadErrorLocked(err error) {
+func (c *adaptiveConn) failureOutcome() observationOutcome {
+	if !c.probe {
+		return outcomeReducedFailure
+	}
+	return outcomeFailure
+}
+
+func (c *adaptiveConn) observeEarlyReadErrorLocked(err error, retrying bool) {
 	now := time.Now()
 	if c.observed || !c.applicationSentLocked(c.legacySent) || c.closed || c.probeExpired || c.ctx.Err() != nil ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, net.ErrClosed) ||
 		(!c.readDeadline.IsZero() && !now.Before(c.readDeadline)) || (!c.writeDeadline.IsZero() && !now.Before(c.writeDeadline)) {
 		return
 	}
-	c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "early read: "+err.Error(), false, time.Since(c.started))
+	outcome := c.failureOutcome()
+	if retrying {
+		outcome = outcomeRetryFailure
+		c.pendingRetryFailure = true
+	}
+	c.adaptive.record(c.keys, strategyID(c.candidates[c.index]), "early read: "+err.Error(), outcome, time.Since(c.started))
 	c.observed = true
+}
+
+func (c *adaptiveConn) markInitialFallbackLocked(err error, allowTimeout bool) {
+	var timeout net.Error
+	now := time.Now()
+	if c.initialReadDone || c.closed || c.adaptive.options.Fallback == "" || !fallbackDialError(c.ctx, err) ||
+		errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EBADF) ||
+		(!c.readDeadline.IsZero() && !now.Before(c.readDeadline)) || (!c.writeDeadline.IsZero() && !now.Before(c.writeDeadline)) {
+		return
+	}
+	if !allowTimeout && (errors.Is(err, context.DeadlineExceeded) || errors.As(err, &timeout) && timeout.Timeout()) {
+		return
+	}
+	// Terminal initial failures can select fallback without scoring unsent
+	// recipes. A timeout needs an exhausted send budget or a failed safe retry.
+	c.adaptive.markFallbackKeyForProbe(c.keys[0], c.probe)
 }
 
 func (c *adaptiveConn) watchTransferLocked() {
@@ -254,7 +284,7 @@ func (c *adaptiveConn) reportTransportErrorLocked(err error, callerDeadline time
 		return
 	}
 	if !c.observed {
-		c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "write: "+err.Error(), false, 0)
+		c.adaptive.record(c.keys, strategyID(c.candidates[c.index]), "write: "+err.Error(), c.failureOutcome(), 0)
 		c.observed = true
 		c.terminalFailure = true
 	}
@@ -283,7 +313,7 @@ func (c *adaptiveConn) expireProbeLocked() {
 	if !c.observed && c.reading && !c.replacing && !c.writing && c.initialWriteDone && c.applicationSentLocked(c.legacySent) && ReplayableClientHello(c.flight) && c.ctx.Err() == nil &&
 		(c.readDeadline.IsZero() || time.Now().Before(c.readDeadline)) &&
 		(c.writeDeadline.IsZero() || time.Now().Before(c.writeDeadline)) {
-		c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "initial probe budget exhausted", false, time.Since(c.started))
+		c.adaptive.record(c.keys, strategyID(c.candidates[c.index]), "initial probe budget exhausted", c.failureOutcome(), time.Since(c.started))
 	}
 	c.probeExpired = true
 	c.observed = true
@@ -334,7 +364,7 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 			if !c.observed && !aborted {
 				c.firstResponse = time.Now()
 				if c.tlsFlight && p[0] == 21 && c.applicationSentLocked(true) {
-					c.adaptive.observe(c.keys, strategyID(c.candidates[c.index]), "TLS alert", false, time.Since(c.started))
+					c.adaptive.record(c.keys, strategyID(c.candidates[c.index]), "TLS alert", c.failureOutcome(), time.Since(c.started))
 					c.terminalFailure = true
 				} else {
 					c.adaptive.record(c.keys, strategyID(c.candidates[c.index]), "server response; transfer unverified", outcomeHandshake, time.Since(c.started))
@@ -375,7 +405,10 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 			return n, nil
 		}
 		if c.sealed {
-			c.observeEarlyReadErrorLocked(err)
+			c.observeEarlyReadErrorLocked(err, false)
+			if c.writeBytes > 0 || c.writePending {
+				c.markInitialFallbackLocked(err, c.pendingRetryFailure)
+			}
 			if !errors.Is(err, io.EOF) && !c.terminalFailure && !c.probeExpired && !c.closed && c.ctx.Err() == nil && c.readBytes > 0 {
 				var timeout net.Error
 				if errors.As(err, &timeout) && timeout.Timeout() {
@@ -400,8 +433,11 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 		c.mu.Lock()
 		c.expireProbeLocked()
 		eligible := c.applicationSentLocked(c.legacySent) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !c.closed && !c.sealed && ReplayableClientHello(c.flight) && c.index+1 < c.attempts && c.index+1 < len(c.candidates) && time.Now().Before(c.deadline) && c.ctx.Err() == nil && (c.readDeadline.IsZero() || time.Now().Before(c.readDeadline))
-		c.observeEarlyReadErrorLocked(err)
+		c.observeEarlyReadErrorLocked(err, eligible)
 		if !eligible {
+			if c.writeBytes > 0 || c.writePending {
+				c.markInitialFallbackLocked(err, c.pendingRetryFailure)
+			}
 			c.sealed = true
 			c.flight = nil
 			c.releaseLocked()
@@ -469,7 +505,8 @@ func (c *adaptiveConn) Read(p []byte) (int, error) {
 		if dialErr != nil {
 			c.mu.Lock()
 			c.expireProbeLocked()
-			c.observeEarlyReadErrorLocked(dialErr)
+			c.observeEarlyReadErrorLocked(dialErr, false)
+			c.markInitialFallbackLocked(dialErr, c.pendingRetryFailure)
 			c.observed = true
 			c.sealed = true
 			c.flight = nil
@@ -514,6 +551,14 @@ func (c *adaptiveConn) Write(p []byte) (int, error) {
 	}
 	conn := c.conn
 	afterResponse := c.initialReadDone
+	var sendDeadline time.Time
+	if !c.initialWriteDone {
+		sendDeadline = c.deadline
+	} else if _, buffered := common.Cast[firstFlightDeadlineSetter](conn); buffered && !c.applicationSentLocked(c.legacySent) {
+		// Buffered acceptance can finish the outer Write before the engine's
+		// first send has completed or released its own deadline.
+		sendDeadline = c.deadline
+	}
 	c.writing = true
 	if !c.initialWriteDone {
 		if err := conn.SetWriteDeadline(c.effectiveWriteDeadlineLocked()); err != nil {
@@ -582,6 +627,9 @@ func (c *adaptiveConn) Write(p []byte) (int, error) {
 		}
 	}
 	if n != len(p) || err != nil {
+		if len(p) > 0 {
+			c.markInitialFallbackLocked(err, !sendDeadline.IsZero() && !time.Now().Before(sendDeadline))
+		}
 		c.sealed = true
 		c.flight = nil
 		c.releaseLocked()

@@ -55,6 +55,7 @@ func TestDesyncRejectsInvalidPrograms(t *testing.T) {
 		`{"profiles":[{"network":"udp","stages":[{"kind":"stunpad","increment":32,"tcp_md5":true}]}]}`,
 		`{"profiles":[{"network":"udp","stages":[{"kind":"stunpad","increment":32,"min":100,"max":50}]}]}`,
 		`{"auto_tune":false,"adaptive":{}}`, `{"adaptive":{"max_attempts":0}}`,
+		`{"auto_tune":false,"fallback":"backup"}`,
 		`{"adaptive":{"candidates":["zapret-1"]}}`,
 		`{"adaptive":{"candidates":["stun-padding"]}}`,
 	} {

@@ -662,5 +662,8 @@ func (h *Outbound) RejectFlow(metadata *adapter.InboundContext, packet []byte) b
 		return false
 	}
 	destination := learningIdentity(metadata.Destination, metadata)
+	if h.fallbackAdaptive("udp") != nil && h.udpAdaptive.usesFallback(destination, h.networkPartition()) {
+		return false
+	}
 	return h.udpAdaptive.quicDead(destinationKeys(destination, h.networkPartition()))
 }

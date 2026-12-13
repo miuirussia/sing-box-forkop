@@ -50,6 +50,7 @@ type Entry struct {
 	Hosts       []string         `json:"hosts,omitempty"`
 	Pinned      string           `json:"pinned,omitempty"`
 	RelearnNext int              `json:"relearn_next,omitempty"`
+	Fallback    bool             `json:"fallback,omitempty"`
 }
 type Snapshot struct {
 	EntryCount          int                               `json:"entry_count"`
@@ -181,7 +182,7 @@ func (a *Adaptive) Load() error {
 		if e.RelearnNext < 0 || e.RelearnNext >= len(a.catalog) {
 			e.RelearnNext = 0
 		}
-		if len(e.Strategies) == 0 && e.RelearnNext == 0 {
+		if len(e.Strategies) == 0 && e.RelearnNext == 0 && !e.Fallback {
 			continue
 		}
 		a.entries[key] = e
@@ -207,7 +208,11 @@ func (a *Adaptive) Stats() Snapshot {
 func (a *Adaptive) snapshotLocked() Snapshot {
 	s := a.snapshotMetadataLocked()
 	for k, e := range a.entries {
-		copyEntry := &Entry{Updated: e.Updated, Strategies: make(map[string]Score, len(e.Strategies)), Hosts: append([]string(nil), e.Hosts...), Pinned: e.Pinned, RelearnNext: e.RelearnNext}
+		copyEntry := &Entry{
+			Updated: e.Updated, Strategies: make(map[string]Score, len(e.Strategies)),
+			Hosts: append([]string(nil), e.Hosts...), Pinned: e.Pinned,
+			RelearnNext: e.RelearnNext, Fallback: e.Fallback,
+		}
 		for name, score := range e.Strategies {
 			copyEntry.Strategies[name] = cloneScore(score)
 		}
@@ -476,6 +481,8 @@ const (
 	outcomeHandshake
 	outcomeVerified
 	outcomeSuspected
+	outcomeRetryFailure
+	outcomeReducedFailure
 )
 
 func (a *Adaptive) observe(keys []string, id, reason string, success bool, latency time.Duration) {
@@ -499,6 +506,11 @@ func (a *Adaptive) recordProtocol(keys []string, id, reason string, outcome obse
 }
 
 func (a *Adaptive) recordUDP(keys []string, id, reason string, outcome observationOutcome, latency time.Duration, protocol string) {
+	retrying := outcome == outcomeRetryFailure
+	reduced := outcome == outcomeReducedFailure
+	if retrying || reduced {
+		outcome = outcomeFailure
+	}
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -530,6 +542,18 @@ func (a *Adaptive) recordUDP(keys []string, id, reason string, outcome observati
 		s.LastReason = reason
 		e.Strategies[id] = s
 		e.Updated = now
+		if key == keys[0] && a.options.Fallback != "" {
+			switch outcome {
+			case outcomeFailure:
+				// Initial dials and replayable reads switch only after their
+				// retries fail; another candidate may still work.
+				if !retrying && !strings.HasPrefix(reason, "connect:") && (!reduced || a.active[key] == 0) {
+					e.Fallback = true
+				}
+			case outcomeVerified:
+				e.Fallback = false
+			}
+		}
 		if len(e.Hosts) < 8 {
 			seen := false
 			for _, host := range e.Hosts {
@@ -616,20 +640,21 @@ func (a *Adaptive) scheduleFlushLocked() {
 type tcpDial func(context.Context, context.Context, M.Socksaddr, option.DesyncOptions) (net.Conn, error)
 
 func (a *Adaptive) DialContext(ctx context.Context, d M.Socksaddr, generation uint64, dial tcpDial) (net.Conn, error) {
-	return a.dialContext(ctx, d, d, generation, dial)
+	conn, err, _ := a.dialContext(ctx, d, d, generation, dial)
+	return conn, err
 }
 
 // identity is the logical route/sniff hostname; d remains the actual dial target
 // for every retry, so learning cannot change DNS, destination or socket routing.
-func (a *Adaptive) dialContext(ctx context.Context, d, identity M.Socksaddr, generation uint64, dial tcpDial) (net.Conn, error) {
+func (a *Adaptive) dialContext(ctx context.Context, d, identity M.Socksaddr, generation uint64, dial tcpDial) (net.Conn, error, bool) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, err, false
 	}
 	a.mu.Lock()
 	closed := a.closed
 	a.mu.Unlock()
 	if closed {
-		return nil, net.ErrClosed
+		return nil, net.ErrClosed, false
 	}
 	keys := destinationKeys(identity, generation)
 	if identity.IsDomain() && d.IsIP() {
@@ -663,7 +688,9 @@ func (a *Adaptive) dialContext(ctx context.Context, d, identity M.Socksaddr, gen
 		}
 		// A caller-aborted dial says nothing about the selected recipe. A
 		// transport's own timeout still counts while the caller has budget.
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, errors.ErrUnsupported) || (!callerDeadline.IsZero() && !time.Now().Before(callerDeadline)) {
+		aborted := ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed)
+		callerExpired := !callerDeadline.IsZero() && !time.Now().Before(callerDeadline)
+		if aborted || callerExpired || errors.Is(err, errors.ErrUnsupported) {
 			break
 		}
 		a.observe(keys, strategyID(candidates[index]), "connect: "+err.Error(), false, time.Since(start))
@@ -675,13 +702,13 @@ func (a *Adaptive) dialContext(ctx context.Context, d, identity M.Socksaddr, gen
 		if probe {
 			a.release(keys[0])
 		}
-		return nil, err
+		return nil, err, probe
 	}
 	connCtx, connCancel := context.WithCancel(ctx)
 	conn := &adaptiveConn{conn: c, ctx: connCtx, cancel: connCancel, adaptive: a, keys: keys, destination: d, dial: dial, candidates: candidates, index: index, attempts: attempts, deadline: deadline, started: time.Now(), probe: probe}
 	if err = conn.prepareFirstFlightLocked(); err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, err, probe
 	}
 	stop := context.AfterFunc(connCtx, func() { _ = conn.Close() })
 	conn.mu.Lock()
@@ -694,5 +721,5 @@ func (a *Adaptive) dialContext(ctx context.Context, d, identity M.Socksaddr, gen
 		})
 	}
 	conn.mu.Unlock()
-	return conn, nil
+	return conn, nil, probe
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -47,6 +48,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err = engine.Validate(options); err != nil {
 		return nil, err
 	}
+	if options.Fallback != "" && options.Fallback == tag {
+		return nil, fmt.Errorf("desync: fallback cannot reference itself")
+	}
 	socketControl, err := engine.SocketControl(options)
 	if err != nil {
 		return nil, err
@@ -71,6 +75,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 }
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage == adapter.StartStateStart && h.options.Fallback != "" {
+		if _, err := h.fallbackOutbound(); err != nil {
+			return err
+		}
+	}
 	if h.udpAdaptive != nil && stage == adapter.StartStateStart {
 		if store, ok := service.FromContext[adapter.CacheFile](h.ctx).(Store); ok {
 			h.udpAdaptive.store = store
@@ -115,32 +124,62 @@ func learningIdentity(destination M.Socksaddr, metadata *adapter.InboundContext)
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	network = N.NetworkName(network)
 	if network != N.NetworkTCP && network != N.NetworkUDP {
 		return nil, fmt.Errorf("desync: unsupported network %q", network)
 	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	identity := learningIdentity(destination, metadata)
+	remainingAddresses := hasRemainingResolvedAddresses(destination, metadata)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
+	generation := h.networkPartition()
+	adaptive := h.fallbackAdaptive(network)
+	if adaptive != nil && adaptive.usesFallback(identity, generation) {
+		fallback, err := h.fallbackOutbound()
+		if err != nil {
+			return nil, err
+		}
+		return fallback.DialContext(ctx, network, destination)
+	}
+	conn, err, probe := h.dialContext(ctx, network, destination, identity)
+	if adaptive == nil || remainingAddresses || !fallbackDialError(ctx, err) {
+		return conn, err
+	}
+	adaptive.markFallbackKeyForProbe(destinationKeys(identity, generation)[0], probe)
+	fallback, fallbackErr := h.fallbackOutbound()
+	if fallbackErr == nil {
+		conn, fallbackErr = fallback.DialContext(ctx, network, destination)
+	}
+	if fallbackErr != nil {
+		return nil, fmt.Errorf("desync: %w", errors.Join(err, fallbackErr))
+	}
+	return conn, nil
+}
+
+func (h *Outbound) dialContext(ctx context.Context, network string, destination, identity M.Socksaddr) (net.Conn, error, bool) {
 	if network == N.NetworkUDP {
 		if h.udpAdaptive == nil {
 			reportAttempt(ctx, h.options)
 		}
 		c, err := h.dialer.DialContext(ctx, network, destination)
 		if err != nil {
-			return nil, err
+			return nil, err, true
 		}
 		wrapped, err := engine.NewUDPConnWithCallbacks(ctx, c, h.options, h.udpCallbacks(ctx, udpAddress(c.RemoteAddr()), identity))
 		if err != nil {
 			c.Close()
 		}
-		return wrapped, err
+		return wrapped, err, true
 	}
 	if h.adaptive != nil {
 		return h.adaptive.dialContext(ctx, destination, identity, h.networkPartition(), h.dialTCP)
 	}
-	return h.dialTCP(ctx, ctx, destination, h.options)
+	conn, err := h.dialTCP(ctx, ctx, destination, h.options)
+	return conn, err, true
 }
 func (h *Outbound) dialTCP(ctx context.Context, lifetime context.Context, destination M.Socksaddr, opts option.DesyncOptions) (net.Conn, error) {
 	reportAttempt(lifetime, opts)
@@ -171,10 +210,39 @@ func (h *Outbound) dialTCP(ctx context.Context, lifetime context.Context, destin
 	return wrapped, err
 }
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ctx, metadata := adapter.ExtendContext(ctx)
 	identity := learningIdentity(destination, metadata)
+	remainingAddresses := hasRemainingResolvedAddresses(destination, metadata)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
+	generation := h.networkPartition()
+	adaptive := h.fallbackAdaptive(N.NetworkUDP)
+	if adaptive != nil && adaptive.usesFallback(identity, generation) {
+		fallback, err := h.fallbackOutbound()
+		if err != nil {
+			return nil, err
+		}
+		return fallback.ListenPacket(ctx, destination)
+	}
+	conn, err := h.listenPacket(ctx, destination, identity)
+	if adaptive == nil || remainingAddresses || !fallbackDialError(ctx, err) {
+		return conn, err
+	}
+	adaptive.markFallback(identity, generation)
+	fallback, fallbackErr := h.fallbackOutbound()
+	if fallbackErr == nil {
+		conn, fallbackErr = fallback.ListenPacket(ctx, destination)
+	}
+	if fallbackErr != nil {
+		return nil, fmt.Errorf("desync: %w", errors.Join(err, fallbackErr))
+	}
+	return conn, nil
+}
+
+func (h *Outbound) listenPacket(ctx context.Context, destination, identity M.Socksaddr) (net.PacketConn, error) {
 	if destination.IsDomain() {
 		resolver, ok := h.dialer.(dialer.ResolveDialer)
 		if !ok {
