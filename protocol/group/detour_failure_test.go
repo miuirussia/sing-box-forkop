@@ -5,16 +5,20 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	outboundAdapter "github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	httpOutbound "github.com/sagernet/sing-box/protocol/http"
@@ -98,6 +102,72 @@ func TestDetourFailureSwitchesURLTest(t *testing.T) {
 	}
 }
 
+type unreachableDetourTestOutbound struct{ *fallbackHealthTestOutbound }
+
+func (*unreachableDetourTestOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return nil, syscall.ENETUNREACH
+}
+
+func (*unreachableDetourTestOutbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, syscall.ENETUNREACH
+}
+
+func TestMixedFallbackFailurePreservesUnsupportedDetour(t *testing.T) {
+	for _, test := range []struct {
+		operation string
+		selectors int
+	}{
+		{"tcp", 0}, {"udp", 0}, {"packet", 0},
+		{"tcp", 1}, {"udp", 1}, {"packet", 1},
+		{"tcp", 2}, {"udp", 2}, {"packet", 2},
+	} {
+		t.Run(fmt.Sprintf("%s/selectors_%d", test.operation, test.selectors), func(t *testing.T) {
+			first := &unreachableDetourTestOutbound{newFallbackHealthTestOutbound("failed", true)}
+			second := &addressFamilyTestOutbound{newFallbackHealthTestOutbound("ipv4-only", true)}
+			observer := newDialTestURLTest(t, first, second)
+			manager := observer.outbound.(*testOutboundManager)
+			manager.outbounds[observer.Tag()] = observer
+			var candidates []fallbackCandidate
+			for _, leaf := range []adapter.Outbound{first, second} {
+				candidate := leaf
+				for depth := 0; depth < test.selectors; depth++ {
+					selector := &Selector{
+						Adapter: outboundAdapter.NewAdapter(C.TypeSelector, fmt.Sprintf("%s-%d", leaf.Tag(), depth), []string{N.NetworkTCP, N.NetworkUDP}, nil),
+						ctx:     t.Context(), outbounds: map[string]adapter.Outbound{candidate.Tag(): candidate}, interruptGroup: interrupt.NewGroup(),
+					}
+					selector.selected.Store(candidate)
+					candidate = selector
+				}
+				candidates = append(candidates, fallbackCandidate{tag: candidate.Tag(), outbound: candidate})
+			}
+			fallback := newTestFallback(candidates...)
+			fallback.Adapter = outboundAdapter.NewAdapter(C.TypeFallback, "carrier", []string{N.NetworkTCP, N.NetworkUDP}, nil)
+			defer fallback.Close()
+			manager.outbounds[fallback.Tag()] = fallback
+			healthy := observer.group.history.LoadURLTestHistory(second.Tag())
+			ctx, finish := dialer.ContextWithDetourFailure(t.Context())
+			transport := dialer.NewDetour(manager, fallback.Tag(), false)
+			destination := M.ParseSocksaddr("[2001:db8::1]:443")
+			var err error
+			if test.operation == "packet" {
+				_, err = transport.ListenPacket(ctx, destination)
+			} else {
+				_, err = transport.DialContext(ctx, test.operation, destination)
+			}
+			finish(err)
+			if !errors.Is(err, syscall.ENETUNREACH) || !errors.Is(err, C.ErrUnsupportedAddressFamily) {
+				t.Fatalf("fallback lost an attempt's error: %v", err)
+			}
+			if observer.group.history.LoadURLTestHistory(first.Tag()) != nil {
+				t.Error("the genuinely failed detour retained its probe")
+			}
+			if observer.group.history.LoadURLTestHistory(second.Tag()) != healthy {
+				t.Fatal("another member's failure invalidated the unsupported but healthy detour")
+			}
+		})
+	}
+}
+
 func TestDetourFailurePreservesNewSelection(t *testing.T) {
 	first := newFallbackHealthTestOutbound("first", true)
 	second := newFallbackHealthTestOutbound("second", true)
@@ -167,7 +237,7 @@ func TestDetourFailureAfterSuccessfulDial(t *testing.T) {
 }
 
 func TestDetourFailurePreservesHealthyHistory(t *testing.T) {
-	for _, name := range []string{"success", "caller_canceled", "unsupported_network", "new_measurement"} {
+	for _, name := range []string{"success", "caller_canceled", "unsupported_network", "unsupported_address_family", "new_measurement"} {
 		t.Run(name, func(t *testing.T) {
 			first := newFallbackHealthTestOutbound("first", true)
 			second := newFallbackHealthTestOutbound("second", true)
@@ -186,6 +256,8 @@ func TestDetourFailurePreservesHealthyHistory(t *testing.T) {
 						return ctx.Err()
 					case "unsupported_network":
 						return N.ErrUnknownNetwork
+					case "unsupported_address_family":
+						return C.ErrUnsupportedAddressFamily
 					case "new_measurement":
 						group.group.storeHistory(first.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
 						return errors.New("stale failure")

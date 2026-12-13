@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -852,6 +853,49 @@ func TestFallbackDialFailuresUseMihomoThreshold(t *testing.T) {
 	}
 }
 
+type unsupportedFamilyEarlyConn struct{ net.Conn }
+
+func (*unsupportedFamilyEarlyConn) NeedHandshake() bool { return true }
+
+func (*unsupportedFamilyEarlyConn) Write([]byte) (int, error) {
+	return 0, C.ErrUnsupportedAddressFamily
+}
+
+func TestFallbackPreservesEarlierFailuresWithUnsupportedBackup(t *testing.T) {
+	for _, operation := range []string{"dial", "early_write", "dial_then_early_write"} {
+		t.Run(operation, func(t *testing.T) {
+			var first adapter.Outbound = &dependencyProbeOutbound{
+				fallbackHealthTestOutbound: newFallbackHealthTestOutbound("first", true),
+				beforeTCP:                  func(context.Context) error { return syscall.ENETUNREACH },
+			}
+			if operation == "early_write" {
+				first = &fallbackBrokenWriteOutbound{Adapter: outboundAdapter.NewAdapter("test", "first", []string{N.NetworkTCP}, nil), early: true}
+			}
+			candidates := []fallbackCandidate{{tag: first.Tag(), outbound: first}}
+			if operation == "dial_then_early_write" {
+				early := &detourFailureTestOutbound{
+					Adapter:  outboundAdapter.NewAdapter("test", "early", []string{N.NetworkTCP}, nil),
+					detour:   newFallbackHealthTestOutbound("carrier", true),
+					wrapConn: func(conn net.Conn) net.Conn { return &unsupportedFamilyEarlyConn{conn} },
+				}
+				candidates = append(candidates, fallbackCandidate{tag: early.Tag(), outbound: early})
+			}
+			backup := &addressFamilyTestOutbound{newFallbackHealthTestOutbound("ipv4-only", true)}
+			candidates = append(candidates, fallbackCandidate{tag: backup.Tag(), outbound: backup})
+			fallback := newTestFallback(candidates...)
+			defer fallback.Close()
+			conn, err := fallback.DialContext(t.Context(), N.NetworkTCP, M.ParseSocksaddr("[2001:db8::1]:443"))
+			if conn != nil {
+				defer conn.Close()
+				_, err = conn.Write([]byte("request"))
+			}
+			if !errors.Is(err, C.ErrUnsupportedAddressFamily) || !countableDialFailure(fallback, err) {
+				t.Fatalf("an unsupported backup hid a real failure: %v", err)
+			}
+		})
+	}
+}
+
 func TestFallbackAttemptTimeoutLeavesContextForNextOutbound(t *testing.T) {
 	blocked := &fallbackBlockingOutbound{
 		Adapter: outboundAdapter.NewAdapter("test", "blocked", []string{"tcp", "udp"}, nil),
@@ -1134,7 +1178,7 @@ type fallbackBrokenWriteConn struct {
 
 func (c *fallbackBrokenWriteConn) Write([]byte) (int, error) { return 0, c.err }
 
-func TestFallbackReportsWhyTheLastHandshakeFailed(t *testing.T) {
+func TestFallbackReportsWhyEveryHandshakeFailed(t *testing.T) {
 	early := &fallbackBrokenWriteOutbound{Adapter: outboundAdapter.NewAdapter("test", "early", []string{"tcp"}, nil), early: true}
 	plain := &fallbackBrokenWriteOutbound{Adapter: outboundAdapter.NewAdapter("test", "plain", []string{"tcp"}, nil)}
 	fallback := newTestFallback(
@@ -1146,7 +1190,7 @@ func TestFallbackReportsWhyTheLastHandshakeFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err = conn.Write([]byte("request")); err == nil || err.Error() != "plain broken" {
+	if _, err = conn.Write([]byte("request")); err == nil || !strings.Contains(err.Error(), "plain broken") || !strings.Contains(err.Error(), "early broken") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }

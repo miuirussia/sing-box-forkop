@@ -715,7 +715,7 @@ func (s *Fallback) DialContext(ctx context.Context, network string, destination 
 // connection that still has to complete its handshake comes with its attempt
 // running, any other with its attempt kept.
 func (s *Fallback) dialCandidates(ctx context.Context, network string, destination M.Socksaddr, candidates []fallbackCandidate, path *atomic.Pointer[fallbackCandidate]) (net.Conn, fallbackCandidate, []fallbackCandidate, *fallbackAttempt, error) {
-	var lastError error
+	var failures []error
 	for index, candidate := range candidates {
 		s.access.RLock()
 		active := s.candidateActiveLocked(candidate)
@@ -729,6 +729,7 @@ func (s *Fallback) dialCandidates(ctx context.Context, network string, destinati
 		attempt := s.newAttempt(ctx, len(candidates)-index)
 		conn, err := dialGroupMember(attempt.ctx, candidate.outbound, network, destination)
 		if err == nil {
+			attempt.previousErrors = failures
 			if !N.NeedHandshakeForWrite(conn) {
 				attempt.keep()
 				s.recordDialSuccess(candidate)
@@ -736,17 +737,17 @@ func (s *Fallback) dialCandidates(ctx context.Context, network string, destinati
 			return conn, candidate, candidates[index+1:], attempt, nil
 		}
 		err = attempt.fail(err)
-		lastError = err
+		failures = append(failures, &memberDialError{candidate.outbound, err})
 		if ctx.Err() != nil {
 			return nil, fallbackCandidate{}, nil, nil, ctx.Err()
 		}
 		s.logger.InfoContext(ctx, "fallback outbound ", candidate.tag, " failed: ", err)
 		s.recordDialFailure(candidate, err)
 	}
-	if lastError == nil {
-		lastError = E.New("no available fallback outbounds")
+	if len(failures) == 0 {
+		failures = append(failures, E.New("no available fallback outbounds"))
 	}
-	return nil, fallbackCandidate{}, nil, nil, lastError
+	return nil, fallbackCandidate{}, nil, nil, E.Errors(failures...)
 }
 
 // fallbackAttempt is the context one member is dialed with. It ends when the
@@ -754,12 +755,13 @@ func (s *Fallback) dialCandidates(ctx context.Context, network string, destinati
 // transports such as gRPC and HTTP/2 hold their stream on the context they were
 // dialed with for as long as the connection is open.
 type fallbackAttempt struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	timer    *time.Timer
-	unlink   func() bool
-	timeout  time.Duration
-	timedOut atomic.Bool
+	ctx            context.Context
+	cancel         context.CancelFunc
+	timer          *time.Timer
+	unlink         func() bool
+	timeout        time.Duration
+	timedOut       atomic.Bool
+	previousErrors []error
 }
 
 func (s *Fallback) newAttempt(ctx context.Context, candidateCount int) *fallbackAttempt {
@@ -803,7 +805,7 @@ func (a *fallbackAttempt) fail(err error) error {
 
 func (s *Fallback) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	s.touch()
-	var lastError error
+	var failures []error
 	s.access.RLock()
 	candidates := s.candidatesForNetworkLocked(N.NetworkUDP)
 	generation := s.switchGeneration[1]
@@ -828,17 +830,17 @@ func (s *Fallback) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 			return result, nil
 		}
 		err = attempt.fail(err)
-		lastError = err
+		failures = append(failures, &memberDialError{candidate.outbound, err})
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		s.logger.InfoContext(ctx, "fallback outbound ", candidate.tag, " failed: ", err)
 		s.recordDialFailure(candidate, err)
 	}
-	if lastError == nil {
-		lastError = E.New("no available fallback outbounds")
+	if len(failures) == 0 {
+		failures = append(failures, E.New("no available fallback outbounds"))
 	}
-	return nil, lastError
+	return nil, E.Errors(failures...)
 }
 
 func networkIndex(network string) int {
@@ -1244,6 +1246,7 @@ func (c *fallbackEarlyConn) Write(buffer []byte) (int, error) {
 	if !c.pending {
 		return transport.Write(buffer)
 	}
+	failures := c.attempt.previousErrors
 	for {
 		n, err := transport.Write(buffer)
 		if err == nil {
@@ -1254,16 +1257,17 @@ func (c *fallbackEarlyConn) Write(buffer []byte) (int, error) {
 			return n, nil
 		}
 		err = c.attempt.fail(err)
+		failures = append(failures, &memberDialError{c.candidate.outbound, err})
 		_ = transport.Close()
 		c.fallback.recordDialFailure(c.candidate, err)
 		if n > 0 || c.ctx.Err() != nil || len(c.remaining) == 0 {
 			c.pending = false
-			return n, err
+			return n, E.Errors(failures...)
 		}
 		conn, candidate, remaining, attempt, dialErr := c.fallback.dialCandidates(c.ctx, c.network, c.destination, c.remaining, c.path)
 		if dialErr != nil {
 			c.pending = false
-			return 0, dialErr
+			return 0, E.Errors(append(failures, dialErr)...)
 		}
 		c.fallback.access.RLock()
 		active := c.fallback.candidateActiveLocked(candidate)
@@ -1287,6 +1291,7 @@ func (c *fallbackEarlyConn) Write(buffer []byte) (int, error) {
 		c.candidate = candidate
 		c.remaining = remaining
 		c.attempt = attempt
+		failures = append(failures, attempt.previousErrors...)
 	}
 }
 

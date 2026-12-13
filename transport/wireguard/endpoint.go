@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/common/dialer"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/service/powerreport"
 	"github.com/sagernet/sing-box/transport/phobos"
@@ -443,9 +444,21 @@ func (e *Endpoint) registerPause() {
 	}
 }
 
-func (e *Endpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func (e *Endpoint) checkDestination(destination M.Socksaddr) error {
 	if !destination.Addr.IsValid() {
-		return nil, E.Cause(os.ErrInvalid, "invalid non-IP destination")
+		return E.Cause(os.ErrInvalid, "invalid non-IP destination")
+	}
+	for _, prefix := range e.options.Address {
+		if prefix.Addr().Is4() == destination.Addr.Is4() {
+			return nil
+		}
+	}
+	return E.Cause(C.ErrUnsupportedAddressFamily, "no local address for ", destination.Addr)
+}
+
+func (e *Endpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if err := e.checkDestination(destination); err != nil {
+		return nil, err
 	}
 	if e.UsesKernel() {
 		return e.kernelDevice.DialContext(ctx, network, destination)
@@ -457,8 +470,8 @@ func (e *Endpoint) DialContext(ctx context.Context, network string, destination 
 }
 
 func (e *Endpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	if !destination.Addr.IsValid() {
-		return nil, E.Cause(os.ErrInvalid, "invalid non-IP destination")
+	if err := e.checkDestination(destination); err != nil {
+		return nil, err
 	}
 	if e.UsesKernel() {
 		return e.kernelDevice.ListenPacket(ctx, destination)

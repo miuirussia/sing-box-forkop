@@ -37,6 +37,7 @@ func (s *URLTest) DetourFailureHandler(member adapter.Outbound, network string) 
 	epoch := g.probeEpochs[detourPath{tag, probeNetwork}]
 	g.access.RUnlock()
 	return func(err error) {
+		err = dialFailureForMember(member, err)
 		if !countableDialFailure(member, err) || g.ctx.Err() != nil {
 			return
 		}
@@ -86,6 +87,7 @@ func (s *Selector) DetourFailureHandler(member adapter.Outbound, network string)
 	tag := member.Tag()
 	history := s.history.LoadURLTestHistory(tag)
 	return func(err error) {
+		err = dialFailureForMember(member, err)
 		if countableDialFailure(member, err) {
 			s.access.RLock()
 			defer s.access.RUnlock()
@@ -122,10 +124,11 @@ func (s *Fallback) DetourFailureHandler(member adapter.Outbound, network string)
 	}
 	return func(err error) {
 		for i := range results {
-			if !countableDialFailure(results[i].exit, err) {
+			memberErr := dialFailureForMember(results[i].exit, err)
+			if !countableDialFailure(results[i].exit, memberErr) {
 				return
 			}
-			results[i].err = err
+			results[i].err = memberErr
 		}
 		s.applyCheckResults(s.ctx, results, make(map[string]uint16), true)
 	}

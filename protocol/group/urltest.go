@@ -322,7 +322,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 // memberError names the member that failed: the caller logs the error with the outbound it
 // dialed, which is the group or a selector above it.
 func memberError(member adapter.Outbound, err error) error {
-	return E.Cause(err, "outbound/", member.Type(), "[", member.Tag(), "]")
+	return &memberDialError{member, E.Cause(err, "outbound/", member.Type(), "[", member.Tag(), "]")}
 }
 
 func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -380,7 +380,10 @@ func openURLTestConnection[T io.Closer](ctx context.Context, urlTest *URLTest, n
 		dialStarted := time.Now()
 		conn, err := open(dialContext, selection.outbound)
 		dialDuration := time.Since(dialStarted)
-		failedProbes := append(dialHistory.failedProbes, fallbackProbes...)
+		failedProbes := dialHistory.failedProbes
+		if countableDialFailure(selection.outbound, err) {
+			failedProbes = append(failedProbes, fallbackProbes...)
+		}
 		dialHistory.failedProbes = nil
 		// Apply the dial result while the selection is still protected by the
 		// read lock.
@@ -501,7 +504,7 @@ func openGroupMember[T io.Closer](ctx context.Context, network string, member ad
 	probes := history.snapshotProbes(member.Tag(), singleProbe[:0])
 	// A concrete member's detours use their own history.
 	conn, err := open(withoutUDPDialHistory(ctx))
-	if err != nil {
+	if err != nil && countableDialFailure(member, err) {
 		history.failedProbes = append(history.failedProbes, probes...)
 	}
 	return conn, err

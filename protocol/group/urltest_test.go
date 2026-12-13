@@ -688,6 +688,56 @@ func TestURLTestUDPFailureWhenNestedGroupCannotSelect(t *testing.T) {
 	}
 }
 
+func TestURLTestRetainsParentFailureAfterFallbackAttemptTimeout(t *testing.T) {
+	for _, operation := range []string{"udp", "packet"} {
+		t.Run(operation, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				leaf := &udpProbeTestOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("leaf", true)}
+				inner := newDialTestURLTest(t, leaf)
+				enableTestUDPProbe(t, inner.group)
+				innerProbe := &adapter.URLTestHistory{Time: time.Now(), Delay: 10}
+				inner.group.udpHistory.StoreURLTestHistory(leaf.Tag(), innerProbe)
+				inner.group.performUpdateCheck()
+				fallback := newTestFallback(fallbackCandidate{tag: inner.Tag(), outbound: inner})
+				fallback.Adapter = outboundAdapter.NewAdapter(C.TypeFallback, "carrier", []string{N.NetworkTCP, N.NetworkUDP}, nil)
+				fallback.attemptTimeout = 10 * time.Millisecond
+				defer fallback.Close()
+				alternate := &udpProbeTestOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("alternate", true)}
+				parent := newDialTestURLTest(t, alternate, fallback)
+				enableTestUDPProbe(t, parent.group)
+				for _, tag := range []string{leaf.Tag(), fallback.Tag()} {
+					parent.group.udpHistory.StoreURLTestHistory(tag, &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
+				}
+				parent.group.udpHistory.StoreURLTestHistory(alternate.Tag(), &adapter.URLTestHistory{Time: time.Now(), Delay: 100})
+				parent.group.performUpdateCheck()
+				leaf.beforeUDP = func(ctx context.Context, _ M.Socksaddr) error {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				destination := M.ParseSocksaddr("192.0.2.1:51820")
+				var err error
+				if operation == "packet" {
+					_, err = parent.ListenPacket(t.Context(), destination)
+				} else {
+					_, err = parent.DialContext(t.Context(), N.NetworkUDP, destination)
+				}
+				if err == nil || !strings.Contains(err.Error(), "attempt timed out") {
+					t.Fatalf("fallback did not time out its attempt: %v", err)
+				}
+				if parent.group.udpHistory.LoadURLTestHistory(leaf.Tag()) != nil {
+					t.Error("the parent retained the timed-out exit's probe")
+				}
+				if inner.group.udpHistory.LoadURLTestHistory(leaf.Tag()) != innerProbe {
+					t.Error("an enclosing attempt's cancellation erased the inner group's probe")
+				}
+				if parent.Selected(N.NetworkUDP) != alternate {
+					t.Fatal("the parent did not select its tested alternative")
+				}
+			})
+		})
+	}
+}
+
 func TestURLTestUDPProbeMeasuresFallbackPath(t *testing.T) {
 	first := &udpProbeTestOutbound{
 		fallbackHealthTestOutbound: newFallbackHealthTestOutbound("first", true),
@@ -718,17 +768,22 @@ func TestURLTestUDPProbeMeasuresFallbackPath(t *testing.T) {
 func TestURLTestUDPFailureInvalidatesFallbackExits(t *testing.T) {
 	destination := M.ParseSocksaddr("192.0.2.1:51820")
 	for _, test := range []struct {
-		name         string
-		backupProbed bool
-		backupWorks  bool
-		nested       bool
-		refreshPath  bool
+		name              string
+		backupProbed      bool
+		backupWorks       bool
+		nested            bool
+		refreshPath       bool
+		unsupportedBackup bool
+		dialUDP           bool
 	}{
 		{name: "unprobed backup fails"},
 		{name: "probed backup fails", backupProbed: true},
 		{name: "backup succeeds", backupProbed: true, backupWorks: true},
 		{name: "nested URLTest fails", nested: true},
 		{name: "newer fallback probe survives", backupProbed: true, refreshPath: true},
+		{name: "unsupported backup preserves earlier failure", backupProbed: true, unsupportedBackup: true},
+		{name: "nested unsupported backup preserves earlier failure", backupProbed: true, unsupportedBackup: true, nested: true},
+		{name: "unsupported UDP dial backup preserves earlier failure", backupProbed: true, unsupportedBackup: true, dialUDP: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			first := &udpProbeTestOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("first", true)}
@@ -769,23 +824,36 @@ func TestURLTestUDPFailureInvalidatesFallbackExits(t *testing.T) {
 			}
 
 			freshProbe := &adapter.URLTestHistory{Time: time.Now(), Delay: 15}
+			firstError := errors.New("first exit failed")
 			first.beforeUDP = func(context.Context, M.Socksaddr) error {
 				if test.refreshPath {
 					group.udpHistory.StoreURLTestHistory(fallback.Tag(), freshProbe)
 				}
-				return errors.New("first exit failed")
+				return firstError
 			}
 			var dialErr error
 			if !test.backupWorks {
 				dialErr = errors.New("last exit failed")
 			}
+			if test.unsupportedBackup {
+				dialErr = C.ErrUnsupportedAddressFamily
+			}
 			second.beforeUDP = func(context.Context, M.Socksaddr) error { return dialErr }
-			conn, err := outbound.ListenPacket(t.Context(), destination)
+			var conn io.Closer
+			var err error
+			if test.dialUDP {
+				conn, err = outbound.DialContext(t.Context(), N.NetworkUDP, destination)
+			} else {
+				conn, err = outbound.ListenPacket(t.Context(), destination)
+			}
 			if conn != nil {
 				defer conn.Close()
 			}
 			if !errors.Is(err, dialErr) {
 				t.Fatalf("UDP listen returned %v, want %v", err, dialErr)
+			}
+			if test.unsupportedBackup && !errors.Is(err, firstError) {
+				t.Fatal("an unsupported backup hid the earlier network failure")
 			}
 			if test.backupWorks {
 				if history := group.udpHistory.LoadURLTestHistory(fallback.Tag()); history != fallbackProbe {
@@ -800,6 +868,12 @@ func TestURLTestUDPFailureInvalidatesFallbackExits(t *testing.T) {
 				return
 			}
 			for _, exit := range []*udpProbeTestOutbound{first, second} {
+				if test.unsupportedBackup && exit == second {
+					if group.udpHistory.LoadURLTestHistory(second.Tag()) != secondProbe {
+						t.Error("an unsupported request erased the backup's healthy probe")
+					}
+					continue
+				}
 				if history := group.udpHistory.LoadURLTestHistory(exit.Tag()); history != nil {
 					t.Errorf("failed exit %q kept its UDP probe %v", exit.Tag(), history)
 				}

@@ -322,7 +322,7 @@ func openSelectorConnection[T io.Closer](ctx context.Context, s *Selector, netwo
 	}
 	conn, err := open(selected)
 	if err != nil {
-		return zero, err
+		return zero, &memberDialError{selected, err}
 	}
 	isExternal := interrupt.IsExternalConnectionFromContext(ctx)
 	s.access.RLock()
