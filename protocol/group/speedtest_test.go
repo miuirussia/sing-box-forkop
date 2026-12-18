@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -72,6 +73,205 @@ func downloadMember(tag, address string, delay time.Duration) *speedTestOutbound
 	}
 }
 
+type controlledSpeedTestOutbound struct {
+	*speedTestOutbound
+	started chan<- *controlledSpeedTestOutbound
+	release chan bool
+	active  *atomic.Int32
+	peak    *atomic.Int32
+}
+
+func (o *controlledSpeedTestOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	active := o.active.Add(1)
+	defer o.active.Add(-1)
+	for peak := o.peak.Load(); active > peak; peak = o.peak.Load() {
+		if o.peak.CompareAndSwap(peak, active) {
+			break
+		}
+	}
+	select {
+	case o.started <- o:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case success := <-o.release:
+		if !success {
+			return nil, errors.New("test download failed")
+		}
+		return o.speedTestOutbound.DialContext(ctx, network, destination)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestSpeedTestParallelDownloads(t *testing.T) {
+	for _, concurrency := range []int{0, 1, 2, 64} {
+		t.Run(strconv.Itoa(concurrency), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, strings.Repeat("x", 32768))
+			}))
+			t.Cleanup(server.Close)
+			started := make(chan *controlledSpeedTestOutbound, 5)
+			var active, peak atomic.Int32
+			members := make([]adapter.Outbound, 5)
+			for i := range members {
+				members[i] = &controlledSpeedTestOutbound{
+					speedTestOutbound: downloadMember(strconv.Itoa(i), strings.TrimPrefix(server.URL, "http://"), 0),
+					started:           started, release: make(chan bool, 1), active: &active, peak: &peak,
+				}
+			}
+			s := newSpeedTestForTest(t, option.SpeedTestOutboundOptions{URL: server.URL, Concurrency: concurrency, MaxBytes: 32768}, members...)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			finished := make(chan error, 1)
+			go func() { _, err := s.Run(ctx); finished <- err }()
+			receive := func() *controlledSpeedTestOutbound {
+				t.Helper()
+				select {
+				case member := <-started:
+					return member
+				case <-ctx.Done():
+					t.Fatal("expected concurrent download did not start")
+					return nil
+				}
+			}
+			limit := min(max(1, concurrency), len(members))
+			inflight := make([]*controlledSpeedTestOutbound, limit)
+			for i := range inflight {
+				inflight[i] = receive()
+			}
+			if !s.Status().Running || len(s.Status().Results) != 0 {
+				t.Fatal("blocked round has invalid status")
+			}
+			inflight[0].release <- true
+			if limit < len(members) {
+				next := receive()
+				if len(s.Status().Results) != 1 || !s.Status().Running || s.Selected(N.NetworkTCP) != inflight[0] {
+					t.Fatal("first completed download was not published during the round")
+				}
+				next.release <- false
+			}
+			for _, member := range inflight[1:] {
+				member.release <- true
+			}
+			for i := limit + 1; i < len(members); i++ {
+				receive().release <- true
+			}
+			select {
+			case err := <-finished:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("parallel round did not finish")
+			}
+			if peak.Load() != int32(limit) || active.Load() != 0 || s.Status().Running {
+				t.Fatalf("concurrency limit %d: peak=%d active=%d running=%v", limit, peak.Load(), active.Load(), s.Status().Running)
+			}
+			if len(s.Status().Results) != len(members) || s.Selected(N.NetworkTCP) == nil {
+				t.Fatal("one failed download prevented other members from being measured")
+			}
+		})
+	}
+}
+
+func TestSpeedTestParallelCancellation(t *testing.T) {
+	members := make([]adapter.Outbound, 4)
+	for i := range members {
+		members[i] = &blockingURLTestOutbound{Adapter: outboundAdapter.NewAdapter("test", strconv.Itoa(i), []string{N.NetworkTCP}, nil), started: make(chan struct{})}
+	}
+	s := newSpeedTestForTest(t, option.SpeedTestOutboundOptions{Concurrency: 2}, members...)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { _, err := s.Run(ctx); finished <- err }()
+	for _, member := range members[:2] {
+		select {
+		case <-member.(*blockingURLTestOutbound).started:
+		case <-time.After(time.Second):
+			t.Fatal("parallel download did not start")
+		}
+	}
+	other := newSpeedTestForTest(t, option.SpeedTestOutboundOptions{Concurrency: 2}, newTestOutbound("other"))
+	if _, err := other.Run(t.Context()); !errors.Is(err, ErrSpeedTestBusy) {
+		t.Fatalf("parallel rounds bypassed global exclusion: %v", err)
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled round: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("parallel cancellation did not stop all downloads")
+	}
+	for _, member := range members[2:] {
+		select {
+		case <-member.(*blockingURLTestOutbound).started:
+			t.Fatal("started a queued download after cancellation")
+		default:
+		}
+	}
+	if s.Status().Running || len(s.Status().Results) != 0 {
+		t.Fatal("cancelled downloads were published")
+	}
+	if _, err := other.Run(t.Context()); err != nil {
+		t.Fatalf("cancelled round did not release its global slot: %v", err)
+	}
+}
+
+func TestSpeedTestParallelDiscardsInvalidatedRound(t *testing.T) {
+	for _, change := range []string{"interface", "provider"} {
+		t.Run(change, func(t *testing.T) {
+			started := make(chan *controlledSpeedTestOutbound, 4)
+			var active, peak atomic.Int32
+			members := make([]adapter.Outbound, 4)
+			for i := range members {
+				members[i] = &controlledSpeedTestOutbound{
+					speedTestOutbound: downloadMember(strconv.Itoa(i), "", 0),
+					started:           started, release: make(chan bool, 1), active: &active, peak: &peak,
+				}
+			}
+			s := newSpeedTestForTest(t, option.SpeedTestOutboundOptions{Concurrency: 2}, members...)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			finished := make(chan error, 1)
+			go func() { _, err := s.Run(ctx); finished <- err }()
+			var first *controlledSpeedTestOutbound
+			for range 2 {
+				select {
+				case first = <-started:
+				case <-ctx.Done():
+					t.Fatal("parallel download did not start")
+				}
+			}
+			if change == "interface" {
+				s.InterfaceUpdated(ctx)
+			} else {
+				s.selector.access.Lock()
+				for _, member := range members {
+					s.selector.outbounds[member.Tag()] = newTestOutbound(member.Tag())
+				}
+				s.selector.access.Unlock()
+				s.membersUpdated()
+			}
+			first.release <- false
+			select {
+			case err := <-finished:
+				if err != nil {
+					t.Fatalf("invalidated round: %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("invalidated round did not cancel its remaining downloads")
+			}
+			if active.Load() != 0 || s.Status().Running || len(s.Status().Results) != 0 || s.Selected(N.NetworkTCP) != nil {
+				t.Fatal("invalidated round retained a download or stale result")
+			}
+		})
+	}
+}
+
 func TestSpeedTestDownloadAndSelection(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -86,7 +286,7 @@ func TestSpeedTestDownloadAndSelection(t *testing.T) {
 	address := strings.TrimPrefix(server.URL, "http://")
 	slow := downloadMember("slow", address, 60*time.Millisecond)
 	fast := downloadMember("fast", address, time.Millisecond)
-	speedtest := newSpeedTestForTest(t, option.SpeedTestOutboundOptions{URL: server.URL, MaxBytes: 32768}, slow, fast)
+	speedtest := newSpeedTestForTest(t, option.SpeedTestOutboundOptions{URL: server.URL, MaxBytes: 32768, Concurrency: 2}, slow, fast)
 	if speedtest.Selected(N.NetworkTCP) != nil {
 		t.Fatal("published an unmeasured exit")
 	}
@@ -212,6 +412,7 @@ func TestSpeedTestDiscardsReplacedMembers(t *testing.T) {
 func TestSpeedTestValidatesLimits(t *testing.T) {
 	for _, options := range []option.SpeedTestOutboundOptions{
 		{URL: "ftp://example.com/file"}, {URL: "https://user:pass@example.com/file"}, {MaxBytes: 16383}, {MaxBytes: 4194305},
+		{Concurrency: -1}, {Concurrency: 65},
 		{Timeout: badoption.Duration(61 * time.Second)}, {Interval: badoption.Duration(29 * time.Second)},
 		{Interval: badoption.Duration(time.Hour), IdleTimeout: badoption.Duration(time.Minute)},
 	} {

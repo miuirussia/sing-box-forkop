@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/interrupt"
@@ -28,8 +30,9 @@ import (
 const DefaultSpeedTestURL = "https://speed.cloudflare.com/__down?bytes=4194304"
 
 var ErrSpeedTestBusy = errors.New("a speed test is already running")
+var errSpeedTestMembersChanged = errors.New("speedtest members changed")
 
-// One download at a time across groups avoids measuring contention caused by our own tests.
+// Only one group runs at a time; each group controls its own download concurrency.
 var speedTestSlot = make(chan struct{}, 1)
 
 func RegisterSpeedTest(registry *outbound.Registry) {
@@ -79,6 +82,7 @@ type SpeedTest struct {
 	timeout     time.Duration
 	idleTimeout time.Duration
 	maxBytes    int64
+	concurrency int
 	tolerance   float64
 	udpProbe    *urltest.UDPProbe
 	access      sync.Mutex
@@ -137,6 +141,9 @@ func NewSpeedTest(
 	if maxBytes < 16384 || maxBytes > 4194304 {
 		return nil, errors.New("speedtest max_bytes must be between 16384 and 4194304")
 	}
+	if options.Concurrency < 0 || options.Concurrency > 64 {
+		return nil, errors.New("speedtest concurrency must be between 1 and 64")
+	}
 	tolerance := uint8(20)
 	if options.TolerancePercent != nil {
 		tolerance = *options.TolerancePercent
@@ -166,10 +173,11 @@ func NewSpeedTest(
 		Adapter: selector.Adapter, selector: selector, udp: udp, ctx: probeCtx, cancel: cancel,
 		done: make(chan struct{}), changed: make(chan struct{}), wake: make(chan struct{}, 1), link: link,
 		interval: interval, timeout: timeout, idleTimeout: idle, maxBytes: maxBytes,
-		tolerance:  float64(tolerance),
-		results:    make(map[string]speedTestSample),
-		failures:   make(map[detourPath]dialFailures),
-		lastActive: time.Now(),
+		concurrency: max(1, options.Concurrency),
+		tolerance:   float64(tolerance),
+		results:     make(map[string]speedTestSample),
+		failures:    make(map[detourPath]dialFailures),
+		lastActive:  time.Now(),
 	}
 	if options.UDPProbe != nil {
 		s.udpProbe, err = urltest.NewUDPProbe(options.UDPProbe.Build(), options.UDPProbe.Domain)
@@ -412,39 +420,25 @@ func (s *SpeedTest) check(ctx context.Context, manual bool) error {
 		s.lastActive = time.Now()
 	}
 	s.access.Unlock()
+	checks, checkCtx := errgroup.WithContext(ctx)
+	checks.SetLimit(s.concurrency)
 	for _, member := range members {
-		if err := ctx.Err(); err != nil {
-			return err
+		if checkCtx.Err() != nil {
+			break
 		}
-		path := RealTag(member, N.NetworkTCP)
-		result := s.measure(ctx, member)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		s.access.Lock()
-		if generation != s.generation {
-			s.access.Unlock()
-			return nil
-		}
-		old := s.results[member.Tag()]
-		samples := []float64{}
-		if old.outbound == member && old.path == path && result.Error == "" {
-			samples = append(samples, old.samples...)
-		}
-		if result.Error == "" {
-			samples = append(samples, result.BytesPerSecond)
-		}
-		if len(samples) > 3 {
-			samples = samples[len(samples)-3:]
-		}
-		s.results[member.Tag()] = speedTestSample{SpeedTestResult: result, outbound: member, path: path, samples: samples}
-		// Publish a first usable exit during startup, but compare winners only when
-		// all members have had the same opportunity to complete a measurement.
-		initial := s.selector.selected.Load() == nil
-		s.access.Unlock()
-		if initial && result.Error == "" {
-			s.choose(false)
-		}
+		checks.Go(func() error { return s.checkMember(checkCtx, member, generation) })
+	}
+	if err := checks.Wait(); err != nil && !errors.Is(err, errSpeedTestMembersChanged) {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.access.Lock()
+	stale := generation != s.generation
+	s.access.Unlock()
+	if stale {
+		return nil
 	}
 	s.choose(true)
 	s.access.Lock()
@@ -452,6 +446,42 @@ func (s *SpeedTest) check(ctx context.Context, manual bool) error {
 	close(s.changed)
 	s.changed = make(chan struct{})
 	s.access.Unlock()
+	return nil
+}
+
+func (s *SpeedTest) checkMember(ctx context.Context, member adapter.Outbound, generation uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	path := RealTag(member, N.NetworkTCP)
+	result := s.measure(ctx, member)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	s.access.Lock()
+	if generation != s.generation {
+		s.access.Unlock()
+		return errSpeedTestMembersChanged
+	}
+	old := s.results[member.Tag()]
+	samples := []float64{}
+	if old.outbound == member && old.path == path && result.Error == "" {
+		samples = append(samples, old.samples...)
+	}
+	if result.Error == "" {
+		samples = append(samples, result.BytesPerSecond)
+	}
+	if len(samples) > 3 {
+		samples = samples[len(samples)-3:]
+	}
+	s.results[member.Tag()] = speedTestSample{SpeedTestResult: result, outbound: member, path: path, samples: samples}
+	// Publish a first usable exit during startup, but compare winners only when
+	// all members have had the same opportunity to complete a measurement.
+	initial := s.selector.selected.Load() == nil
+	s.access.Unlock()
+	if initial && result.Error == "" {
+		s.choose(false)
+	}
 	return nil
 }
 
