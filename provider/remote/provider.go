@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"runtime"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/ntp"
 	"github.com/sagernet/sing/service"
+	"golang.org/x/net/http/httpguts"
 )
 
 func RegisterProvider(registry *provider.Registry) {
@@ -78,6 +80,10 @@ func NewProviderRemote(ctx context.Context, router adapter.Router, logFactory lo
 	if err != nil {
 		return nil, err
 	}
+	parsedURL, err := url.Parse(resolvedURL)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Hostname() == "" {
+		return nil, E.New("invalid provider URL: expected an HTTP(S) URL with a host")
+	}
 	// A missing update_interval disables scheduled updates: the provider is fetched until it first has
 	// content, and when updated through the Clash API.
 	updateInterval := time.Duration(options.UpdateInterval)
@@ -92,6 +98,17 @@ func NewProviderRemote(ctx context.Context, router adapter.Router, logFactory lo
 		userAgent = "sing-box " + C.Version
 	} else {
 		userAgent = options.UserAgent
+	}
+	headers := options.Headers.Build()
+	for name, values := range providerHTTPHeaders(userAgent, headers) {
+		if !httpguts.ValidHeaderFieldName(name) {
+			return nil, E.New("invalid provider HTTP header name")
+		}
+		for _, value := range values {
+			if !httpguts.ValidHeaderFieldValue(value) {
+				return nil, E.New("invalid provider HTTP header value")
+			}
+		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	outbound := service.FromContext[adapter.OutboundManager](ctx)
@@ -110,7 +127,7 @@ func NewProviderRemote(ctx context.Context, router adapter.Router, logFactory lo
 		encryptedURL:   encryptedURL,
 		userAgent:      userAgent,
 		downloadDetour: options.DownloadDetour,
-		headers:        options.Headers.Build(),
+		headers:        headers,
 		updateInterval: updateInterval,
 		exclude:        (*regexp.Regexp)(options.Exclude),
 		include:        (*regexp.Regexp)(options.Include),
@@ -130,7 +147,7 @@ func (s *ProviderRemote) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		s.cacheFile = service.FromContext[adapter.CacheFile](s.ctx)
 		if s.cacheFile != nil && s.cacheFile.StoreSubscriptions() {
 			if saveSub := s.cacheFile.LoadSubscription(s.Tag()); saveSub != nil {
-				s.restoreProviderCache(saveSub)
+				return s.restoreProviderCache(saveSub)
 			}
 		}
 		return nil
@@ -156,10 +173,16 @@ func (s *ProviderRemote) Start(stage adapter.StartStage, scope *adapter.Scope) e
 
 	lastUpdated := s.UpdatedAt()
 	// A fresh group must have its members before a dependent tunnel starts
-	// sending handshakes. A valid cache keeps startup independent of the network.
+	// sending handshakes. One unavailable subscription must not prevent other
+	// providers from supplying working members to that group.
+	var initialError error
 	if lastUpdated.IsZero() {
-		if err := s.fetch(interrupt.ContextWithIsExternalConnection(s.ctx, true)); err != nil {
-			return E.Cause(err, "load initial outbound provider ", s.Tag())
+		initialError = s.fetch(interrupt.ContextWithIsExternalConnection(s.ctx, true))
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		if errors.Is(initialError, provider.ErrInvalidOverride) {
+			return E.Cause(initialError, "load initial outbound provider ", s.Tag())
 		}
 		lastUpdated = s.UpdatedAt()
 	}
@@ -167,7 +190,10 @@ func (s *ProviderRemote) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		return s.Adapter.Start()
 	}
 	firstUpdate := time.Until(lastUpdated.Add(s.updateInterval))
-	if lastUpdated.IsZero() || firstUpdate <= 0 {
+	if initialError != nil {
+		firstUpdate = s.nextUpdateInterval(initialError)
+		s.logger.Error(E.Cause(initialError, "load initial outbound provider ", s.Tag()), "; retry in ", firstUpdate)
+	} else if lastUpdated.IsZero() || firstUpdate <= 0 {
 		firstUpdate = time.Nanosecond
 	}
 	s.ticker = time.NewTicker(firstUpdate)
@@ -348,6 +374,15 @@ type providerFetchResult struct {
 	notModified    bool
 }
 
+func providerHTTPHeaders(userAgent string, configured http.Header) http.Header {
+	headers := make(http.Header, len(configured)+1)
+	headers.Set("User-Agent", userAgent)
+	for name, values := range configured {
+		headers[name] = values
+	}
+	return headers
+}
+
 func (s *ProviderRemote) fetchProvider(ctx context.Context, client *http.Client) (providerFetchResult, error) {
 	var result providerFetchResult
 	req, err := http.NewRequest(http.MethodGet, s.url, nil)
@@ -358,8 +393,7 @@ func (s *ProviderRemote) fetchProvider(ctx context.Context, client *http.Client)
 	if lastEtag != "" {
 		req.Header.Set("If-None-Match", lastEtag)
 	}
-	req.Header.Set("User-Agent", s.userAgent)
-	for name, values := range s.headers {
+	for name, values := range providerHTTPHeaders(s.userAgent, s.headers) {
 		req.Header[name] = values
 	}
 	response, err := client.Do(req.WithContext(ctx))
@@ -455,23 +489,28 @@ func (s *ProviderRemote) saveProviderCache() {
 	}
 }
 
-func (s *ProviderRemote) restoreProviderCache(saved *adapter.SavedBinary) {
+func (s *ProviderRemote) restoreProviderCache(saved *adapter.SavedBinary) error {
 	if !bytes.Equal(saved.URLHash, providerCacheIdentity(s.url, s.userAgent, s.headers)) {
 		s.logger.Info("cached outbound provider was fetched from another source, will refetch")
-		return
+		return nil
 	}
 	content, info, metadata, loaded := decodeProviderCacheContent(string(saved.Content))
 	if !loaded {
-		return
+		return nil
 	}
 	s.setSubscriptionData(info, metadata)
 	if err := s.updateProviderFromContent(content); err != nil {
-		s.logger.Warn(E.Cause(err, "restore cached outbound provider"))
-		return
+		err = E.Cause(err, "restore cached outbound provider")
+		if errors.Is(err, provider.ErrInvalidOverride) {
+			return err
+		}
+		s.logger.Warn(err)
+		return nil
 	}
 	s.access.Lock()
 	s.lastUpdated, s.lastEtag = saved.LastUpdated, saved.LastEtag
 	s.access.Unlock()
+	return nil
 }
 
 func (s *ProviderRemote) subscriptionData() (adapter.SubscriptionInfo, adapter.SubscriptionMetadata) {
@@ -511,6 +550,9 @@ func (s *ProviderRemote) updateProviderFromContent(content string) error {
 	}
 	err = s.UpdateOutbounds(outboundOpts)
 	if err != nil {
+		if overrideErr := s.CheckOverrideFailure(parsed.Outbounds); overrideErr != nil {
+			return overrideErr
+		}
 		return err
 	}
 	if s.cacheFile != nil && s.cacheFile.StoreSubscriptions() {

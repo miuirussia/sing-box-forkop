@@ -63,7 +63,9 @@ func TestProviderCacheIsKeyedByTagAndCheckedBySource(t *testing.T) {
 		userAgent: "sing-box",
 		headers:   headers,
 	}
-	moved.restoreProviderCache(cache.saved)
+	if err := moved.restoreProviderCache(cache.saved); err != nil {
+		t.Fatal(err)
+	}
 	if moved.SubscriptionInfo().Total != 0 {
 		t.Fatal("a provider restored the cache of another source")
 	}

@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -19,6 +21,52 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 )
+
+func TestProviderRejectsInvalidURL(t *testing.T) {
+	for _, source := range []string{"https://%zz/sub", "subscription.example/sub", "ftp://subscription.example/sub", "https:///sub", "https://subscription.example:bad/sub"} {
+		t.Run(source, func(t *testing.T) {
+			value, err := NewProviderRemote(t.Context(), nil, log.NewNOPFactory(), "sub", option.ProviderRemoteOptions{URL: source})
+			if err == nil {
+				value.(*ProviderRemote).Close()
+				t.Fatal("invalid provider URL was accepted")
+			}
+			if !strings.Contains(err.Error(), "provider URL") {
+				t.Fatalf("expected a provider URL error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestInvalidEffectiveProviderHeadersRejectColdStart(t *testing.T) {
+	for _, testCase := range []struct {
+		name      string
+		userAgent string
+		headers   badoption.HTTPHeader
+	}{
+		{name: "user agent option", userAgent: "private-canary\r\nInjected: yes"},
+		{name: "user agent header", headers: badoption.HTTPHeader{"user-agent": {"private-canary\ninvalid"}}},
+		{name: "header name", headers: badoption.HTTPHeader{"invalid name": {"private-canary"}}},
+		{name: "header value", headers: badoption.HTTPHeader{"Authorization": {"private-canary\x00invalid"}}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := service.ContextWith[adapter.OutboundManager](t.Context(), startupProviderManager{member: new(unavailableStartupOutbound)})
+			value, err := NewProviderRemote(ctx, nil, log.NewNOPFactory(), "sub", option.ProviderRemoteOptions{
+				URL: "http://subscription.invalid/sub", UserAgent: testCase.userAgent, Headers: testCase.headers,
+			})
+			if err == nil {
+				remote := value.(*ProviderRemote)
+				defer remote.Close()
+				err = remote.Start(adapter.StartStateStart, new(adapter.Scope))
+			}
+			if err == nil || !strings.Contains(err.Error(), "provider HTTP") {
+				t.Fatalf("expected a permanent provider HTTP configuration error, got %v", err)
+			}
+			if strings.Contains(err.Error(), "private-canary") {
+				t.Fatal("header value was disclosed in the configuration error")
+			}
+		})
+	}
+}
 
 func TestNextProviderUpdateInterval(t *testing.T) {
 	updateErr := errors.New("fetch failed")
@@ -118,6 +166,8 @@ func TestProviderRequestUserAgentHeaderOverridesTheOption(t *testing.T) {
 		{name: "header", configured: badoption.HTTPHeader{"User-Agent": {"Happ"}}, expected: "Happ"},
 		{name: "lower case header", userAgent: "Clash", configured: badoption.HTTPHeader{"user-agent": {"Happ"}}, expected: "Happ"},
 		{name: "removed", configured: badoption.HTTPHeader{"User-Agent": {""}}},
+		{name: "invalid option overridden", userAgent: "private-canary\r\ninvalid", configured: badoption.HTTPHeader{"user-agent": {"Happ"}}, expected: "Happ"},
+		{name: "invalid option removed", userAgent: "private-canary\r\ninvalid", configured: badoption.HTTPHeader{"User-Agent": {""}}},
 		{
 			name:       "encrypted provider keeps the header",
 			configured: badoption.HTTPHeader{"User-Agent": {"custom"}},
@@ -289,6 +339,67 @@ func TestProviderUpdateLogsAFailure(t *testing.T) {
 }
 
 type systemTestDialer struct{}
+
+type startupProviderManager struct {
+	adapter.OutboundManager
+	member adapter.Outbound
+}
+
+func (m startupProviderManager) Default() adapter.Outbound { return m.member }
+
+type unavailableStartupOutbound struct {
+	adapter.Outbound
+	requests atomic.Int32
+}
+
+func (o *unavailableStartupOutbound) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	o.requests.Add(1)
+	return nil, errors.New("subscription server is offline")
+}
+
+func TestInitialProviderFailureRetriesWithBackoffAndStopsOnClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		member := new(unavailableStartupOutbound)
+		ctx := service.ContextWith[adapter.OutboundManager](t.Context(), startupProviderManager{member: member})
+		value, err := NewProviderRemote(ctx, nil, log.NewNOPFactory(), "subscription", option.ProviderRemoteOptions{URL: "http://subscription.invalid/sub"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote := value.(*ProviderRemote)
+		defer remote.Close()
+		logger := &errorRecordingLogger{ContextLogger: remote.logger}
+		remote.logger = logger
+		if err := remote.Start(adapter.StartStateStart, new(adapter.Scope)); err != nil {
+			t.Fatalf("initial download error prevented startup: %v", err)
+		}
+		if logger.errors != 1 || !remote.UpdatedAt().IsZero() {
+			t.Fatal("initial download failure was not reported accurately")
+		}
+		if err := remote.Start(adapter.StartStateStarted, new(adapter.Scope)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		for i, delay := range []time.Duration{time.Minute, 2 * time.Minute} {
+			time.Sleep(delay - time.Nanosecond)
+			synctest.Wait()
+			if got := member.requests.Load(); got != int32(i+1) {
+				t.Fatalf("download was retried too early: requests=%d", got)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if got := member.requests.Load(); got != int32(i+2) {
+				t.Fatalf("scheduled retry did not execute: requests=%d", got)
+			}
+		}
+		remote.Close()
+		synctest.Wait()
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		if member.requests.Load() != 3 {
+			t.Fatal("closed provider kept retrying")
+		}
+	})
+}
 
 func (systemTestDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	return new(net.Dialer).DialContext(ctx, network, destination.String())

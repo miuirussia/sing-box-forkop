@@ -2,16 +2,66 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"reflect"
 	"regexp"
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 )
+
+// ErrInvalidOverride identifies a local override that could not be applied.
+var ErrInvalidOverride = errors.New("invalid provider override")
+
+// CheckOverrideFailure distinguishes a local override rejected by an outbound constructor
+// from unusable remote options. It is only needed after publication fails.
+func (a *Adapter) CheckOverrideFailure(opts []option.Outbound) error {
+	if (a.override == nil || len(a.override.patch) == 0) && a.overrideDialerOptions == nil {
+		return nil
+	}
+	registry := service.FromContext[adapter.OutboundRegistry](a.ctx)
+	if registry == nil {
+		return nil
+	}
+	opts, excluded := a.filterOutboundTypes(opts)
+	for _, source := range cloneOutbounds(FilterInvalidOutbounds(opts, excluded)) {
+		effective := source
+		effective.Options = cloneOptions(source.Options)
+		if a.overrideDialerOptions != nil {
+			if wrapper, ok := effective.Options.(option.DialerOptionsWrapper); ok {
+				wrapper.ReplaceDialerOptions(*cloneOptions(a.overrideDialerOptions).(*option.DialerOptions))
+			}
+		}
+		patched, err := a.override.ApplyOptions(a.ctx, effective)
+		if err != nil {
+			return err
+		}
+		if reflect.DeepEqual(source.Options, patched.Options) {
+			continue
+		}
+		ctx := adapter.WithContext(a.ctx, &adapter.InboundContext{Outbound: source.Tag})
+		candidate, patchErr := registry.CreateOutbound(ctx, a.router, a.logger, source.Tag, source.Type, patched.Options)
+		if patchErr == nil {
+			if err := common.Close(candidate); err != nil {
+				return err
+			}
+			continue
+		}
+		original, sourceErr := registry.CreateOutbound(ctx, a.router, a.logger, source.Tag, source.Type, source.Options)
+		if sourceErr != nil {
+			continue
+		}
+		closeErr := common.Close(original)
+		return E.Errors(fmt.Errorf("%w: outbound %s: %w", ErrInvalidOverride, source.Tag, patchErr), closeErr)
+	}
+	return nil
+}
 
 // override rewrites the outbounds a provider imports before they are turned
 // into runtime outbounds.
@@ -74,7 +124,11 @@ func (o *override) ApplyOptions(ctx context.Context, outbound option.Outbound) (
 	if o == nil || len(o.patch) == 0 {
 		return outbound, nil
 	}
-	return applyPatch(ctx, outbound, o.patch)
+	patched, err := applyPatch(ctx, outbound, o.patch)
+	if err != nil {
+		return outbound, fmt.Errorf("%w: %w", ErrInvalidOverride, err)
+	}
+	return patched, nil
 }
 
 // applyPatch merges a JSON merge patch into one outbound. Keys the outbound
