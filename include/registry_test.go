@@ -18,7 +18,7 @@ func TestEveryTypeIsRegisteredWhateverTheTags(t *testing.T) {
 		C.TypeHysteria2,
 	})
 	require.Subset(t, OutboundRegistry().OptionTypes(), []string{
-		C.TypeDirect, C.TypeBlock, C.TypeFallback, C.TypeSelector, C.TypeURLTest, C.TypeSOCKS,
+		C.TypeDirect, C.TypeBlock, C.TypeFallback, C.TypeSelector, C.TypeURLTest, C.TypeSpeedTest, C.TypeSOCKS,
 		C.TypeHTTP, C.TypeShadowsocks, C.TypeSnell, C.TypeVMess, C.TypeTrojan, C.TypeNaive,
 		C.TypeTor, C.TypeSSH, C.TypeShadowTLS, C.TypeVLESS, C.TypeMieru, C.TypeAnyTLS,
 		C.TypeTrustTunnel, C.TypeParser, C.TypeHysteria, C.TypeTUIC, C.TypeHysteria2,

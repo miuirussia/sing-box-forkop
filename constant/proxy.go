@@ -53,9 +53,10 @@ const (
 )
 
 const (
-	TypeFallback = "fallback"
-	TypeSelector = "selector"
-	TypeURLTest  = "urltest"
+	TypeFallback  = "fallback"
+	TypeSelector  = "selector"
+	TypeURLTest   = "urltest"
+	TypeSpeedTest = "speedtest"
 )
 
 func ProxyDisplayName(proxyType string) string {
@@ -138,6 +139,8 @@ func ProxyDisplayName(proxyType string) string {
 		return "Cloudflared"
 	case TypeSelector:
 		return "Selector"
+	case TypeSpeedTest:
+		return "SpeedTest"
 	case TypeURLTest:
 		return "URLTest"
 	default:

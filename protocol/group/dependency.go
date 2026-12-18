@@ -27,7 +27,12 @@ func notifyDetourChanged(manager adapter.OutboundManager, tag string, networks .
 		changed[network] = true
 	}
 	var updates []func(map[*urltest.Coordinator]*recoveryScope)
+	var speedUpdates []func()
 	for _, outbound := range manager.Outbounds() {
+		if speedtest, ok := outbound.(*SpeedTest); ok && speedtest.Tag() != tag {
+			speedUpdates = append(speedUpdates, func() { speedtest.detourUpdated(tag, changed) })
+			continue
+		}
 		if fallback, ok := outbound.(*Fallback); ok && fallback.Tag() != tag && fallback.initialized.Load() {
 			if update := fallback.prepareDetourChange(tag, changed); update != nil {
 				updates = append(updates, update)
@@ -49,6 +54,9 @@ func notifyDetourChanged(manager adapter.OutboundManager, tag string, networks .
 	for _, update := range updates {
 		update(invalidated)
 	}
+	for _, update := range speedUpdates {
+		update()
+	}
 	// Discover current consumers after actual transport teardown, including groups
 	// that activated the old shared client while its Close was blocked.
 	// Recompute active paths, and validate the source epoch under each target's
@@ -62,12 +70,15 @@ func notifyDetourChanged(manager adapter.OutboundManager, tag string, networks .
 			changed := map[string]bool{network: true}
 			guard := func() bool { return valid(network) }
 			var updates []func(map[*urltest.Coordinator]*recoveryScope)
+			var speedUpdates []func()
 			for _, target := range manager.Outbounds() {
 				if target.Tag() == tag {
 					continue
 				}
 				var update func(map[*urltest.Coordinator]*recoveryScope)
 				switch target := target.(type) {
+				case *SpeedTest:
+					speedUpdates = append(speedUpdates, func() { target.detourUpdated(tag, changed, guard) })
 				case *URLTest:
 					if target.initialized.Load() {
 						update = target.group.prepareDetourChange(tag, changed, guard)
@@ -83,6 +94,9 @@ func notifyDetourChanged(manager adapter.OutboundManager, tag string, networks .
 			}
 			for _, update := range updates {
 				update(invalidated)
+			}
+			for _, update := range speedUpdates {
+				update()
 			}
 		}
 	}
@@ -232,7 +246,7 @@ func dependentExits(manager adapter.OutboundManager, outbound adapter.Outbound, 
 	defer func() { visited[outbound.Tag()] = matches }()
 	if group, ok := outbound.(adapter.OutboundGroup); ok {
 		switch group := group.(type) {
-		case *Selector, *URLTest:
+		case *Selector, *URLTest, *SpeedTest:
 			return dependentExits(manager, group.Selected(network), tag, network, changed, visited, affected)
 		case *Fallback:
 			for _, candidate := range group.candidatesForNetwork(network) {

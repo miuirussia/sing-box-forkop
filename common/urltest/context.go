@@ -24,3 +24,8 @@ func ContextWithIsUnifiedDelay(ctx context.Context) context.Context {
 func IsUnifiedDelayFromContext(ctx context.Context) bool {
 	return ctx.Value(contextKeyIsUnifiedDelay{}) != nil
 }
+
+// ContextWithOutbound identifies a bandwidth probe for DNS detour bootstrapping.
+func ContextWithOutbound(ctx context.Context, outbound adapter.Outbound) context.Context {
+	return context.WithValue(ctx, contextKeyOutbound{}, outbound)
+}

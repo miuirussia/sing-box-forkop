@@ -98,10 +98,12 @@ type Selector struct {
 	interruptExternalConnections bool
 	access                       sync.RWMutex
 
-	provider          adapter.ProviderManager
-	providers         map[string]adapter.Provider
-	providerCallbacks []providerCallbackRegistration
-	outboundsCache    map[string][]adapter.Outbound
+	provider           adapter.ProviderManager
+	providers          map[string]adapter.Provider
+	providerCallbacks  []providerCallbackRegistration
+	membersUpdated     func()
+	automaticSelection bool
+	outboundsCache     map[string][]adapter.Outbound
 
 	providerTags    []string
 	exclude         *regexp.Regexp
@@ -157,7 +159,9 @@ func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) (err er
 	if stage != adapter.StartStateStart {
 		return nil
 	}
-	scope.Add(s.Close)
+	if !s.automaticSelection {
+		scope.Add(s.Close)
+	}
 	defer func() {
 		if err != nil {
 			unregisterProviderCallbacks(s.providerCallbacks)
@@ -195,11 +199,13 @@ func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) (err er
 		}
 		s.outbounds[tag] = detour
 	}
-	outbound, err := s.outboundSelect()
-	if err != nil {
-		return err
+	if !s.automaticSelection {
+		selected, err := s.outboundSelect()
+		if err != nil {
+			return err
+		}
+		s.selected.Store(selected)
 	}
-	s.selected.Store(outbound)
 	if len(s.providerTags) > 0 {
 		return s.onProviderUpdated(s.providerTags[0])
 	}
@@ -278,7 +284,7 @@ func (s *Selector) SelectOutbound(tag string) bool {
 	// Capture this choice's connections before persistence can yield to a
 	// provider replacement or another choice that starts new connections.
 	finishInterrupt := previous.InterruptDeferred(s.interruptExternalConnections, stamp.after(cleanup, s.ctx))
-	if s.Tag() != "" {
+	if s.Tag() != "" && !s.automaticSelection {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
 		if cacheFile != nil {
 			err := cacheFile.StoreSelected(s.Tag(), tag)
@@ -417,7 +423,11 @@ func (s *Selector) onProviderUpdated(tag string) error {
 		s.outboundsCache[providerTag] = cache
 	}
 	s.tags, s.outbounds = tags, outboundByTag
-	detour, err := s.outboundSelect()
+	var err error
+	detour := s.selected.Load()
+	if !s.automaticSelection {
+		detour, err = s.outboundSelect()
+	}
 	changed := s.selected.Swap(detour) != detour
 	stamp := s.cleanupEpoch.advance(changed, changed)
 	previous := s.interruptGroup
@@ -432,6 +442,9 @@ func (s *Selector) onProviderUpdated(tag string) error {
 		}
 		previous.InterruptAsync(s.interruptExternalConnections, stamp.after(cleanup, s.ctx))
 	}
+	if s.membersUpdated != nil {
+		s.membersUpdated()
+	}
 	return err
 }
 
@@ -444,7 +457,7 @@ func (s *Selector) outboundSelect() (adapter.Outbound, error) {
 	if detour, loaded := s.outbounds[s.manualTag]; loaded {
 		return detour, nil
 	}
-	if s.Tag() != "" {
+	if s.Tag() != "" && !s.automaticSelection {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
 		if cacheFile != nil {
 			selected := cacheFile.LoadSelected(s.Tag())

@@ -101,6 +101,69 @@ func (s *Selector) DetourFailureHandler(member adapter.Outbound, network string)
 	}
 }
 
+func (s *SpeedTest) DetourFailureHandler(member adapter.Outbound, network string) func(error) {
+	if !s.started.Load() || !reflect.ValueOf(member).Comparable() {
+		return nil
+	}
+	s.access.Lock()
+	observed := make(map[string]speedTestSample)
+	for _, candidate := range s.snapshotMembers() {
+		if realOutbound(candidate, network) == member {
+			if sample, exists := s.results[candidate.Tag()]; exists && sample.outbound == candidate {
+				observed[candidate.Tag()] = sample
+			}
+		}
+	}
+	selector := s.selector
+	if network == N.NetworkUDP {
+		selector = s.udp
+	}
+	stamp := selector.cleanupEpoch.snapshot()
+	generation := s.generation
+	s.access.Unlock()
+	if len(observed) == 0 {
+		return nil
+	}
+	return func(err error) {
+		if !countableDialFailure(member, err) || s.ctx.Err() != nil {
+			return
+		}
+		s.access.Lock()
+		if s.closed || generation != s.generation || !stamp.current(network) {
+			s.access.Unlock()
+			return
+		}
+		s.selector.access.RLock()
+		invalidated := false
+		for tag, observation := range observed {
+			current, exists := s.results[tag]
+			candidate := s.selector.outbounds[tag]
+			if !exists || current.outbound != observation.outbound || current.Time != observation.Time ||
+				candidate != current.outbound || realOutbound(candidate, network) != member {
+				continue
+			}
+			if network == N.NetworkUDP {
+				current.UDP = false
+			} else {
+				current.Error = err.Error()
+				current.samples = nil
+			}
+			s.results[tag] = current
+			invalidated = true
+		}
+		s.selector.access.RUnlock()
+		if invalidated {
+			s.generation++
+		}
+		s.access.Unlock()
+		if invalidated {
+			// As with URLTest, retain the failed observation until the next round;
+			// its own test URL may work while a dependent handshake cannot.
+			s.choose(true)
+		}
+	}
+}
+
 func (s *Fallback) DetourFailureHandler(member adapter.Outbound, network string) func(error) {
 	if !s.initialized.Load() || !reflect.ValueOf(member).Comparable() {
 		return nil

@@ -31,6 +31,7 @@ func proxyRouter(server *Server, router adapter.Router) http.Handler {
 		r.Get("/link", getProxyLink(server))
 		r.Get("/exit", getProxyExit(server))
 		r.Get("/delay", getProxyDelay(server))
+		r.Post("/speedtest", runSpeedTest)
 		r.Put("/", updateProxy)
 	})
 	return r
@@ -115,6 +116,9 @@ func proxyInfo(server *Server, detour adapter.Outbound) *badjson.JSONObject {
 	if fallback, isFallback := detour.(*group.Fallback); isFallback {
 		info.Put("groups", fallback.Groups())
 		info.Put("fixed", fallback.Fixed())
+	}
+	if speedtest, ok := detour.(*group.SpeedTest); ok {
+		info.Put("speedtest", speedtest.Status())
 	}
 	return &info
 }
@@ -303,4 +307,26 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 			"delay": delay,
 		})
 	}
+}
+
+func runSpeedTest(w http.ResponseWriter, r *http.Request) {
+	speedtest, ok := r.Context().Value(CtxKeyProxy).(*group.SpeedTest)
+	if !ok {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, newError("not a SpeedTest group"))
+		return
+	}
+	err := speedtest.Trigger()
+	if err == group.ErrSpeedTestBusy {
+		render.Status(r, http.StatusTooManyRequests)
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
+	if err != nil {
+		render.Status(r, http.StatusRequestTimeout)
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
+	render.Status(r, http.StatusAccepted)
+	render.JSON(w, r, speedtest.Status())
 }

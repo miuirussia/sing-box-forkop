@@ -17,12 +17,13 @@ import (
 // traffic or pick between other outbounds, and a provider imports servers, not
 // the selection the author of the configuration made.
 var plumbingTypes = map[string]bool{
-	C.TypeDirect:   true,
-	C.TypeBlock:    true,
-	C.TypeDNS:      true,
-	C.TypeSelector: true,
-	C.TypeURLTest:  true,
-	C.TypeFallback: true,
+	C.TypeDirect:    true,
+	C.TypeBlock:     true,
+	C.TypeDNS:       true,
+	C.TypeSelector:  true,
+	C.TypeURLTest:   true,
+	C.TypeSpeedTest: true,
+	C.TypeFallback:  true,
 }
 
 // namesOutboundTypes reports whether the outbounds are sing-box's. An Xray
