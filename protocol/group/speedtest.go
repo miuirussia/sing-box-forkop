@@ -71,32 +71,34 @@ type SpeedTestStatus struct {
 // but owns automatic selection and keeps bandwidth separate from delay history.
 type SpeedTest struct {
 	outbound.Adapter
-	selector    *Selector
-	udp         *Selector
-	ctx         context.Context
-	cancel      context.CancelFunc
-	done        chan struct{}
-	wake        chan struct{}
-	link        string
-	interval    time.Duration
-	timeout     time.Duration
-	idleTimeout time.Duration
-	maxBytes    int64
-	concurrency int
-	tolerance   float64
-	udpProbe    *urltest.UDPProbe
-	access      sync.Mutex
-	results     map[string]speedTestSample
-	failures    map[detourPath]dialFailures
-	generation  uint64
-	lastActive  time.Time
-	running     atomic.Bool
-	started     atomic.Bool
-	pending     atomic.Bool
-	changed     chan struct{}
-	completed   bool
-	closed      bool
-	ready       bool
+	selector      *Selector
+	udp           *Selector
+	ctx           context.Context
+	cancel        context.CancelFunc
+	done          chan struct{}
+	wake          chan struct{}
+	link          string
+	interval      time.Duration
+	timeout       time.Duration
+	idleTimeout   time.Duration
+	maxBytes      int64
+	maxTotalBytes int64
+	nextMember    int
+	concurrency   int
+	tolerance     float64
+	udpProbe      *urltest.UDPProbe
+	access        sync.Mutex
+	results       map[string]speedTestSample
+	failures      map[detourPath]dialFailures
+	generation    uint64
+	lastActive    time.Time
+	running       atomic.Bool
+	started       atomic.Bool
+	pending       atomic.Bool
+	changed       chan struct{}
+	completed     bool
+	closed        bool
+	ready         bool
 }
 
 func NewSpeedTest(
@@ -141,6 +143,9 @@ func NewSpeedTest(
 	if maxBytes < 16384 || maxBytes > 4194304 {
 		return nil, errors.New("speedtest max_bytes must be between 16384 and 4194304")
 	}
+	if options.MaxTotalBytes != 0 && (options.MaxTotalBytes < 16384 || options.MaxTotalBytes > 9007199254740991) {
+		return nil, errors.New("speedtest max_total_bytes must be 0 or between 16384 and 9007199254740991")
+	}
 	if options.Concurrency < 0 || options.Concurrency > 64 {
 		return nil, errors.New("speedtest concurrency must be between 1 and 64")
 	}
@@ -173,11 +178,12 @@ func NewSpeedTest(
 		Adapter: selector.Adapter, selector: selector, udp: udp, ctx: probeCtx, cancel: cancel,
 		done: make(chan struct{}), changed: make(chan struct{}), wake: make(chan struct{}, 1), link: link,
 		interval: interval, timeout: timeout, idleTimeout: idle, maxBytes: maxBytes,
-		concurrency: max(1, options.Concurrency),
-		tolerance:   float64(tolerance),
-		results:     make(map[string]speedTestSample),
-		failures:    make(map[detourPath]dialFailures),
-		lastActive:  time.Now(),
+		maxTotalBytes: options.MaxTotalBytes,
+		concurrency:   max(1, options.Concurrency),
+		tolerance:     float64(tolerance),
+		results:       make(map[string]speedTestSample),
+		failures:      make(map[detourPath]dialFailures),
+		lastActive:    time.Now(),
 	}
 	if options.UDPProbe != nil {
 		s.udpProbe, err = urltest.NewUDPProbe(options.UDPProbe.Build(), options.UDPProbe.Domain)
@@ -416,6 +422,21 @@ func (s *SpeedTest) check(ctx context.Context, manual bool) error {
 	s.access.Lock()
 	members := s.snapshotMembers()
 	generation := s.generation
+	maxBytes := s.maxBytes
+	if s.maxTotalBytes > 0 && len(members) > 0 {
+		// Give each scheduled member the same budget. Rotate smaller batches so
+		// even a limit below 16 KiB per member eventually checks every server.
+		count := int(min(int64(len(members)), s.maxTotalBytes/16384))
+		maxBytes = min(maxBytes, s.maxTotalBytes/int64(count))
+		if count < len(members) {
+			batch := make([]adapter.Outbound, 0, count)
+			for i := range count {
+				batch = append(batch, members[(s.nextMember+i)%len(members)])
+			}
+			s.nextMember = (s.nextMember + count) % len(members)
+			members = batch
+		}
+	}
 	if manual {
 		s.lastActive = time.Now()
 	}
@@ -426,7 +447,14 @@ func (s *SpeedTest) check(ctx context.Context, manual bool) error {
 		if checkCtx.Err() != nil {
 			break
 		}
-		checks.Go(func() error { return s.checkMember(checkCtx, member, generation) })
+		checks.Go(func() error {
+			return s.checkMember(
+				checkCtx,
+				member,
+				generation,
+				maxBytes,
+			)
+		})
 	}
 	if err := checks.Wait(); err != nil && !errors.Is(err, errSpeedTestMembersChanged) {
 		return err
@@ -449,12 +477,17 @@ func (s *SpeedTest) check(ctx context.Context, manual bool) error {
 	return nil
 }
 
-func (s *SpeedTest) checkMember(ctx context.Context, member adapter.Outbound, generation uint64) error {
+func (s *SpeedTest) checkMember(
+	ctx context.Context,
+	member adapter.Outbound,
+	generation uint64,
+	maxBytes int64,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	path := RealTag(member, N.NetworkTCP)
-	result := s.measure(ctx, member)
+	result := s.measure(ctx, member, maxBytes)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -476,7 +509,7 @@ func (s *SpeedTest) checkMember(ctx context.Context, member adapter.Outbound, ge
 	}
 	s.results[member.Tag()] = speedTestSample{SpeedTestResult: result, outbound: member, path: path, samples: samples}
 	// Publish a first usable exit during startup, but compare winners only when
-	// all members have had the same opportunity to complete a measurement.
+	// all scheduled members have completed their measurement.
 	initial := s.selector.selected.Load() == nil
 	s.access.Unlock()
 	if initial && result.Error == "" {
@@ -516,7 +549,7 @@ func (s *SpeedTest) prepareDependencies(ctx context.Context) {
 	}
 }
 
-func (s *SpeedTest) measure(ctx context.Context, member adapter.Outbound) SpeedTestResult {
+func (s *SpeedTest) measure(ctx context.Context, member adapter.Outbound, maxBytes int64) SpeedTestResult {
 	parentCtx := ctx
 	result := SpeedTestResult{Time: time.Now()}
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
@@ -554,7 +587,7 @@ func (s *SpeedTest) measure(ctx context.Context, member adapter.Outbound) SpeedT
 	}
 	// Include connect, TLS and time to first byte: the bounded download measures
 	// the user's effective transfer rate and cannot inflate tiny response bodies.
-	result.Bytes, err = io.Copy(io.Discard, io.LimitReader(response.Body, s.maxBytes))
+	result.Bytes, err = io.Copy(io.Discard, io.LimitReader(response.Body, maxBytes))
 	result.Duration = time.Since(start).Seconds()
 	if err != nil && !(errors.Is(ctx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil && result.Bytes >= 16384) {
 		result.Error = err.Error()

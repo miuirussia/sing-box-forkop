@@ -358,7 +358,7 @@ func TestSpeedTestRejectsEmptyStatusAndBrokenDownloads(t *testing.T) {
 			defer server.Close()
 			member := downloadMember("member", strings.TrimPrefix(server.URL, "http://"), 0)
 			s := newSpeedTestForTest(t, option.SpeedTestOutboundOptions{URL: server.URL}, member)
-			result := s.measure(t.Context(), member)
+			result := s.measure(t.Context(), member, s.maxBytes)
 			if result.Error == "" || result.BytesPerSecond != 0 {
 				t.Fatalf("accepted invalid download: %+v", result)
 			}
@@ -413,12 +413,76 @@ func TestSpeedTestValidatesLimits(t *testing.T) {
 	for _, options := range []option.SpeedTestOutboundOptions{
 		{URL: "ftp://example.com/file"}, {URL: "https://user:pass@example.com/file"}, {MaxBytes: 16383}, {MaxBytes: 4194305},
 		{Concurrency: -1}, {Concurrency: 65},
+		{MaxTotalBytes: -1}, {MaxTotalBytes: 16383}, {MaxTotalBytes: 9007199254740992},
 		{Timeout: badoption.Duration(61 * time.Second)}, {Interval: badoption.Duration(29 * time.Second)},
 		{Interval: badoption.Duration(time.Hour), IdleTimeout: badoption.Duration(time.Minute)},
 	} {
 		_, err := NewSpeedTest(t.Context(), nil, log.NewNOPFactory().NewLogger("test"), "speed", options)
 		if err == nil {
 			t.Fatalf("accepted invalid options: %+v", options)
+		}
+	}
+}
+
+func TestSpeedTestRoundTrafficLimit(t *testing.T) {
+	for _, concurrency := range []int{1, 3} {
+		for _, test := range []struct {
+			limit int64
+			count int
+			bytes int64
+		}{
+			{limit: 0, count: 3, bytes: 32768},
+			{limit: 16384, count: 1, bytes: 16384},
+			{limit: 32769, count: 2, bytes: 16384},
+			{limit: 65537, count: 3, bytes: 21845},
+			{limit: 131072, count: 3, bytes: 32768},
+			{limit: 9007199254740991, count: 3, bytes: 32768},
+		} {
+			t.Run(strconv.Itoa(concurrency)+"/"+strconv.FormatInt(test.limit, 10), func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = io.WriteString(w, strings.Repeat("x", 32768))
+				}))
+				defer server.Close()
+				address := strings.TrimPrefix(server.URL, "http://")
+				members := []adapter.Outbound{
+					downloadMember("a", address, 0),
+					downloadMember("b", address, 0),
+					downloadMember("c", address, 0),
+				}
+				s := newSpeedTestForTest(t, option.SpeedTestOutboundOptions{
+					URL: server.URL, MaxBytes: 32768, MaxTotalBytes: test.limit, Concurrency: concurrency,
+				}, members...)
+				for range 3 {
+					start := time.Now()
+					status, err := s.Run(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					var total int64
+					var checked int
+					for _, result := range status.Results {
+						if result.Time.Before(start) {
+							continue
+						}
+						checked++
+						total += result.Bytes
+						if result.Error != "" || result.Bytes != test.bytes {
+							t.Fatalf("unexpected measurement: %+v; want %d bytes", result, test.bytes)
+						}
+					}
+					if checked != test.count || total != int64(test.count)*test.bytes {
+						t.Fatalf("round checked %d servers and read %d bytes", checked, total)
+					}
+					if test.limit > 0 && total > test.limit {
+						t.Fatalf("round exceeded its budget: %d > %d", total, test.limit)
+					}
+				}
+				for _, member := range members {
+					if member.(*speedTestOutbound).dials.Load() == 0 {
+						t.Fatalf("member %s was never checked", member.Tag())
+					}
+				}
+			})
 		}
 	}
 }
@@ -432,7 +496,7 @@ func TestSpeedTestPartialDownloadAtTimeout(t *testing.T) {
 	defer server.Close()
 	member := downloadMember("partial", strings.TrimPrefix(server.URL, "http://"), 0)
 	s := newSpeedTestForTest(t, option.SpeedTestOutboundOptions{URL: server.URL, Timeout: badoption.Duration(100 * time.Millisecond)}, member)
-	result := s.measure(t.Context(), member)
+	result := s.measure(t.Context(), member, s.maxBytes)
 	if result.Error != "" || result.Bytes != 32768 || result.BytesPerSecond <= 0 {
 		t.Fatalf("discarded bounded partial download: %+v", result)
 	}

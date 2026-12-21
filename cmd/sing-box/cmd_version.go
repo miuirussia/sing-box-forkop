@@ -30,7 +30,7 @@ func printVersion(cmd *cobra.Command, args []string) {
 		return
 	}
 	version := "sing-box version " + C.Version + "\n\n"
-	version += "Capabilities: forkop-desync-v2 speedtest-v1 speedtest-concurrency-v1\n"
+	version += "Capabilities: forkop-desync-v2 speedtest-v1 speedtest-concurrency-v1 speedtest-traffic-limit-v1\n"
 	version += "Environment: " + runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH + "\n"
 
 	var tags string

@@ -28,6 +28,7 @@ type SpeedTestOutboundOptions struct {
 	Timeout                   badoption.Duration `json:"timeout,omitempty"`
 	Concurrency               int                `json:"concurrency,omitempty"`
 	MaxBytes                  int64              `json:"max_bytes,omitempty"`
+	MaxTotalBytes             int64              `json:"max_total_bytes,omitempty"`
 	TolerancePercent          *uint8             `json:"tolerance_percent,omitempty"`
 	IdleTimeout               badoption.Duration `json:"idle_timeout,omitempty"`
 	UDPProbe                  *URLTestUDPProbe   `json:"udp_probe,omitempty"`
