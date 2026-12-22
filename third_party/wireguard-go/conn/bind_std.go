@@ -204,7 +204,6 @@ func (s *StdNetBind) Open(uport uint16) ([]ReceiveFunc, uint16, error) {
 	// If uport is 0, we can retry on failure.
 again:
 	port := int(uport)
-	var v4conn, v6conn *net.UDPConn
 	var v4pc *ipv4.PacketConn
 	var v6pc *ipv6.PacketConn
 
@@ -216,12 +215,14 @@ again:
 	// that error used to close the already-open v4 socket — with BindUpdate
 	// having closed the old bind first, the device was left with no sockets
 	// at all. See bindFamilyUnavailable in lx_family_{default,windows}.go.
-	v4conn, port, err = s.listenNet("udp4", port)
-	if err != nil && !bindFamilyUnavailable(err) {
+	v4conn, v4port, err := s.listenNet("udp4", port)
+	if err == nil {
+		port = v4port
+	} else if !bindFamilyUnavailable(err) {
 		return nil, 0, err
 	}
 	// Listen on the IPv4 port, or on the requested port if IPv4 was unavailable.
-	v6conn, port, err = s.listenNet("udp6", port)
+	v6conn, v6port, err := s.listenNet("udp6", port)
 	if uport == 0 && errors.Is(err, syscall.EADDRINUSE) && tries < 100 {
 		if v4conn != nil { // lx: SPEC 069 — v4 may have degraded away above
 			v4conn.Close()
@@ -229,7 +230,9 @@ again:
 		tries++
 		goto again
 	}
-	if err != nil {
+	if err == nil {
+		port = v6port
+	} else {
 		if !bindFamilyUnavailable(err) {
 			if v4conn != nil { // lx: SPEC 069 — nil-guard, same reason
 				v4conn.Close()

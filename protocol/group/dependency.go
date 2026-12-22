@@ -285,7 +285,8 @@ func dependsOnDetour(manager adapter.OutboundManager, outbound adapter.Outbound,
 	visited[detourPath{outbound.Tag(), network}] = true
 	dependencies := outbound.Dependencies()
 	if referrer, ok := outbound.(adapter.Referrer); ok {
-		dependencies = append(append([]string(nil), dependencies...), referrer.References()...)
+		references, _ := referrer.References()
+		dependencies = append(append([]string(nil), dependencies...), references...)
 	}
 	for _, dependency := range dependencies {
 		var carriers []string
@@ -813,7 +814,11 @@ func inactiveDetourDependency(member adapter.Outbound, tag, network string) bool
 		return true
 	}
 	referrer, loaded := member.(adapter.Referrer)
-	return loaded && slices.Contains(referrer.References(), tag)
+	if !loaded {
+		return false
+	}
+	references, _ := referrer.References()
+	return slices.Contains(references, tag)
 }
 
 func memberExitTags(manager adapter.OutboundManager, member adapter.Outbound, network string, visited, tags map[string]bool, allFallbacks bool) {

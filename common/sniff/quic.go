@@ -2,6 +2,7 @@ package sniff
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/aes"
@@ -9,6 +10,7 @@ import (
 	"encoding/binary"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/ja3"
@@ -16,6 +18,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
 
 	"golang.org/x/crypto/hkdf"
 )
@@ -83,7 +86,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 	}
 
 	hdrLen := int(reader.Size()) - reader.Len()
-	if hdrLen+int(packetLen) > len(packet) {
+	if packetLen > uint64(len(packet)-hdrLen) {
 		return os.ErrInvalid
 	}
 
@@ -291,9 +294,15 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 		fragments = append(fragments, metadata.SniffContext.([]qCryptoFragment)...)
 		metadata.SniffContext = nil
 	}
+	slices.SortFunc(fragments, func(a, b qCryptoFragment) int {
+		return cmp.Compare(a.offset, b.offset)
+	})
 	var frameLen uint64
 	for _, fragment := range fragments {
-		frameLen += fragment.length
+		if fragment.offset > frameLen {
+			break
+		}
+		frameLen = max(frameLen, fragment.offset+fragment.length)
 	}
 	// The reassembled CRYPTO data is a TLS ClientHello, whose record length is written just
 	// below as a uint16 — so the format already tops out at 65535 bytes. A stream of valid
@@ -310,18 +319,15 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 	binary.Write(buffer, binary.BigEndian, uint16(0x0303))
 	binary.Write(buffer, binary.BigEndian, uint16(frameLen))
 	var index uint64
-	var length int
-find:
-	for {
-		for _, fragment := range fragments {
-			if fragment.offset == index && fragment.length > 0 {
-				buffer.Write(fragment.payload)
-				index = fragment.offset + fragment.length
-				length++
-				continue find
-			}
+	for _, fragment := range fragments {
+		if fragment.offset > index {
+			break
 		}
-		break
+		end := fragment.offset + fragment.length
+		if end > index {
+			buffer.Write(fragment.payload[index-fragment.offset:])
+			index = end
+		}
 	}
 	metadata.Protocol = C.ProtocolQUIC
 	fingerprint, err := ja3.Compute(buffer.Bytes())
@@ -329,7 +335,9 @@ find:
 		metadata.SniffContext = fragments
 		return E.Cause1(ErrNeedMoreData, err)
 	}
-	metadata.Domain = fingerprint.ServerName
+	if domain := M.ParseSocksaddrHostPort(fingerprint.ServerName, 0).Fqdn; domain != "" && (domain != metadata.ECHPublicName || !slices.Contains(fingerprint.Extensions, extensionEncryptedClientHello)) {
+		metadata.Domain = domain
+	}
 	for metadata.Client == "" {
 		if len(frameTypeList) == 1 {
 			metadata.Client = C.ClientFirefox

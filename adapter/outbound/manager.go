@@ -42,8 +42,10 @@ func NewManager(registry adapter.OutboundRegistry, endpoint adapter.EndpointMana
 	}
 }
 
-func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, error)) {
+func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, error)) error {
 	m.defaultOutboundFallback = defaultOutboundFallback
+	_, err := m.prepareStage(adapter.StartStateInitialize, nil)
+	return err
 }
 
 func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -149,7 +151,8 @@ func (m *Manager) startOutbounds(scope *adapter.Scope, outbounds []adapter.Outbo
 	startProvider = func(provider adapter.Provider) error {
 		return start("provider/"+provider.Tag(), func() error {
 			if referrer, ok := provider.(adapter.Referrer); ok {
-				for _, tag := range referrer.References() {
+				references, _ := referrer.References()
+				for _, tag := range references {
 					if err := startOutbound(tag); err != nil {
 						return err
 					}

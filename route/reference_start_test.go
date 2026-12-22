@@ -67,6 +67,14 @@ type referenceProviderManager struct{ adapter.ProviderManager }
 
 func (m *referenceProviderManager) Providers() []adapter.Provider { return nil }
 
+type referenceCertificateProviderManager struct {
+	adapter.CertificateProviderManager
+}
+
+func (m *referenceCertificateProviderManager) CertificateProviders() []adapter.CertificateProviderService {
+	return nil
+}
+
 type referenceNetworkManager struct{ adapter.NetworkManager }
 
 func (m *referenceNetworkManager) DefaultOptions() adapter.NetworkOptions {
@@ -82,6 +90,7 @@ func newReferenceTestContext(outbounds ...adapter.Outbound) context.Context {
 	ctx = service.ContextWith[adapter.DNSTransportManager](ctx, &referenceTransportManager{})
 	ctx = service.ContextWith[adapter.NetworkManager](ctx, &referenceNetworkManager{})
 	ctx = service.ContextWith[adapter.ProviderManager](ctx, &referenceProviderManager{})
+	ctx = service.ContextWith[adapter.CertificateProviderManager](ctx, &referenceCertificateProviderManager{})
 	return ctx
 }
 

@@ -17,7 +17,6 @@ import (
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/desync"
 	SJSON "github.com/sagernet/sing/common/json"
@@ -59,7 +58,7 @@ func TestDesyncResolvedAndSniffedHostsLearnSeparately(t *testing.T) {
 			}
 			ctx := adapter.WithContext(context.Background(), &metadata)
 			// This is the production route helper used after Forkop's resolve action.
-			conn, err := dialer.DialSerialNetwork(ctx, out, "tcp", metadata.Destination, metadata.DestinationAddresses, nil, nil, nil, 0)
+			conn, err := N.DialSerial(ctx, out, "tcp", metadata.Destination, metadata.DestinationAddresses)
 			if err != nil {
 				t.Fatal(err)
 			}

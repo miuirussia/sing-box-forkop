@@ -533,9 +533,12 @@ func (e *Endpoint) Lookup(address netip.Addr) *device.Peer {
 }
 
 func (e *Endpoint) BindUpdate() error {
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
+	if e.pause != nil && e.pause.IsNetworkPaused() {
+		return nil
+	}
 	if e.UsesKernel() {
-		e.stateAccess.Lock()
-		defer e.stateAccess.Unlock()
 		return e.kernelDevice.BindUpdate()
 	}
 	if e.device == nil {
@@ -547,15 +550,18 @@ func (e *Endpoint) BindUpdate() error {
 func (e *Endpoint) onPauseUpdated(event int) {
 	switch event {
 	case pause.EventNetworkPause, pause.EventNetworkWake:
-		go e.updateNetworkPause()
+		go e.updateNetworkPause(event == pause.EventNetworkPause)
 	}
 }
 
-func (e *Endpoint) updateNetworkPause() {
+func (e *Endpoint) updateNetworkPause(paused bool) {
 	e.stateAccess.Lock()
 	defer e.stateAccess.Unlock()
+	if paused != e.pause.IsNetworkPaused() {
+		return
+	}
 	if e.UsesKernel() {
-		err := e.kernelDevice.SetUp(!e.pause.IsNetworkPaused())
+		err := e.kernelDevice.SetUp(!paused)
 		if err != nil {
 			e.options.Logger.Error(E.Cause(err, "update kernel WireGuard interface state"))
 		}
@@ -564,7 +570,7 @@ func (e *Endpoint) updateNetworkPause() {
 	if e.device == nil {
 		return
 	}
-	if e.pause.IsNetworkPaused() {
+	if paused {
 		e.device.Down()
 	} else {
 		e.device.Up()

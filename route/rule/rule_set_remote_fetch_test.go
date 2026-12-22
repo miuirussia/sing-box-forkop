@@ -194,7 +194,7 @@ func TestRemoteRuleSetBodyLoads(t *testing.T) {
 		loaded, err := set.fetch(context.Background(), false)
 		require.NoError(t, err, "chunked=%v", chunked)
 		require.True(t, loaded)
-		require.Len(t, set.rules, 1)
+		require.Len(t, set.loadContent().rules, 1)
 		server.Close()
 	}
 }
@@ -244,7 +244,7 @@ func TestRemoteRuleSetClosedDuringDownload(t *testing.T) {
 	close(release)
 	require.ErrorIs(t, <-done, context.Canceled)
 	require.Zero(t, set.revision)
-	require.Empty(t, set.rules)
+	require.Empty(t, set.loadContent().rules)
 }
 
 type levelLog struct {
@@ -371,7 +371,7 @@ func TestRuleSetUpdaterRetriesASetThatStartedEmpty(t *testing.T) {
 	_, err := set.fetch(context.Background(), true)
 	require.Error(t, err)
 	set.startedEmpty = true
-	updater := NewRuleSetUpdater(set.ctx, []adapter.RuleSet{set})
+	updater := NewRuleSetUpdater(set.ctx, log.NewNOPFactory().NewLogger("test"), []adapter.RuleSet{set})
 	updater.Start()
 	defer updater.Close()
 	require.Eventually(t, func() bool { return !set.updatedAt().IsZero() }, 5*time.Second, 10*time.Millisecond)
@@ -405,7 +405,7 @@ func TestRuleSetUpdaterConcurrent(t *testing.T) {
 		set.updateInterval = time.Hour
 		sets[index] = set
 	}
-	updater := NewRuleSetUpdater(ctx, sets)
+	updater := NewRuleSetUpdater(ctx, log.NewNOPFactory().NewLogger("test"), sets)
 	started := time.Now()
 	updater.Start()
 	defer updater.Close()
@@ -454,7 +454,7 @@ func TestRuleSetUpdaterBigOneAtATime(t *testing.T) {
 		}
 		sets = append(sets, set)
 	}
-	updater := NewRuleSetUpdater(ctx, sets)
+	updater := NewRuleSetUpdater(ctx, log.NewNOPFactory().NewLogger("test"), sets)
 	require.Equal(t, []bool{true, true, true, true, true}, updater.updateAll([]int{0, 1, 2, 3, 4}))
 	require.EqualValues(t, 1, bigMost.Load(), "two big lists were downloaded at once")
 	require.EqualValues(t, 3, smallMost.Load())

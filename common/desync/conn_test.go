@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -145,5 +146,70 @@ func TestConnAssemblyTimeoutFlushesOriginal(t *testing.T) {
 func TestWriteAllRejectsZeroProgress(t *testing.T) {
 	if err := writeAll(&shortConn{}, []byte{1}); err != io.ErrShortWrite {
 		t.Fatal(err)
+	}
+}
+
+// A peer may reset as soon as it receives a send, before Write returns its count.
+type resetDuringWriteConn struct {
+	helloCapture
+	once         sync.Once
+	started      chan struct{}
+	release      chan struct{}
+	readObserved chan struct{}
+}
+
+func (c *resetDuringWriteConn) Write(b []byte) (int, error) {
+	c.once.Do(func() { close(c.started); <-c.release })
+	return len(b), nil
+}
+
+func (c *resetDuringWriteConn) Read([]byte) (int, error) {
+	<-c.started
+	close(c.readObserved)
+	return 0, syscall.ECONNRESET
+}
+
+func TestConnResetWaitsForSendEvidence(t *testing.T) {
+	target := &resetDuringWriteConn{started: make(chan struct{}), release: make(chan struct{}), readObserved: make(chan struct{})}
+	wrapped, err := NewConn(context.Background(), target, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(target.release) }) }
+	t.Cleanup(func() { release(); wrapped.Close() })
+	written := make(chan error, 1)
+	go func() { _, err := wrapped.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")); written <- err }()
+	read := make(chan error, 1)
+	go func() { _, err := wrapped.Read(make([]byte, 1)); read <- err }()
+	select {
+	case <-target.readObserved:
+	case <-time.After(time.Second):
+		t.Fatal("reset was not observed")
+	}
+	select {
+	case <-read:
+		t.Fatal("reset returned before the in-flight write published its byte count")
+	case <-time.After(20 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-read:
+		if !errors.Is(err, syscall.ECONNRESET) {
+			t.Fatal(err)
+		}
+		if !wrapped.(*Conn).ApplicationDataSent() {
+			t.Fatal("reset lost send evidence")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("reset stayed blocked after Write returned")
+	}
+	select {
+	case err := <-written:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("write did not complete")
 	}
 }

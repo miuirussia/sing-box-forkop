@@ -58,14 +58,15 @@ const (
 // INITIAL_WINDOW_SIZE 6291456, MAX_HEADER_LIST_SIZE 262144, connection
 // WINDOW_UPDATE 15663105. What stays Go's: the order of the settings
 // (2,4,5,6,1 instead of 1,2,4,6) and MAX_FRAME_SIZE, which x/net always sends;
-// it carries 16384, the spec default, because an unset MaxReadFrameSize clips
-// to the minimum. The windows are reachable only through net/http's HTTP2Config, hence
+// it carries 16384, the spec default, set explicitly so newer Go releases
+// preserve the same preface. The windows are reachable only through net/http's HTTP2Config, hence
 // ConfigureTransports; the http.Transport itself never dials. With Go 1.27
 // x/net/http2 wraps net/http's implementation; TestHTTP2Preface pins the
 // result.
 func newHTTP2Transport() (*http2.Transport, error) {
 	transport, err := http2.ConfigureTransports(&http.Transport{
 		HTTP2: &http.HTTP2Config{
+			MaxReadFrameSize:              16384,
 			MaxReceiveBufferPerStream:     chromeStreamWindow,
 			MaxReceiveBufferPerConnection: chromeConnectionWindow,
 		},
@@ -75,6 +76,7 @@ func newHTTP2Transport() (*http2.Transport, error) {
 	}
 	transport.DisableCompression = true
 	transport.AllowHTTP = false
+	transport.MaxReadFrameSize = 16384
 	transport.MaxHeaderListSize = chromeMaxHeaderListSize
 	transport.MaxDecoderHeaderTableSize = chromeHeaderTableSize
 	// One ClientConn is the whole session; the transport's pool is bypassed.

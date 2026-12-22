@@ -135,10 +135,13 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
 		excludeTypes:    excludedOutboundTypes(options.ExcludeTypes),
 		useAllProviders: options.UseAllProviders,
 	}
-	for i, tag := range outbound.tags {
-		if slices.Contains(outbound.tags[:i], tag) {
+	tagSet := make(map[string]struct{}, len(outbound.tags))
+	for _, tag := range outbound.tags {
+		_, loaded := tagSet[tag]
+		if loaded {
 			return nil, E.New("duplicate tag: ", tag)
 		}
+		tagSet[tag] = struct{}{}
 	}
 	return outbound, nil
 }
@@ -236,17 +239,17 @@ func (s *Selector) AttachConnection(closer io.Closer) func() {
 	return s.interruptGroup.Add(closer, true)
 }
 
-func (s *Selector) References() []string {
+func (s *Selector) References() ([]string, []string) {
 	selected := s.selected.Load()
 	if selected == nil {
 		s.access.RLock()
 		defer s.access.RUnlock()
 		if len(s.tags) == 0 {
-			return nil
+			return nil, nil
 		}
-		return s.tags[:1]
+		return slices.Clone(s.tags[:1]), nil
 	}
-	return []string{selected.Tag()}
+	return []string{selected.Tag()}, nil
 }
 
 func (s *Selector) ProviderDependencies() []string {

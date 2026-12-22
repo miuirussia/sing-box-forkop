@@ -323,8 +323,8 @@ func (s *Fallback) All() []string {
 
 // References keeps every candidate referenced, not only the selected one: a failed dial moves on
 // to the next candidate at once, and a backup without its idle connections would make that slower.
-func (s *Fallback) References() []string {
-	return s.All()
+func (s *Fallback) References() ([]string, []string) {
+	return s.All(), nil
 }
 
 func (s *Fallback) ProviderDependencies() []string {

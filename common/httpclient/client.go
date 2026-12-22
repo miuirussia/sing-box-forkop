@@ -31,6 +31,10 @@ func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, 
 	headers := options.Headers.Build()
 	host := headers.Get("Host")
 	headers.Del("Host")
+	var domainResolver string
+	if options.DomainResolver != nil {
+		domainResolver = options.DomainResolver.Server
+	}
 
 	var cheapRebuild bool
 	switch options.Engine {
@@ -46,6 +50,7 @@ func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, 
 			tag:             tag,
 			detour:          options.Detour,
 			detourNetworks:  transportNetworks(options),
+			domainResolver:  domainResolver,
 			defaultOutbound: options.DefaultOutbound,
 			factory: func() (innerTransport, error) {
 				return newAppleTransport(ctx, logger, rawDialer, options)
@@ -63,6 +68,8 @@ func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, 
 		Logger:               logger,
 		Options:              tlsOptions,
 		AllowEmptyServerName: true,
+		DomainResolver:       options.DomainResolver,
+		DirectResolver:       options.DirectResolver,
 	})
 	if err != nil {
 		return nil, err
@@ -79,6 +86,7 @@ func NewTransport(ctx context.Context, logger logger.ContextLogger, tag string, 
 		tag:             tag,
 		detour:          options.Detour,
 		detourNetworks:  transportNetworks(options),
+		domainResolver:  domainResolver,
 		defaultOutbound: options.DefaultOutbound,
 		factory: func() (innerTransport, error) {
 			return newTransport(rawDialer, baseTLSConfig, options)
@@ -109,11 +117,9 @@ func newTransport(rawDialer N.Dialer, baseTLSConfig tls.Config, options option.H
 			transport, err = newHTTP2FallbackTransport(rawDialer, baseTLSConfig, options.HTTP2Options)
 		}
 	case 3:
-		if baseTLSConfig != nil {
-			_, err = baseTLSConfig.STDConfig()
-			if err != nil {
-				return nil, err
-			}
+		_, err = baseTLSConfig.STDConfig()
+		if err != nil {
+			return nil, err
 		}
 		if options.DisableVersionFallback {
 			transport, err = newHTTP3Transport(rawDialer, baseTLSConfig, options.HTTP3Options)

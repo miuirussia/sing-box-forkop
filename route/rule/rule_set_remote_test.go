@@ -242,14 +242,15 @@ func TestRemoteRuleSetKeepsLastValidRulesOnParseFailure(t *testing.T) {
 	if err := ruleSet.loadBytes([]byte("{"), time.Now(), "invalid"); err == nil {
 		t.Fatal("expected invalid refresh to fail")
 	}
-	if ruleSet.revision != 1 || ruleSet.lastEtag != "valid" || len(ruleSet.rules) == 0 {
+	if ruleSet.revision != 1 || ruleSet.lastEtag != "valid" || len(ruleSet.loadContent().rules) == 0 {
 		t.Fatal("invalid refresh replaced the last valid rule-set")
 	}
 }
 
 func TestRemoteRuleSetCloseWaitsForUpdate(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	ruleSet := &RemoteRuleSet{ctx: ctx, cancel: cancel, rules: []adapter.HeadlessRule{nil}}
+	ruleSet := &RemoteRuleSet{ctx: ctx, cancel: cancel}
+	ruleSet.content.Store(&ruleSetContent{rules: []adapter.HeadlessRule{nil}})
 	ruleSet.updateAccess.Lock()
 	done := make(chan struct{})
 	go func() {
@@ -267,7 +268,7 @@ func TestRemoteRuleSetCloseWaitsForUpdate(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("rule-set close did not finish after the update completed")
 	}
-	if len(ruleSet.rules) != 0 {
+	if len(ruleSet.loadContent().rules) != 0 {
 		t.Fatal("rule-set update survived close")
 	}
 	if _, err := ruleSet.fetch(context.Background(), false); !errors.Is(err, context.Canceled) {
@@ -300,10 +301,10 @@ func TestRemoteRuleSetWithoutUpdateIntervalIsNotScheduled(t *testing.T) {
 	defer manual.Close()
 	scheduled := newRuleSet("scheduled", time.Hour)
 	defer scheduled.Close()
-	if updater := NewRuleSetUpdater(ctx, []adapter.RuleSet{manual}); updater != nil {
+	if updater := NewRuleSetUpdater(ctx, logger.NOP(), []adapter.RuleSet{manual}); updater != nil {
 		t.Fatal("a rule-set without update_interval was scheduled")
 	}
-	updater := NewRuleSetUpdater(ctx, []adapter.RuleSet{manual, scheduled})
+	updater := NewRuleSetUpdater(ctx, logger.NOP(), []adapter.RuleSet{manual, scheduled})
 	if updater == nil || len(updater.ruleSets) != 1 || updater.ruleSets[0] != scheduled {
 		t.Fatal("only the rule-set with update_interval must be scheduled")
 	}

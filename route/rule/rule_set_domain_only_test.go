@@ -155,6 +155,6 @@ func TestDNSRuleSetWithoutDomainOnlyKeepsAddressLimit(t *testing.T) {
 
 func newLocalIPCIDRRuleSetForTest(tag string, rules ...adapter.HeadlessRule) *LocalRuleSet {
 	ruleSet := newLocalRuleSetForTest(tag, rules...)
-	ruleSet.metadata = adapter.RuleSetMetadata{ContainsIPCIDRRule: true}
+	ruleSet.content.Store(&ruleSetContent{rules: ruleSet.loadContent().rules, metadata: adapter.RuleSetMetadata{ContainsIPCIDRRule: true}})
 	return ruleSet
 }

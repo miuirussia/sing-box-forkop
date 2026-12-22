@@ -26,7 +26,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	F "github.com/sagernet/sing/common/format"
+
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
@@ -52,17 +52,17 @@ type RemoteRuleSet struct {
 	httpClient     *http.Client
 	updateAccess   sync.Mutex
 	access         sync.RWMutex
-	rules          []adapter.HeadlessRule
-	metadata       adapter.RuleSetMetadata
-	ipCIDRExport   *ruleSetIPCIDRExport
-	contentFormat  string
-	revision       uint64
-	lastUpdated    time.Time
-	lastEtag       string
-	cacheFile      adapter.CacheFile
-	pauseManager   pause.Manager
-	callbacks      list.List[adapter.RuleSetUpdateCallback]
-	refs           atomic.Int32
+
+	content       atomic.Pointer[ruleSetContent]
+	ipCIDRExport  *ruleSetIPCIDRExport
+	contentFormat string
+	revision      uint64
+	lastUpdated   time.Time
+	lastEtag      string
+	cacheFile     adapter.CacheFile
+	pauseManager  pause.Manager
+	callbacks     list.List[adapter.RuleSetUpdateCallback]
+	refs          atomic.Int32
 	// the start had no list: the updater retries until the first download succeeds
 	startedEmpty bool
 	// the failed updates since the last success (see fetchFailed)
@@ -106,9 +106,7 @@ func (s *RemoteRuleSet) Name() string {
 }
 
 func (s *RemoteRuleSet) String() string {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return strings.Join(F.MapToString(s.rules), " ")
+	return s.loadContent().String()
 }
 
 func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
@@ -156,9 +154,7 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 }
 
 func (s *RemoteRuleSet) Metadata() adapter.RuleSetMetadata {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return s.metadata
+	return s.loadContent().metadata
 }
 
 func (s *RemoteRuleSet) ProviderSnapshot() adapter.RuleSetProviderSnapshot {
@@ -188,9 +184,7 @@ func (s *RemoteRuleSet) updatedAt() time.Time {
 }
 
 func (s *RemoteRuleSet) ExtractIPSet() []*netipx.IPSet {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return common.FlatMap(s.rules, extractIPSetFromRule)
+	return common.FlatMap(s.loadContent().rules, extractIPSetFromRule)
 }
 
 func (s *RemoteRuleSet) IncRef() {
@@ -207,7 +201,7 @@ func (s *RemoteRuleSet) Cleanup() {
 	s.access.Lock()
 	defer s.access.Unlock()
 	if s.refs.Load() == 0 {
-		s.rules = nil
+		s.content.Store(&ruleSetContent{metadata: s.loadContent().metadata})
 	}
 }
 
@@ -245,10 +239,9 @@ func (s *RemoteRuleSet) loadBytes(content []byte, lastUpdated time.Time, lastEta
 		ipCIDRExport = buildRuleSetIPCIDRExport(plainRuleSet.Rules)
 	}
 	s.access.Lock()
-	s.metadata = metadata
 	s.ipCIDRExport = ipCIDRExport
 	s.contentFormat = contentFormat
-	s.rules = rules
+	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
 	s.lastUpdated = lastUpdated
 	s.lastEtag = lastEtag
 	s.revision++
@@ -570,20 +563,20 @@ func (s *RemoteRuleSet) Close() error {
 	s.cancel()
 	s.updateAccess.Lock()
 	s.access.Lock()
-	s.rules = nil
+	s.content.Store(&ruleSetContent{metadata: s.loadContent().metadata})
 	s.access.Unlock()
 	s.updateAccess.Unlock()
 	return nil
 }
 
 func (s *RemoteRuleSet) Match(metadata *adapter.InboundContext) bool {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return matchAnyHeadlessRule(s.rules, metadata)
+	return s.loadContent().Match(metadata)
 }
 
-func (s *RemoteRuleSet) mergeableRule() *DefaultHeadlessRule {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return mergeableRuleIn(s.rules)
+func (s *RemoteRuleSet) loadContent() *ruleSetContent {
+	content := s.content.Load()
+	if content == nil {
+		return &emptyRuleSetContent
+	}
+	return content
 }

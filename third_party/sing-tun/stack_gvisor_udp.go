@@ -93,9 +93,11 @@ func (f *UDPForwarder) PreparePacketConnection(source M.Socksaddr, destination M
 		})
 		return false, nil, nil, nil
 	}
+	// Rejection can restructure the saved packet while NAT copies the payload.
+	// Give the asynchronous handler its own packet metadata and chunk references.
 	writer := &UDPBackWriter{
 		stack:         f.stack,
-		packet:        userData.(*stack.PacketBuffer).IncRef(),
+		packet:        userData.(*stack.PacketBuffer).Clone(),
 		source:        AddressFromAddr(source.Addr),
 		sourcePort:    source.Port,
 		sourceNetwork: sourceNetwork,

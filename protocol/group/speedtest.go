@@ -349,7 +349,7 @@ func (s *SpeedTest) Selected(network string) adapter.Outbound {
 	}
 	return s.selector.Selected(network)
 }
-func (s *SpeedTest) References() []string {
+func (s *SpeedTest) References() ([]string, []string) {
 	result := []string{}
 	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
 		if selected := s.Selected(network); selected != nil && !slices.Contains(result, selected.Tag()) {
@@ -357,9 +357,9 @@ func (s *SpeedTest) References() []string {
 		}
 	}
 	if len(result) == 0 {
-		return s.All()
+		return s.All(), nil
 	}
-	return result
+	return result, nil
 }
 func (s *SpeedTest) ProviderDependencies() []string { return s.selector.ProviderDependencies() }
 func (s *SpeedTest) AttachConnection(closer io.Closer) func() {
@@ -536,7 +536,8 @@ func (s *SpeedTest) prepareDependencies(ctx context.Context) {
 			tags = append(tags, group.All()...)
 		}
 		if referrer, ok := member.(adapter.Referrer); ok {
-			tags = append(tags, referrer.References()...)
+			references, _ := referrer.References()
+			tags = append(tags, references...)
 		}
 		for _, tag := range tags {
 			if dependency, loaded := s.selector.outbound.Outbound(tag); loaded {

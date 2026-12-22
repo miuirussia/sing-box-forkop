@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-box/common/tlsspoof"
@@ -48,6 +49,7 @@ type Conn struct {
 	changed             chan struct{}
 	incomingTTL         int
 	applicationSent     atomic.Bool
+	applicationWriteMu  sync.Mutex
 }
 
 // ApplicationDataSent excludes buffered acceptance and fake-only sends. It is
@@ -59,6 +61,11 @@ func (c *Conn) ApplicationDataSent() bool {
 type applicationWriter struct{ conn *Conn }
 
 func (w applicationWriter) Write(b []byte) (int, error) {
+	if w.conn.applicationSent.Load() {
+		return w.conn.Conn.Write(b)
+	}
+	w.conn.applicationWriteMu.Lock()
+	defer w.conn.applicationWriteMu.Unlock()
 	n, err := w.conn.Conn.Write(b)
 	if n > 0 {
 		w.conn.applicationSent.Store(true)
@@ -125,7 +132,14 @@ func (c *Conn) Read(b []byte) (int, error) {
 	if c.raw != nil {
 		return c.raw.Read(b)
 	}
-	return c.Conn.Read(b)
+	n, err := c.Conn.Read(b)
+	if errors.Is(err, syscall.ECONNRESET) && !c.applicationSent.Load() {
+		// The peer can receive bytes and reset while Write is still returning.
+		// Publish its actual byte count before Adaptive observes the reset.
+		c.applicationWriteMu.Lock()
+		c.applicationWriteMu.Unlock()
+	}
+	return n, err
 }
 
 func (c *Conn) Write(b []byte) (int, error) {

@@ -1017,7 +1017,7 @@ func TestDetourRecoverySharesNewUDPProbes(t *testing.T) {
 	})
 }
 
-func (o *referrerDetourOutbound) References() []string { return o.references }
+func (o *referrerDetourOutbound) References() ([]string, []string) { return o.references, nil }
 
 func TestDetourRecoveryFollowsReferrerOnlyActiveDependencies(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -3,9 +3,12 @@ package rule
 import (
 	"bytes"
 	"context"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/stretchr/testify/require"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
@@ -81,4 +84,26 @@ func TestLocalAutoRuleSetIgnoresFileExtension(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLocalRuleSetWatcherUpdatesUnreferencedExport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rules.txt")
+	require.NoError(t, os.WriteFile(path, []byte("example.com\n"), 0o600))
+	ruleSet, err := NewLocalRuleSet(context.Background(), logger.NOP(), "export", option.RuleSet{
+		Type:         C.RuleSetTypeLocal,
+		Tag:          []string{"export"},
+		Format:       C.RuleSetFormatAuto,
+		LocalOptions: option.LocalRuleSet{Path: path},
+	})
+	require.NoError(t, err)
+	defer ruleSet.Close()
+	updater := NewRuleSetUpdater(context.Background(), logger.NOP(), []adapter.RuleSet{ruleSet})
+	require.NotNil(t, updater)
+	updater.Start()
+	defer updater.Close()
+	require.NoError(t, os.WriteFile(path, []byte("192.0.2.0/24\n"), 0o600))
+	require.Eventually(t, func() bool {
+		snapshot := ruleSet.ProviderSnapshot()
+		return len(snapshot.IPCIDR.IPv4) == 1 && snapshot.IPCIDR.IPv4[0] == "192.0.2.0/24"
+	}, 5*time.Second, 10*time.Millisecond)
 }

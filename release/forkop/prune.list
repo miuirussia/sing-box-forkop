@@ -26,6 +26,7 @@ Makefile
 .github/workflows/stale.yml
 .github/workflows/test.yml
 .github/ISSUE_TEMPLATE
+.github/cronet_get_openwrt.patch
 .github/build_alpine_apk.sh
 .github/build_openwrt_apk.sh
 .github/deb2ipk.sh
@@ -336,3 +337,12 @@ third_party/cronet-go/Makefile
 third_party/cronet-go/README.md
 third_party/cronet-go/dummy.go
 third_party/cronet-go/include/dummy.go
+
+# Linux-only Forkop transports added after the initial platform pruning.
+common/desync/oob_other.go
+common/desync/presyn_other.go
+common/desync/socket_other.go
+common/tlsspoof/desync_other.go
+common/tlsspoof/udp_other.go
+transport/wireguard/device_kernel_stub.go
+transport/wireguard/device_system_other.go

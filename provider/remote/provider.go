@@ -200,16 +200,16 @@ func (s *ProviderRemote) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	return s.Adapter.Start()
 }
 
-func (s *ProviderRemote) References() []string {
-	references := s.Adapter.References()
+func (s *ProviderRemote) References() ([]string, []string) {
+	references, dnsServers := s.Adapter.References()
 	if s.downloadDetour != "" {
-		return append(references, s.downloadDetour)
+		return append(references, s.downloadDetour), dnsServers
 	}
 	defaultOutbound := s.outbound.Default()
 	if defaultOutbound == nil {
-		return references
+		return references, nil
 	}
-	return append(references, defaultOutbound.Tag())
+	return append(references, defaultOutbound.Tag()), dnsServers
 }
 
 // Update logs a failure for the schedule and the Clash API alike, since only the log names the
