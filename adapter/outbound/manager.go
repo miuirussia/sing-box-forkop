@@ -155,7 +155,16 @@ func (m *Manager) startOutbounds(scope *adapter.Scope, outbounds []adapter.Outbo
 					}
 				}
 			}
-			return m.provider.StartProvider(provider)
+			if err := m.provider.StartProvider(provider); err != nil {
+				return err
+			}
+			// Cached members were visited before starting the provider. A cold
+			// fetch starts new members through the current stage before publishing
+			// them. Don't start them again when another group uses this provider.
+			for _, member := range provider.Outbounds() {
+				started["outbound/"+member.Tag()] = true
+			}
+			return nil
 		})
 	}
 	startOutbound = func(tag string) error {
