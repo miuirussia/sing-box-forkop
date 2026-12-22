@@ -1,5 +1,5 @@
 // Package phobos implements the WireGuard transport of Ground-Zerro/Phobos.
-// Wire format reference: Phobos commit 22aedefda053062dc58c036072d2da6e216d5a34.
+// Wire format reference: Phobos 1.5.0, commit 678e03d944ee300605492317c2df4f8060ef4c2b.
 package phobos
 
 import (

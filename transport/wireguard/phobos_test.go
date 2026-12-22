@@ -32,9 +32,21 @@ func TestPhobosInterop(t *testing.T) {
 	if binary == "" {
 		t.Skip("set PHOBOS_OBFUSCATOR to upstream wg-obfuscator")
 	}
-	for _, mode := range []string{"STUN", "NONE", "AUTO", "MEDIA"} {
+	for _, modes := range []struct {
+		client string
+		server string
+	}{
+		{client: "STUN", server: "STUN"},
+		{client: "NONE", server: "NONE"},
+		{client: "AUTO", server: "AUTO"},
+		{client: "MEDIA", server: "MEDIA"},
+		{client: "STUN", server: "AUTO"},
+		{client: "NONE", server: "AUTO"},
+		{client: "MEDIA", server: "AUTO"},
+	} {
+		mode := modes.client
 		for _, partial := range []int{0, 16} {
-			t.Run(fmt.Sprintf("%s/%d", mode, partial), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/%s/%d", mode, modes.server, partial), func(t *testing.T) {
 				ctx := pause.WithDefaultManager(context.Background())
 				clientPrivate, clientPublic := testKeyPair(t)
 				serverPrivate, serverPublic := testKeyPair(t)
@@ -54,7 +66,14 @@ func TestPhobosInterop(t *testing.T) {
 				if mode == "MEDIA" && partial == 0 {
 					effectivePartial = 16
 				}
-				cmd := exec.Command(binary, "-p", fmt.Sprint(obfuscatorPort), "-t", fmt.Sprintf("127.0.0.1:%d", serverPort), "-k", "interop-key", "-a", mode, "-O", fmt.Sprint(effectivePartial), "-T", "1")
+				cmd := exec.Command(binary,
+					"-p", fmt.Sprint(obfuscatorPort),
+					"-t", fmt.Sprintf("127.0.0.1:%d", serverPort),
+					"-k", "interop-key",
+					"-a", modes.server,
+					"-O", fmt.Sprint(effectivePartial),
+					"-T", "1",
+				)
 				logFile, err := os.CreateTemp(t.TempDir(), "obfuscator-log")
 				if err != nil {
 					t.Fatal(err)

@@ -132,7 +132,7 @@ sing-box geodata export --kind geosite --file geosite.dat --index index.json --t
 - Для MEDIA доступны `media_pt` (0–127), `media_ssrc` (uint32) и `media_clock` (0–1000 кадров/с). Ноль выбирает пресет для `media_pt` и `media_clock` и случайное значение для `media_ssrc`.
 - Настройки обфускации общие для всех пиров endpoint. `reserved` должен содержать только нули. MTU по умолчанию 1280.
 
-Поддерживается клиент WireGuard-пресетов [Phobos версии 22aedef](https://github.com/Ground-Zerro/Phobos/tree/22aedefda053062dc58c036072d2da6e216d5a34/src/phobos-obfuscator). Чтобы проверить совместимость, соберите `transport/phobos/testdata/reference.c` с `-I`, указывающим на каталог обфускатора этой версии. Укажите путь к собранному файлу в `PHOBOS_REFERENCE`, а к оригинальному `wg-obfuscator` в `PHOBOS_OBFUSCATOR`.
+Поддерживается клиент WireGuard-пресетов [Phobos 1.5.0 (678e03d)](https://github.com/Ground-Zerro/Phobos/tree/678e03d944ee300605492317c2df4f8060ef4c2b/src/phobos-obfuscator). Чтобы проверить совместимость, соберите `transport/phobos/testdata/reference.c` с `-I`, указывающим на каталог обфускатора этой версии. Укажите путь к собранному файлу в `PHOBOS_REFERENCE`, а к оригинальному `wg-obfuscator` в `PHOBOS_OBFUSCATOR`.
 
 ```sh
 go test -race -ldflags=-checklinkname=0 -tags with_wireguard,with_gvisor,badlinkname,with_utls ./transport/phobos ./transport/wireguard ./protocol/wireguard ./include

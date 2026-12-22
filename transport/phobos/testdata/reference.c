@@ -1,5 +1,5 @@
 /* Compile with -I pointing at src/phobos-obfuscator from Phobos
- * 22aedefda053062dc58c036072d2da6e216d5a34. No upstream source is vendored.
+ * 678e03d944ee300605492317c2df4f8060ef4c2b (1.5.0). No upstream source is vendored.
  * Usage: reference encode|decode key partial hex
  */
 #include <stdio.h>

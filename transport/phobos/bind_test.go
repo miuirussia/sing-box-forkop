@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/wireguard-go/conn"
@@ -129,5 +131,77 @@ func TestInvalidFraming(t *testing.T) {
 	binary.BigEndian.PutUint16(packet[22:], 100)
 	if got := b.unwrap(packet, testEndpoint{}); len(got) != 0 {
 		t.Fatal("accepted oversized attribute")
+	}
+}
+
+func TestSTUNReplyLimit(t *testing.T) {
+	for _, mode := range []string{"STUN", "MEDIA"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				inner := new(testBind)
+				b := NewBind(inner, Options{Key: "test", Masking: mode})
+				if _, _, err := b.Open(0); err != nil {
+					t.Fatal(err)
+				}
+				defer b.Close()
+				standard := conn.NewStdNetBind(nil)
+				unknown := make([]conn.Endpoint, 2)
+				for i, address := range []string{"127.0.0.1:2345", "127.0.0.1:3456"} {
+					var err error
+					unknown[i], err = standard.ParseEndpoint(address)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := range 100 {
+					request := stun(1, nil)
+					if got := b.unwrap(bytes.Clone(request), unknown[i%len(unknown)]); len(got) != 0 {
+						t.Fatal("STUN request delivered to WireGuard")
+					}
+					if i < 50 {
+						response := inner.sent[i]
+						if binary.BigEndian.Uint16(response) != 0x101 || !bytes.Equal(response[8:20], request[8:20]) {
+							t.Fatal("invalid STUN binding response")
+						}
+					}
+				}
+				if got := len(inner.sent); got != 50 {
+					t.Fatalf("unbound replies in one second: got %d, want 50", got)
+				}
+				if err := b.Send([][]byte{{4, 0, 0, 0}}, testEndpoint{}, 0); err != nil {
+					t.Fatal(err)
+				}
+				before := len(inner.sent)
+				for range 60 {
+					b.unwrap(stun(1, nil), testEndpoint{})
+				}
+				if got := len(inner.sent) - before; got != 60 {
+					t.Fatalf("known peer replies: got %d, want 60", got)
+				}
+				b.unwrap(stun(1, nil), unknown[0])
+				if len(inner.sent) != before+60 {
+					t.Fatal("known peer reset the unbound reply limit")
+				}
+				time.Sleep(time.Second)
+				before = len(inner.sent)
+				for range 60 {
+					b.unwrap(stun(1, nil), unknown[0])
+				}
+				if got := len(inner.sent) - before; got != 50 {
+					t.Fatalf("unbound replies after one second: got %d, want 50", got)
+				}
+				if err := b.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := b.Open(0); err != nil {
+					t.Fatal(err)
+				}
+				before = len(inner.sent)
+				b.unwrap(stun(1, nil), unknown[0])
+				if len(inner.sent) != before+1 {
+					t.Fatal("reply limit survived reopen")
+				}
+			})
+		})
 	}
 }

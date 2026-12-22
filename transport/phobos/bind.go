@@ -12,7 +12,10 @@ import (
 	"github.com/sagernet/wireguard-go/conn"
 )
 
-const cookie = 0x2112a442
+const (
+	cookie                   = 0x2112a442
+	stunUnboundRepliesPerSec = 50
+)
 
 type peerState struct {
 	endpoint  conn.Endpoint
@@ -27,11 +30,13 @@ type peerState struct {
 // Bind applies obfuscation outside the WireGuard bind, including UDP detours.
 type Bind struct {
 	conn.Bind
-	options Options
-	access  sync.Mutex
-	peers   map[string]*peerState
-	done    chan struct{}
-	stopped chan struct{}
+	options     Options
+	access      sync.Mutex
+	peers       map[string]*peerState
+	done        chan struct{}
+	stopped     chan struct{}
+	stunWindow  time.Time
+	stunReplies int
 }
 
 func NewBind(inner conn.Bind, options Options) *Bind { return &Bind{Bind: inner, options: options} }
@@ -47,6 +52,8 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	b.peers = make(map[string]*peerState)
 	b.done = make(chan struct{})
 	b.stopped = make(chan struct{})
+	b.stunWindow = time.Time{}
+	b.stunReplies = 0
 	done, stopped := b.done, b.stopped
 	b.access.Unlock()
 	for i, fn := range fns {
@@ -188,6 +195,28 @@ func stun(kind uint16, payload []byte) []byte {
 	}
 	return out
 }
+
+func (b *Bind) allowSTUNReply(ep conn.Endpoint) bool {
+	b.access.Lock()
+	defer b.access.Unlock()
+	if b.done == nil {
+		return false
+	}
+	if b.peers[ep.DstToString()] != nil {
+		return true
+	}
+	now := time.Now()
+	if now.Sub(b.stunWindow) >= time.Second {
+		b.stunWindow = now
+		b.stunReplies = 0
+	}
+	if b.stunReplies >= stunUnboundRepliesPerSec {
+		return false
+	}
+	b.stunReplies++
+	return true
+}
+
 func (b *Bind) unwrap(packet []byte, ep conn.Endpoint) []byte {
 	masking := b.options.Masking
 	if masking == "STUN" || masking == "MEDIA" {
@@ -198,6 +227,9 @@ func (b *Bind) unwrap(packet []byte, ep conn.Endpoint) []byte {
 			kind := binary.BigEndian.Uint16(packet)
 			switch kind {
 			case 1:
+				if !b.allowSTUNReply(ep) {
+					return nil
+				}
 				// Match upstream's fingerprint calculation before setting message length.
 				response := stun(1, nil)
 				copy(response[8:20], packet[8:20])
