@@ -51,6 +51,34 @@ func TestAmneziaHeaderProtectionKeyLength(t *testing.T) {
 	}
 }
 
+func TestAmneziaRelayValidation(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		peer PeerOptions
+		want string
+	}{
+		{name: "invalid key encoding", peer: PeerOptions{RelayKey: "!"}, want: "decode relay key"},
+		{
+			name: "short key",
+			peer: PeerOptions{RelayKey: base64.StdEncoding.EncodeToString(make([]byte, 31))},
+			want: "relay key length",
+		},
+		{name: "invalid path", peer: PeerOptions{RelayPath: "zz"}, want: "decode relay path"},
+		{name: "odd path", peer: PeerOptions{RelayPath: "a"}, want: "decode relay path"},
+		{name: "long path", peer: PeerOptions{RelayPath: strings.Repeat("ab", 65)}, want: "longer than 64 bytes"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := NewEndpoint(EndpointOptions{
+				PrivateKey: base64.StdEncoding.EncodeToString(make([]byte, 32)),
+				Peers:      []PeerOptions{test.peer},
+			})
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("expected %q, got %v", test.want, err)
+			}
+		})
+	}
+}
+
 type addressFamilyTestDevice struct {
 	Device
 	calls int

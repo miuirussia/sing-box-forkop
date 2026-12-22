@@ -101,7 +101,7 @@ func unmaskType(t *testing.T, key, pkt []byte, offset int) uint32 {
 // newAWG3DevicePair brings up two peered devices with the AWG 3.1 parameter
 // set; keyA/keyB are the header-protection keys of each side (normally the
 // same), tapA (optional) sees A's outgoing datagrams.
-func newAWG3DevicePair(t *testing.T, keyA, keyB []byte, tapA *wireTap) *paddedPair {
+func newAWG3DevicePair(t *testing.T, keyA, keyB []byte, tapA *wireTap, peerLines ...string) *paddedPair {
 	t.Helper()
 
 	skA, err := newPrivateKey()
@@ -130,6 +130,7 @@ func newAWG3DevicePair(t *testing.T, keyA, keyB []byte, tapA *wireTap) *paddedPa
 	cfgA := "private_key=" + hex.EncodeToString(skA[:]) + "\n" + awg3DeviceLines(keyA) +
 		fmt.Sprintf("replace_peers=true\npublic_key=%s\nendpoint=127.0.0.1:2\nallowed_ip=%s/32\npersistent_keepalive_interval=25-35\n",
 			hex.EncodeToString(pkB[:]), testIPB)
+	cfgA += strings.Join(peerLines, "\n")
 	cfgB := "private_key=" + hex.EncodeToString(skB[:]) + "\n" + awg3DeviceLines(keyB) +
 		fmt.Sprintf("replace_peers=true\npublic_key=%s\nendpoint=127.0.0.1:1\nallowed_ip=%s/32\n",
 			hex.EncodeToString(pkA[:]), testIPA)

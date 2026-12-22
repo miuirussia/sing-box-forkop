@@ -98,6 +98,19 @@ func TestKernelWireGuardFallback(t *testing.T) {
 	}
 }
 
+func TestKernelAmneziaRelayFallback(t *testing.T) {
+	for _, peer := range []peerConfig{{relayKeyHex: strings.Repeat("ab", 32)}, {relayPath: "0102"}} {
+		endpoint := &Endpoint{
+			options: EndpointOptions{Context: context.Background(), KernelKind: C.TypeAmneziaWG},
+			peers:   []peerConfig{peer},
+		}
+		_, err := startKernelDevice(endpoint)
+		if !errors.Is(err, errKernelUnavailable) || !strings.Contains(err.Error(), "relay path") {
+			t.Fatalf("expected userspace fallback for relay configuration, got %v", err)
+		}
+	}
+}
+
 func TestKernelWireGuardTunnel(t *testing.T) {
 	if os.Getenv("SING_BOX_TEST_KERNEL_WIREGUARD") == "" {
 		t.Skip("set SING_BOX_TEST_KERNEL_WIREGUARD inside a Linux network namespace with CAP_NET_ADMIN and CAP_SYS_ADMIN")

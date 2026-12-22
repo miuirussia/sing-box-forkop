@@ -49,6 +49,8 @@ type PeerOptions struct {
 	Endpoint                    M.Socksaddr
 	PublicKey                   string
 	PreSharedKey                string
+	RelayKey                    string
+	RelayPath                   string
 	AllowedIPs                  []netip.Prefix
 	PersistentKeepaliveInterval *option.Range[uint32]
 	Reserved                    []uint8

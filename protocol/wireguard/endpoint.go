@@ -245,6 +245,8 @@ func newEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 				Endpoint:                    M.ParseSocksaddrHostPort(it.Address, it.Port),
 				PublicKey:                   it.PublicKey,
 				PreSharedKey:                it.PreSharedKey,
+				RelayKey:                    it.RelayKey,
+				RelayPath:                   it.RelayPath,
 				AllowedIPs:                  it.AllowedIPs,
 				PersistentKeepaliveInterval: it.PersistentKeepaliveInterval,
 				Reserved:                    it.Reserved,

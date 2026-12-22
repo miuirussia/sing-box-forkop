@@ -108,6 +108,26 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
 			}
 			peer.preSharedKeyHex = hex.EncodeToString(preSharedKeyBytes)
 		}
+		if rawPeer.RelayKey != "" {
+			relayKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.RelayKey)
+			if err != nil {
+				return nil, E.Cause(err, "decode relay key for peer ", peerIndex)
+			}
+			if len(relayKeyBytes) != device.HeaderCipherKeySize {
+				return nil, E.New("bad relay key length for peer ", peerIndex, ": ", len(relayKeyBytes))
+			}
+			peer.relayKeyHex = hex.EncodeToString(relayKeyBytes)
+		}
+		if rawPeer.RelayPath != "" {
+			relayPath, err := hex.DecodeString(rawPeer.RelayPath)
+			if err != nil {
+				return nil, E.Cause(err, "decode relay path for peer ", peerIndex)
+			}
+			if len(relayPath) > device.RelayPathMax {
+				return nil, E.New("relay path is longer than ", device.RelayPathMax, " bytes for peer ", peerIndex)
+			}
+			peer.relayPath = hex.EncodeToString(relayPath)
+		}
 		if len(rawPeer.AllowedIPs) == 0 {
 			return nil, E.New("missing allowed ips for peer ", peerIndex)
 		}
@@ -582,6 +602,8 @@ type peerConfig struct {
 	endpoint        netip.AddrPort
 	publicKeyHex    string
 	preSharedKeyHex string
+	relayKeyHex     string
+	relayPath       string
 	allowedIPs      []netip.Prefix
 	keepalive       *option.Range[uint32]
 	reserved        [3]uint8
@@ -595,6 +617,12 @@ func (c peerConfig) GenerateIpcLines() string {
 	}
 	if c.preSharedKeyHex != "" {
 		ipcLines.WriteString("\npreshared_key=" + c.preSharedKeyHex)
+	}
+	if c.relayKeyHex != "" {
+		ipcLines.WriteString("\nrelay_key=" + c.relayKeyHex)
+	}
+	if c.relayPath != "" {
+		ipcLines.WriteString("\nrelay_path=" + c.relayPath)
 	}
 	for _, allowedIP := range c.allowedIPs {
 		ipcLines.WriteString("\nallowed_ip=" + allowedIP.String())

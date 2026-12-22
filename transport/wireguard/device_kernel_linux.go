@@ -65,6 +65,9 @@ func startKernelDevice(endpoint *Endpoint) (_ kernelDevice, err error) {
 		}
 	}
 	for _, peer := range endpoint.peers {
+		if peer.relayKeyHex != "" || peer.relayPath != "" {
+			return nil, fmt.Errorf("%w: a peer uses an AmneziaWG relay path", errKernelUnavailable)
+		}
 		if peer.reserved != ([3]uint8{}) {
 			return nil, fmt.Errorf("%w: a peer uses reserved bytes", errKernelUnavailable)
 		}

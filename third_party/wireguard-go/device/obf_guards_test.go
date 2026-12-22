@@ -9,7 +9,6 @@ package device
 
 import (
 	"context"
-	"encoding/hex"
 	"fmt"
 	"testing"
 )
@@ -61,58 +60,41 @@ func TestMagicHeaderGenerateFullRange(t *testing.T) {
 	}
 }
 
-// TestJunkSwappedBounds brings up a device pair whose junk config has
-// jmin > jmax (passes per-field UAPI validation); without the swap guard
-// the first handshake panics rand.Int with a non-positive bound.
+// Invalid junk bounds must leave all staged parameters unchanged.
 func TestJunkSwappedBounds(t *testing.T) {
-	skA, err := newPrivateKey()
-	if err != nil {
-		t.Fatalf("newPrivateKey A: %v", err)
+	bind, _ := newChanBindPair()
+	dev := NewDevice(context.Background(), newChanTun(), bind, NewLogger(LogLevelError, "dev: "), 1)
+	t.Cleanup(dev.Close)
+	if err := dev.IpcSet("jc=2\njmin=50\njmax=100\ns1=15\n"); err != nil {
+		t.Fatal(err)
 	}
-	skB, err := newPrivateKey()
-	if err != nil {
-		t.Fatalf("newPrivateKey B: %v", err)
+	for _, config := range []string{
+		"jc=3\njmin=101\ns1=20\n",
+		"jc=3\njmax=49\ns1=20\n",
+		"jc=3\njmin=500\njmax=100\ns1=20\n\n",
+	} {
+		before, err := dev.IpcGet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dev.IpcSet(config); err == nil {
+			t.Fatalf("invalid bounds accepted: %q", config)
+		}
+		after, err := dev.IpcGet()
+		if err != nil || after != before {
+			t.Fatalf("rejected junk update changed the device: %v", err)
+		}
 	}
-	pkA := skA.publicKey()
-	pkB := skB.publicKey()
-
-	bindA, bindB := newChanBindPair()
-	tunA := newChanTun()
-	tunB := newChanTun()
-
-	devA := NewDevice(context.Background(), tunA, bindA, NewLogger(LogLevelError, "devA: "), 1)
-	devB := NewDevice(context.Background(), tunB, bindB, NewLogger(LogLevelError, "devB: "), 1)
-	t.Cleanup(devA.Close)
-	t.Cleanup(devB.Close)
-
-	// jmin deliberately greater than jmax: each field alone is valid.
-	junk := "jc=2\njmin=100\njmax=50\n"
-	cfgA := fmt.Sprintf(
-		"private_key=%s\n%sreplace_peers=true\npublic_key=%s\nendpoint=127.0.0.1:2\nallowed_ip=%s/32\n",
-		hex.EncodeToString(skA[:]), junk, hex.EncodeToString(pkB[:]), testIPB)
-	cfgB := fmt.Sprintf(
-		"private_key=%s\n%sreplace_peers=true\npublic_key=%s\nendpoint=127.0.0.1:1\nallowed_ip=%s/32\n",
-		hex.EncodeToString(skB[:]), junk, hex.EncodeToString(pkA[:]), testIPA)
-
-	if err := devA.IpcSet(cfgA); err != nil {
-		t.Fatalf("IpcSet A: %v", err)
+	// Raise both bounds in one update, then use an equal-bound range.
+	for _, config := range []string{"jmin=500\njmax=1000\n", "jmax=500\n"} {
+		if err := dev.IpcSet(config); err != nil {
+			t.Fatal(err)
+		}
+		for _, packet := range dev.JunkPackets() {
+			size := len(packet) - MessageEncapsulatingTransportSize
+			if size < 500 || size > int(dev.junk.max.Load()) {
+				t.Fatalf("junk packet size = %d", size)
+			}
+		}
 	}
-	if err := devB.IpcSet(cfgB); err != nil {
-		t.Fatalf("IpcSet B: %v", err)
-	}
-
-	if err := devA.Up(); err != nil {
-		t.Fatalf("Up A: %v", err)
-	}
-	if err := devB.Up(); err != nil {
-		t.Fatalf("Up B: %v", err)
-	}
-
-	// Drive a packet end-to-end: the handshake (junk packets included)
-	// must complete without panicking the process.
-	pkt := buildIPv4Packet(testIPA, testIPB, 28)
-	devA.InputPacket(testIPB.AsSlice(), [][]byte{pkt})
-	awaitPacket(t, tunB, pkt, func() {
-		devA.InputPacket(testIPB.AsSlice(), [][]byte{pkt})
-	})
 }

@@ -266,8 +266,8 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 			sendBuffer = append(sendBuffer, buf)
 		}
 	}
-	for _, ipacket := range peer.device.ipackets {
-		if ipacket != nil {
+	for i := range peer.device.ipackets {
+		if ipacket := peer.device.ipackets[i].Load(); ipacket != nil {
 			buf := make([]byte, MessageEncapsulatingTransportSize+ipacket.ObfuscatedLen(0))
 			ipacket.Obfuscate(buf[MessageEncapsulatingTransportSize:], nil)
 			sendBuffer = append(sendBuffer, buf)
@@ -278,8 +278,10 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 
 	// lx: AmneziaWG datagram layout: [S1 random padding][initiation][random
 	// trailer]. The padding's first 12 bytes are the header-protection nonce.
+	relay := peer.relay.Load()
+	tailSize := relay.TailSize()
 	padding := int(peer.device.paddings.init.Load())
-	trailerLen := max(peer.randomTrailer(padding+MessageInitiationSize), 0)
+	trailerLen := tailSize + max(peer.randomTrailer(padding+MessageInitiationSize+tailSize), 0)
 
 	sendBuf := make([]byte, MessageEncapsulatingTransportSize+padding+MessageInitiationSize+trailerLen)
 	buf := sendBuf[MessageEncapsulatingTransportSize:]
@@ -307,6 +309,9 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	}
 
 	rand.Read(buf[padding+MessageInitiationSize:])
+	if err := relay.Seal(buf); err != nil {
+		return err
+	}
 
 	sendBuffer = append(sendBuffer, sendBuf)
 

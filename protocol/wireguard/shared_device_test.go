@@ -83,6 +83,8 @@ func TestSharedDeviceKeyCoversEverySetting(t *testing.T) {
 		},
 		"peer address": func(c *deviceConfiguration) { c.Options.Peers[0].Address = "203.0.113.2" },
 		"peer key":     func(c *deviceConfiguration) { c.Options.Peers[0].PublicKey = "other-server-key" },
+		"relay key":    func(c *deviceConfiguration) { c.Options.Peers[0].RelayKey = "relay-key" },
+		"relay path":   func(c *deviceConfiguration) { c.Options.Peers[0].RelayPath = "010203" },
 		"obfuscation":  func(c *deviceConfiguration) { c.Amnezia.S4 = 16 },
 	} {
 		t.Run(name, func(t *testing.T) {

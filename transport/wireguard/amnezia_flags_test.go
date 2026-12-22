@@ -5,6 +5,7 @@ package wireguard
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"net/netip"
 	"strings"
 	"testing"
@@ -25,6 +26,12 @@ func TestAmneziaFlagsReachDevice(t *testing.T) {
 		Dialer:     direct,
 		Address:    []netip.Prefix{netip.MustParsePrefix("10.0.0.2/32")},
 		PrivateKey: base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 32))),
+		Peers: []PeerOptions{{
+			PublicKey:  base64.StdEncoding.EncodeToString([]byte(strings.Repeat("y", 32))),
+			AllowedIPs: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
+			RelayKey:   base64.StdEncoding.EncodeToString([]byte(strings.Repeat("z", 32))),
+			RelayPath:  "010203FF0000",
+		}},
 		Amnezia: &AmneziaOptions{
 			RandomTrailers: true,
 			DisableCookies: true,
@@ -43,5 +50,9 @@ func TestAmneziaFlagsReachDevice(t *testing.T) {
 	}
 	if !strings.Contains(state, "random_trailers=1\n") || !strings.Contains(state, "disable_cookies=1\n") {
 		t.Fatal("AmneziaWG 3.1 flags did not reach the device")
+	}
+	relayKey := hex.EncodeToString([]byte(strings.Repeat("z", 32)))
+	if !strings.Contains(state, "relay_key="+relayKey+"\nrelay_path=010203ff0000\n") {
+		t.Fatal("AmneziaWG relay parameters did not reach the device")
 	}
 }

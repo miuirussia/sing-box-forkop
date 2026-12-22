@@ -85,6 +85,7 @@ type Peer struct {
 	// lx: AWG 3.x — the largest datagram seen on this endpoint in either
 	// direction; the ceiling for content padding and random trailers.
 	udpWindow atomic.Uint32
+	relay     atomic.Pointer[Relay]
 }
 
 func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {

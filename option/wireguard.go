@@ -63,6 +63,8 @@ type WireGuardPeer struct {
 	Port                        uint16                           `json:"port,omitempty"`
 	PublicKey                   string                           `json:"public_key,omitempty"`
 	PreSharedKey                string                           `json:"pre_shared_key,omitempty"`
+	RelayKey                    string                           `json:"relay_key,omitempty"`
+	RelayPath                   string                           `json:"relay_path,omitempty"`
 	AllowedIPs                  badoption.Listable[netip.Prefix] `json:"allowed_ips,omitempty"`
 	PersistentKeepaliveInterval *Range[uint32]                   `json:"persistent_keepalive_interval,omitempty"`
 	Reserved                    []uint8                          `json:"reserved,omitempty"`

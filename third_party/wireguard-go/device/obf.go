@@ -47,6 +47,9 @@ type obfChain struct {
 }
 
 func newObfChain(spec string) (*obfChain, error) {
+	if spec == "" {
+		return nil, nil
+	}
 	var (
 		obfs []obf
 		errs []error
