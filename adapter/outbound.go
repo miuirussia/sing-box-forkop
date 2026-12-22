@@ -58,7 +58,7 @@ type IdleConnectionKeeper interface {
 }
 
 type Referrer interface {
-	References() []string
+	References() (outbounds []string, dnsServers []string)
 }
 
 // DetourFailureReporter captures a member's health before a dependent outbound

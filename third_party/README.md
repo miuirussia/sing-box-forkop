@@ -9,11 +9,12 @@ upstream's `require` line and replaces the module with the directory;
 
 | Directory | Module | Version | Module hash |
 | --- | --- | --- | --- |
-| wireguard-go | github.com/sagernet/wireguard-go | v0.0.8-0.20261022215841-e4d85ef2ed38 | h1:VruOdZAjG+nQi//y9YYL8Pf18+SymIkzBoxNt5gUzuY= |
+| wireguard-go | github.com/sagernet/wireguard-go | v0.0.8-0.20261213132849-e688beddfd07 | h1:j+1gNEn/dAVieiqRh59yYE1P+KnY5O7PO5aWJgteNBU= |
 | gvisor | github.com/sagernet/gvisor | v0.0.0-20260727.0-sing-box-mod.1 | h1:IdQ7yTKkB2wv8txwshxUroPlO4npOYAV71xb7xQ7Lys= |
-| sing-openvpn | github.com/sagernet/sing-openvpn | v0.1.1-0.20261020061838-432d37b47c92 | h1:bMFGGGy7Kp+3ffTfPshTN3vmcyiDJP+ZTNCdP8B4KYo= |
-| sing-vmess | github.com/sagernet/sing-vmess | v0.2.9-0.20261019223527-a0c58542bd9d | h1:K93710Sq6/TFl3GVs+NclQ3I+KPXFLluSsUFC0Sm0N8= |
-| cronet-go | github.com/sagernet/cronet-go | v0.0.0-20260912104727-0d28acc44093 | h1:CsvsLVIli53L6nzgEpyRjjWnRRhTds4D3eh5sEnF5Sw= |
+| sing-openvpn | github.com/sagernet/sing-openvpn | v0.1.1-0.20261215040643-541f0c235023 | h1:Hn8xVqhz6g7LEUs4S6QC1cPNJcUshg7NdasGRK/oMXY= |
+| sing-vmess | github.com/sagernet/sing-vmess | v0.2.9-0.20261130040717-f97239c0f17e | h1:jrWUeEsBpvIs3fSVfXUfLy3UbN0jPfgEqZbpptaLTiA= |
+| cronet-go | github.com/sagernet/cronet-go | v0.0.0-20261126083600-ccefd17767e7 | h1:6CgKRtLYPHoiXcOHomImjCpyp11CkdS7ldu/kDdiwZY= |
+| sing-tun | github.com/sagernet/sing-tun | v0.9.7-0.20261215065133-72d5a0b1f096 | h1:0+lAvCD5BJjmN5OefNCjLBtkyiCae2s+eHNs/srJ9MM= |
 
 cronet-go's Unix UDP transport relay uses the native library's existing
 two-byte length framing over a stream socket pair. This delivers EOF to the

@@ -10,6 +10,9 @@
 # upstream releases: this core builds with build.sh.
 docs
 mkdocs.yml
+.github/cronet_get_openwrt.patch
+AI_POLICY.md
+CONTRIBUTING.md
 test
 .golangci.yml
 Dockerfile

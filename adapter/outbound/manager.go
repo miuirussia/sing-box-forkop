@@ -149,7 +149,8 @@ func (m *Manager) startOutbounds(scope *adapter.Scope, outbounds []adapter.Outbo
 	startProvider = func(provider adapter.Provider) error {
 		return start("provider/"+provider.Tag(), func() error {
 			if referrer, ok := provider.(adapter.Referrer); ok {
-				for _, tag := range referrer.References() {
+				references, _ := referrer.References()
+				for _, tag := range references {
 					if err := startOutbound(tag); err != nil {
 						return err
 					}

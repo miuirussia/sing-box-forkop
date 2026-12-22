@@ -35,6 +35,12 @@ func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, opt
 	if !inet4Range.IsValid() && !inet6Range.IsValid() {
 		return nil, E.New("at least one of inet4_range or inet6_range must be set")
 	}
+	if inet4Range.IsValid() && inet4Range.Addr().BitLen()-inet4Range.Bits() < 2 {
+		return nil, E.New("inet4_range must have at least 2 host bits")
+	}
+	if inet6Range.IsValid() && inet6Range.Addr().BitLen()-inet6Range.Bits() < 2 {
+		return nil, E.New("inet6_range must have at least 2 host bits")
+	}
 	store := NewStore(ctx, logger, inet4Range, inet6Range)
 	return &Transport{
 		TransportAdapter: dns.NewTransportAdapter(C.DNSTypeFakeIP, tag, nil),

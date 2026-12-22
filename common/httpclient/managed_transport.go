@@ -31,6 +31,7 @@ type ManagedTransport struct {
 	tag             string
 	detour          string
 	detourNetworks  []string
+	domainResolver  string
 	defaultOutbound bool
 }
 

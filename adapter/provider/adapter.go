@@ -129,11 +129,11 @@ func (a *Adapter) Tag() string {
 	return a.providerTag
 }
 
-func (a *Adapter) References() []string {
+func (a *Adapter) References() ([]string, []string) {
 	if detour := a.defaultDetour(); detour != "" {
-		return []string{detour}
+		return []string{detour}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 func (a *Adapter) Outbounds() []adapter.Outbound {

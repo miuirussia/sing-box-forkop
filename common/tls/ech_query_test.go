@@ -35,6 +35,15 @@ func (m *echTestTransportManager) Transport(tag string) (adapter.DNSTransport, b
 	return transport, loaded
 }
 
+func (m *echTestTransportManager) Transports() []adapter.DNSTransport {
+	var list []adapter.DNSTransport
+	for _, transport := range m.transports {
+		list = append(list, transport)
+	}
+	return list
+}
+func (m *echTestTransportManager) Default() adapter.DNSTransport { return nil }
+
 type echTestTransport struct {
 	adapter.DNSTransport
 }
@@ -85,9 +94,9 @@ func TestECHQueryUsesDefaultDomainResolver(t *testing.T) {
 	resolver := new(echTestTransport)
 	ctx, router := echTestContext("resolver", map[string]adapter.DNSTransport{"resolver": resolver})
 
-	config, err := parseECHClientConfig(ctx, &echTestConfig{}, echTestOptions("cloudflare-ech.com"))
+	config, err := parseECHClientConfig(ctx, &echTestConfig{}, echTestOptions("cloudflare-ech.com"), nil, false)
 	require.NoError(t, err)
-	_, err = config.(*ECHClientConfig).fetchAndHandshake(ctx, nil)
+	_, err = config.(*ECHClientConfig).loadECHConfigList(ctx)
 	require.NoError(t, err)
 
 	require.Same(t, resolver, router.options.Transport, "a set transport takes the query past the DNS rules")
@@ -98,13 +107,14 @@ func TestECHQueryUsesDefaultDomainResolver(t *testing.T) {
 func TestECHQueryKeepsDomainResolverAcrossClone(t *testing.T) {
 	t.Parallel()
 	resolver := new(echTestTransport)
-	ctx, _ := echTestContext("resolver", map[string]adapter.DNSTransport{"resolver": resolver})
+	ctx, router := echTestContext("", map[string]adapter.DNSTransport{"resolver": resolver})
 
-	queryOptions, err := echQueryOptions(ctx)
+	config, err := parseECHClientConfig(ctx, &echTestCloneConfig{&echTestConfig{}}, echTestOptions(""), &option.DomainResolveOptions{Server: "resolver"}, false)
 	require.NoError(t, err)
-	inner := &echTestConfig{}
-	cloned := (&ECHClientConfig{ECHCapableConfig: &echTestCloneConfig{inner}, queryOptions: queryOptions}).Clone()
-	require.Same(t, resolver, cloned.(*ECHClientConfig).queryOptions.Transport)
+	cloned := config.Clone().(*ECHClientConfig)
+	_, err = cloned.loadECHConfigList(ctx)
+	require.NoError(t, err)
+	require.Same(t, resolver, router.options.Transport)
 }
 
 type echTestCloneConfig struct {
@@ -117,9 +127,9 @@ func TestECHQueryGoesThroughRulesWithoutDomainResolver(t *testing.T) {
 	t.Parallel()
 	ctx, router := echTestContext("", nil)
 
-	config, err := parseECHClientConfig(ctx, &echTestConfig{}, echTestOptions(""))
+	config, err := parseECHClientConfig(ctx, &echTestConfig{}, echTestOptions(""), nil, false)
 	require.NoError(t, err)
-	_, err = config.(*ECHClientConfig).fetchAndHandshake(ctx, nil)
+	_, err = config.(*ECHClientConfig).loadECHConfigList(ctx)
 	require.NoError(t, err)
 
 	require.Nil(t, router.options.Transport)
@@ -130,6 +140,8 @@ func TestECHQueryRefusesUnknownDomainResolver(t *testing.T) {
 	t.Parallel()
 	ctx, _ := echTestContext("missing", map[string]adapter.DNSTransport{})
 
-	_, err := parseECHClientConfig(ctx, &echTestConfig{}, echTestOptions(""))
+	config, err := parseECHClientConfig(ctx, &echTestConfig{}, echTestOptions(""), nil, false)
+	require.NoError(t, err)
+	_, err = config.(*ECHClientConfig).loadECHConfigList(ctx)
 	require.ErrorContains(t, err, "default domain resolver not found: missing")
 }

@@ -89,7 +89,6 @@ func TestExtractExternalUIKeepsServedOnFailure(t *testing.T) {
 		"a path out of the directory":   writeArchive(t, "index.html", "../escaped.js"),
 		"the name of the staging":       writeArchive(t, "index.html", externalUIStaging+"/a.js"),
 		"no files":                      writeArchive(t, "dist/"),
-		"one file in a single folder":   writeArchive(t, "index.html"),
 		"not an archive":                broken,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -99,4 +98,10 @@ func TestExtractExternalUIKeepsServedOnFailure(t *testing.T) {
 			require.NoFileExists(t, filepath.Join(filepath.Dir(directory), "escaped.js"))
 		})
 	}
+}
+
+func TestExtractExternalUISingleRootFile(t *testing.T) {
+	directory := servedDirectory(t)
+	require.NoError(t, extractExternalUI(context.Background(), writeArchive(t, "index.html"), directory))
+	require.Equal(t, []string{"index.html"}, listFiles(t, directory))
 }

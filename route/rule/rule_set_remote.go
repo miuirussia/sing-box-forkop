@@ -579,11 +579,11 @@ func (s *RemoteRuleSet) Close() error {
 func (s *RemoteRuleSet) Match(metadata *adapter.InboundContext) bool {
 	s.access.RLock()
 	defer s.access.RUnlock()
-	return matchAnyHeadlessRule(s.rules, metadata)
+	return (&ruleSetContent{rules: s.rules}).Match(metadata)
 }
 
-func (s *RemoteRuleSet) mergeableRule() *DefaultHeadlessRule {
+func (s *RemoteRuleSet) loadContent() ruleSetContent {
 	s.access.RLock()
 	defer s.access.RUnlock()
-	return mergeableRuleIn(s.rules)
+	return ruleSetContent{rules: s.rules, metadata: s.metadata}
 }

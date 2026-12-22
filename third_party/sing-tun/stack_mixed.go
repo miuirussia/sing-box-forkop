@@ -107,7 +107,7 @@ func (m *Mixed) tunLoop() {
 		if err != nil {
 			if IsRecoverableReadError(err) {
 				m.logger.Debug(E.Cause(err, "read packet"))
-				readRetry.Wait(err)
+				readRetry.Wait()
 				continue
 			}
 			if !E.IsClosed(err) {
@@ -128,6 +128,7 @@ func (m *Mixed) tunLoop() {
 			}
 		}
 		m.dispatcher.Flush()
+		m.yieldUDPDelivery()
 	}
 }
 
@@ -148,6 +149,7 @@ func (m *Mixed) wintunLoop(winTun WinTun) {
 			}
 		}
 		m.dispatcher.Flush()
+		m.yieldUDPDelivery()
 		release()
 	}
 }
@@ -170,7 +172,7 @@ func (m *Mixed) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {
 				return
 			}
 			m.logger.Debug(E.Cause(err, "batch read packet"))
-			readRetry.Wait(err)
+			readRetry.Wait()
 		} else {
 			readRetry.Reset()
 		}
@@ -196,6 +198,7 @@ func (m *Mixed) batchLoopLinux(linuxTUN LinuxTUN, batchSize int) {
 			writeBuffers = writeBuffers[:0]
 		}
 		m.dispatcher.Flush()
+		m.yieldUDPDelivery()
 	}
 }
 
@@ -213,7 +216,7 @@ func (m *Mixed) batchLoopDarwin(darwinTUN DarwinTUN) {
 				return
 			}
 			m.logger.Debug(E.Cause(err, "batch read packet"))
-			readRetry.Wait(err)
+			readRetry.Wait()
 		} else {
 			readRetry.Reset()
 		}
@@ -242,6 +245,7 @@ func (m *Mixed) batchLoopDarwin(darwinTUN DarwinTUN) {
 			buf.ReleaseMulti(writeBuffers)
 		}
 		m.dispatcher.Flush()
+		m.yieldUDPDelivery()
 		buf.ReleaseMulti(releaseBuffers)
 	}
 }
@@ -290,6 +294,7 @@ func (m *Mixed) processIPv4(ipHdr header.IPv4) (writeBack bool, err error) {
 		})
 		m.endpoint.InjectInbound(gHdr.IPv4ProtocolNumber, pkt)
 		pkt.DecRef()
+		m.udpDelivered = true
 		return
 	case header.ICMPv4ProtocolNumber:
 		writeBack, err = m.processIPv4ICMP(ipHdr, ipHdr.Payload())
@@ -321,6 +326,7 @@ func (m *Mixed) processIPv6(ipHdr header.IPv6) (writeBack bool, err error) {
 		})
 		m.endpoint.InjectInbound(tcpip.NetworkProtocolNumber(header.IPv6ProtocolNumber), pkt)
 		pkt.DecRef()
+		m.udpDelivered = true
 	case header.ICMPv6ProtocolNumber:
 		writeBack, err = m.processIPv6ICMP(ipHdr, ipHdr.Payload())
 	}

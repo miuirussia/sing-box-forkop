@@ -6,8 +6,10 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"math/rand"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -151,6 +153,14 @@ func (c *utlsConnWrapper) ConnectionState() tls.ConnectionState {
 	}
 }
 
+func (c *utlsConnWrapper) HandshakeContext(ctx context.Context) error {
+	err := c.UConn.HandshakeContext(ctx)
+	if echErr, ok := errors.AsType[*utls.ECHRejectionError](err); ok {
+		return &tls.ECHRejectionError{RetryConfigList: echErr.RetryConfigList}
+	}
+	return err
+}
+
 func (c *utlsConnWrapper) Upstream() any {
 	return c.UConn
 }
@@ -179,18 +189,29 @@ func (c *utlsALPNWrapper) HandshakeContext(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for _, extension := range c.Extensions {
-			if alpnExtension, isALPN := extension.(*utls.ALPNExtension); isALPN {
-				alpnExtension.AlpnProtocols = c.nextProtocols
-				err = c.BuildHandshakeState()
-				if err != nil {
-					return err
-				}
-				break
+		c.Extensions = common.Filter(c.Extensions, func(extension utls.TLSExtension) bool {
+			switch extension := extension.(type) {
+			case *utls.ALPNExtension:
+				extension.AlpnProtocols = c.nextProtocols
+			case *utls.ApplicationSettingsExtension:
+				extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+					return slices.Contains(c.nextProtocols, protocol)
+				})
+				return len(extension.SupportedProtocols) > 0
+			case *utls.ApplicationSettingsExtensionNew:
+				extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+					return slices.Contains(c.nextProtocols, protocol)
+				})
+				return len(extension.SupportedProtocols) > 0
 			}
+			return true
+		})
+		err = c.BuildHandshakeState()
+		if err != nil {
+			return err
 		}
 	}
-	err := c.UConn.HandshakeContext(ctx)
+	err := c.utlsConnWrapper.HandshakeContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -210,10 +231,10 @@ func releaseHandshakeState(uConn *utls.UConn) {
 }
 
 func NewUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions) (Config, error) {
-	return newUTLSClient(ctx, logger, serverAddress, options, false)
+	return newUTLSClient(ctx, logger, serverAddress, options, false, nil, false)
 }
 
-func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool) (Config, error) {
+func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool, domainResolver *option.DomainResolveOptions, directResolver bool) (Config, error) {
 	var serverName string
 	if options.ServerName != "" {
 		serverName = options.ServerName
@@ -358,7 +379,7 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 		if options.Reality != nil && options.Reality.Enabled {
 			return nil, E.New("Reality is conflict with ECH")
 		}
-		config, err = parseECHClientConfig(ctx, config.(ECHCapableConfig), options)
+		config, err = parseECHClientConfig(ctx, config.(ECHCapableConfig), options, domainResolver, directResolver)
 		if err != nil {
 			return nil, err
 		}
@@ -396,6 +417,7 @@ func init() {
 	// X25519MLKEM768 always offered: REALITY servers since Xray-core v26.9.8 refuse a
 	// Client Hello without it (its key share: randomizedSpec).
 	weights.CurveIDs_Append_X25519 = 1
+	weights.KeyShare_Append_RandomGroups = 1
 	// ALPN always sent, as Xray-core does: without it gRPC and HTTP/2 transports cannot
 	// agree on h2, for as long as the process keeps the seed.
 	randomizedFingerprint = utls.HelloRandomizedALPN

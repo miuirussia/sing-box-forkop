@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	transportDevice "github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	M "github.com/sagernet/sing/common/metadata"
@@ -34,9 +35,6 @@ type systemDevice struct {
 }
 
 func newSystemDevice(options DeviceOptions) (*systemDevice, error) {
-	if options.Name == "" {
-		options.Name = tun.CalculateInterfaceName("wg")
-	}
 	var inet4Address netip.Addr
 	var inet6Address netip.Addr
 	if len(options.Address) > 0 {
@@ -55,7 +53,6 @@ func newSystemDevice(options DeviceOptions) (*systemDevice, error) {
 	}
 	return &systemDevice{
 		options:      options,
-		dialer:       options.CreateDialer(options.Name),
 		events:       make(chan wgTun.Event, 1),
 		inet4Address: inet4Address,
 		inet6Address: inet6Address,
@@ -123,7 +120,7 @@ func (w *systemDevice) Start() error {
 }
 
 func openSystemTun(options tun.Options) (tun.Tun, error) {
-	tunInterface, err := tun.New(options)
+	tunInterface, err := transportDevice.OpenTun(&options, "wg", "")
 	if err != nil {
 		return nil, err
 	}
@@ -145,8 +142,6 @@ func (w *systemDevice) Read(bufs [][]byte, sizes []int, offset int) (count int, 
 		if err == nil {
 			sizes[0] -= tun.PacketOffset
 			count = 1
-		} else if errors.Is(err, tun.ErrTooManySegments) {
-			err = wgTun.ErrTooManySegments
 		}
 	}
 	return

@@ -17,7 +17,6 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
-	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -481,13 +480,11 @@ func TestFallbackRouteResolvedAddresses(t *testing.T) {
 				var conn io.Closer
 				var err error
 				switch network {
-				case "tcp":
-					conn, err = dialer.DialSerialNetwork(ctx, h, network, destination, addresses, nil, nil, nil, 0)
-				case "udp":
+				case "tcp", "udp":
 					conn, err = N.DialSerial(ctx, h, network, destination, addresses)
 				case "packet":
 					var actual netip.Addr
-					conn, actual, err = dialer.ListenSerialNetworkPacket(ctx, h, destination, addresses, nil, nil, nil, 0)
+					conn, actual, err = N.ListenSerial(ctx, h, destination, addresses)
 					if err == nil && actual != test.wantAddresses[len(test.wantAddresses)-1] {
 						t.Errorf("returned address=%v, want %v", actual, test.wantAddresses[len(test.wantAddresses)-1])
 					}

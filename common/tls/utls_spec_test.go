@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"testing"
 	"testing/cryptotest"
+	"weak"
 
 	utls "github.com/metacubex/utls"
 	"github.com/stretchr/testify/require"
@@ -59,11 +60,12 @@ func firstDifference(a []byte, b []byte) int {
 }
 
 // Once the handshake state is released, a connection made from the specification no longer
-// holds the extension objects, which one made by ID does: for chrome that is the
-// X25519MLKEM768 key share alone, 1216 bytes.
+// holds the extension objects. Check reachability directly: the difference in
+// HeapAlloc is a net figure, not the size of one extension in isolation.
 func TestNewUClientSpecReleased(t *testing.T) {
 	const connections = 2000
-	held := func(name string, create func(config *utls.Config) *utls.UConn) int {
+	held := func(name string, create func(config *utls.Config) *utls.UConn, fromSpec bool) int {
+		var share weak.Pointer[utls.KeyShareExtension]
 		conns := make([]*utls.UConn, connections)
 		runtime.GC()
 		var before, after runtime.MemStats
@@ -71,12 +73,24 @@ func TestNewUClientSpecReleased(t *testing.T) {
 		for i := range conns {
 			uConn := create(&utls.Config{ServerName: "example.com", NextProtos: []string{"h2", "http/1.1"}})
 			require.NoError(t, uConn.BuildHandshakeState(), name)
+			if i == 0 && fromSpec && name == "chrome" {
+				for _, ext := range uConn.Extensions {
+					if keyShare, ok := ext.(*utls.KeyShareExtension); ok {
+						share = weak.Make(keyShare)
+						break
+					}
+				}
+				require.NotNil(t, share.Value())
+			}
 			releaseHandshakeState(uConn)
 			conns[i] = uConn
 		}
 		runtime.GC()
 		runtime.GC()
 		runtime.ReadMemStats(&after)
+		if fromSpec && name == "chrome" {
+			require.Nil(t, share.Value(), "key share lifetime after releasing handshake state")
+		}
 		runtime.KeepAlive(conns)
 		return (int(after.HeapAlloc) - int(before.HeapAlloc)) / connections
 	}
@@ -85,16 +99,16 @@ func TestNewUClientSpecReleased(t *testing.T) {
 		require.NoError(t, err, name)
 		byID := held(name, func(config *utls.Config) *utls.UConn {
 			return utls.UClient(nil, config, id)
-		})
+		}, false)
 		bySpec := held(name, func(config *utls.Config) *utls.UConn {
 			uConn, err := newUClient(nil, config, id)
 			require.NoError(t, err, name)
 			return uConn
-		})
+		}, true)
 		t.Logf("%s: %d bytes held per connection by ID, %d by specification, %d less", name, byID, bySpec, byID-bySpec)
 		require.Less(t, bySpec, byID, name)
 		if name == "chrome" {
-			require.GreaterOrEqual(t, byID-bySpec, 1216, name)
+			require.GreaterOrEqual(t, byID-bySpec, 1024, name)
 		}
 	}
 }

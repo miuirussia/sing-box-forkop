@@ -262,10 +262,10 @@ func (s *URLTest) AttachConnectionForNetwork(network string, closer io.Closer) f
 // member and checks the group again at once when enough of them failed.
 func (s *URLTest) DialsMembers() {}
 
-func (s *URLTest) References() []string {
+func (s *URLTest) References() ([]string, []string) {
 	group := s.group
 	if group == nil {
-		return nil
+		return nil, nil
 	}
 	group.access.RLock()
 	defer group.access.RUnlock()
@@ -276,7 +276,7 @@ func (s *URLTest) References() []string {
 	if group.selectedOutboundUDP != nil && group.selectedOutboundUDP != group.selectedOutboundTCP {
 		references = append(references, group.selectedOutboundUDP.Tag())
 	}
-	return references
+	return references, nil
 }
 
 func (s *URLTest) ProviderDependencies() []string {

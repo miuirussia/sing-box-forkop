@@ -28,6 +28,9 @@ const (
 
 	flowSweepInterval = 30 * time.Second
 	flowSweepLimit    = flowTableCapacity / int(flowTombstoneTimeout/flowSweepInterval)
+
+	mapShrinkThreshold = 256
+	mapShrinkRatio     = 4
 )
 
 type ForwardWriteback interface {
@@ -119,6 +122,7 @@ type ForwardDispatcher struct {
 	access      sync.RWMutex
 
 	table        map[flowKey]*flowEntry
+	tablePeak    int
 	lastSweep    int64
 	resetPending atomic.Bool
 	ports        map[Port]*portNAT
@@ -133,6 +137,8 @@ type ForwardDispatcher struct {
 	segmentBuffers [][]byte
 	segmentSizes   []int
 	segmentUsed    int
+
+	identification atomic.Uint32
 }
 
 func addrToTCPIP(addr netip.Addr) tcpip.Address {
@@ -304,7 +310,6 @@ func (d *ForwardDispatcher) judgeAndInstall(key flowKey, packet *forwardPacket, 
 					d.exhaustedLogAt = now
 					d.logger.Warn("port selector range exhausted, rejecting flow to ", packet.destination)
 				}
-				d.installSimple(key, ActionReject, packet.protocol, now)
 				d.stageReject(packet)
 				return true
 			}
@@ -655,6 +660,9 @@ func (d *ForwardDispatcher) insertEntry(key flowKey, entry *flowEntry, now int64
 		d.evictEntries(now)
 	}
 	d.table[key] = entry
+	if len(d.table) > d.tablePeak {
+		d.tablePeak = len(d.table)
+	}
 }
 
 func (d *ForwardDispatcher) evictEntries(now int64) {
@@ -698,6 +706,14 @@ func (d *ForwardDispatcher) maybeSweep(now int64) {
 		if visited >= flowSweepLimit {
 			break
 		}
+	}
+	if d.tablePeak > mapShrinkThreshold && len(d.table) <= d.tablePeak/mapShrinkRatio {
+		table := make(map[flowKey]*flowEntry, len(d.table))
+		for key, entry := range d.table {
+			table[key] = entry
+		}
+		d.table = table
+		d.tablePeak = len(table)
 	}
 }
 
