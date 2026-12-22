@@ -38,6 +38,7 @@ type startupProbe struct {
 	adapter.Outbound
 	manager adapter.OutboundManager
 	detour  string
+	starts  int
 }
 
 func (p *startupProbe) Type() string           { return p.Adapter.Type() }
@@ -48,6 +49,7 @@ func (p *startupProbe) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	p.starts++
 	group, _ := p.manager.Outbound(p.detour)
 	if group.(adapter.OutboundGroup).Selected("tcp") == nil {
 		return fmt.Errorf("missing supported outbound at tunnel start")
@@ -479,6 +481,43 @@ func TestSubscriptionDownloadsThroughAnotherProviderBeforeTunnelStarts(t *testin
 	if proxied.Load() != 1 {
 		t.Fatalf("proxied subscription requests = %d, want 1", proxied.Load())
 	}
+}
+
+func TestSharedSubscriptionMemberStartsOnce(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"outbounds":[{"type":"startup-probe","tag":"node","detour":"bootstrap"}]}`)
+	}))
+	config := `{
+		"log":{"disabled":true},
+		"experimental":{"cache_file":{"enabled":true,"store_subscriptions":true,"path":` + strconv.Quote(filepath.Join(t.TempDir(), "cache.db")) + `}},
+		"providers":[{"type":"remote","tag":"sub","url":` + strconv.Quote(server.URL) + `}],
+		"outbounds":[
+			{"type":"direct","tag":"direct"},
+			{"type":"selector","tag":"bootstrap","outbounds":["direct"]},
+			{"type":"selector","tag":"first","providers":["sub"]},
+			{"type":"selector","tag":"second","providers":["sub"]}
+		]
+	}`
+	check := func(t *testing.T) {
+		instance, ctx := startupInstance(t, config)
+		if err := instance.Start(); err != nil {
+			t.Fatal(err)
+		}
+		manager := service.FromContext[adapter.OutboundManager](ctx)
+		for _, tag := range []string{"first", "second"} {
+			group, _ := manager.Outbound(tag)
+			if members := group.(adapter.OutboundGroup).All(); len(members) != 1 || members[0] != "sub/node" {
+				t.Fatalf("%s members = %v", tag, members)
+			}
+		}
+		member, _ := manager.Outbound("sub/node")
+		if starts := member.(*startupProbe).starts; starts != 1 {
+			t.Fatalf("subscription member started %d times, want 1", starts)
+		}
+	}
+	t.Run("cold", check)
+	server.Close()
+	t.Run("cached", check)
 }
 
 func TestCachedSubscriptionStartsWithoutNetwork(t *testing.T) {
