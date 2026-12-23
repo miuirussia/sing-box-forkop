@@ -63,7 +63,13 @@ type serverSession struct {
 	addresses        []netip.Addr
 	advertisedRoutes []AddressRange
 	peerRoutes       []AddressRange
+	peerSources      *netipx.IPSet
+	peerSourceRanges []netipx.IPRange
 }
+
+// An IPv4 route entry takes 10 bytes. Allow one maximum-size capsule's
+// worth of historical ranges, plus splits around the two assignment pools.
+const maxPeerSourceRanges = transportHTTP.MaxCapsuleLength/10 + 2
 
 func NewServer(options ServerOptions) (*Server, error) {
 	template, err := ParseTemplate(options.Path)
@@ -300,9 +306,11 @@ func (s *Server) RouteOutbound(packet []byte) *tun.OutboundQueue {
 func (s *Server) Contains(address netip.Addr) bool {
 	s.access.RLock()
 	defer s.access.RUnlock()
-	_, loaded := s.addresses[address]
-	if loaded || s.reserved.Contains(address) {
-		return loaded
+	if s.addresses[address] != nil {
+		return true
+	}
+	if s.reserved.Contains(address) {
+		return false
 	}
 	return slices.ContainsFunc(s.advertisements, func(it *serverSession) bool {
 		return rangesContain(it.peerRoutes, address)
@@ -312,19 +320,30 @@ func (s *Server) Contains(address netip.Addr) bool {
 func (s *Server) AuthenticatedUsername(sourceAddress netip.Addr) string {
 	s.access.RLock()
 	defer s.access.RUnlock()
-	current, loaded := s.addresses[sourceAddress]
-	if loaded {
+	if current := s.sourceOwnerLocked(sourceAddress); current != nil {
 		return current.user
 	}
-	if s.reserved.Contains(sourceAddress) {
-		return ""
+	return ""
+}
+
+// sourceOwnerLocked keeps packet admission and user attribution consistent.
+// The caller must hold s.access.
+func (s *Server) sourceOwnerLocked(sourceAddress netip.Addr) *serverSession {
+	current, loaded := s.addresses[sourceAddress]
+	if loaded {
+		return current
+	}
+	if slices.ContainsFunc(s.pools, func(pool *addressPool) bool {
+		return pool.prefix.Contains(sourceAddress)
+	}) {
+		return nil
 	}
 	for _, advertisement := range slices.Backward(s.advertisements) {
-		if rangesContain(advertisement.peerRoutes, sourceAddress) {
-			return advertisement.user
+		if advertisement.peerSources.Contains(sourceAddress) {
+			return advertisement
 		}
 	}
-	return ""
+	return nil
 }
 
 func (s *Server) WritePacketBuffers(packetBuffers []*buf.Buffer, forwarded bool) error {
@@ -427,16 +446,98 @@ func (s *serverSession) handleAddressRequest(addresses []AssignedAddress) error 
 
 func (s *serverSession) handleRouteAdvertisement(routes []AddressRange) error {
 	s.server.access.Lock()
+	sources := s.peerSources
+	sourceRanges := s.peerSourceRanges
+	if len(routes) > 0 {
+		var builder netipx.IPSetBuilder
+		for _, route := range routes {
+			builder.AddRange(netipx.IPRangeFrom(route.Start, route.End))
+		}
+		// Assignment pools have their own ownership. Broad peer routes may cover
+		// them for destination routing, but cannot claim them as packet sources.
+		for _, pool := range s.server.pools {
+			builder.RemovePrefix(pool.prefix)
+		}
+		incoming, err := builder.IPSet()
+		if err != nil {
+			s.server.access.Unlock()
+			return err
+		}
+		incomingRanges := incoming.Ranges()
+		if sources == nil || slices.ContainsFunc(incomingRanges, func(sourceRange netipx.IPRange) bool {
+			return !sourceRangesContain(sourceRanges, sourceRange)
+		}) {
+			// Retain accepted source claims until session teardown: packets queued
+			// before a withdrawal must still resolve to the authenticated sender.
+			// Reuse unchanged claims so small updates cannot repeatedly rebuild history.
+			if sources != nil {
+				var history netipx.IPSetBuilder
+				history.AddSet(sources)
+				history.AddSet(incoming)
+				incoming, err = history.IPSet()
+				if err != nil {
+					s.server.access.Unlock()
+					return err
+				}
+				incomingRanges = incoming.Ranges()
+			}
+			if len(incomingRanges) > maxPeerSourceRanges {
+				s.server.access.Unlock()
+				return E.New("too many peer source ranges: ", len(incomingRanges), " > ", maxPeerSourceRanges)
+			}
+			for _, advertisement := range s.server.advertisements {
+				if advertisement == s || advertisement.user == s.user {
+					continue
+				}
+				if sourceRangesOverlap(incomingRanges, advertisement.peerSourceRanges) {
+					s.server.access.Unlock()
+					return E.New("peer source routes overlap with another user")
+				}
+			}
+			sources = incoming
+			sourceRanges = incomingRanges
+		}
+	}
 	s.peerRoutes = routes
+	s.peerSources = sources
+	s.peerSourceRanges = sourceRanges
 	s.server.advertisements = slices.DeleteFunc(s.server.advertisements, func(it *serverSession) bool {
 		return it == s
 	})
-	if len(routes) > 0 {
+	if len(routes) > 0 || len(sourceRanges) > 0 {
 		s.server.advertisements = append(s.server.advertisements, s)
 	}
 	s.server.access.Unlock()
 	s.server.logger.InfoContext(s.ctx, "peer advertised ", len(routes), " routes")
 	return nil
+}
+
+// The input must contain disjoint ranges sorted by address, as returned by
+// IPSet.Ranges. A containing range must be the last one starting at or before r.
+func sourceRangesContain(ranges []netipx.IPRange, r netipx.IPRange) bool {
+	index, found := slices.BinarySearchFunc(ranges, r.From(), func(sourceRange netipx.IPRange, address netip.Addr) int {
+		return sourceRange.From().Compare(address)
+	})
+	if !found {
+		index--
+	}
+	return index >= 0 && ranges[index].From().BitLen() == r.From().BitLen() && !ranges[index].To().Less(r.To())
+}
+
+// Both inputs must contain disjoint ranges sorted by address, as returned by
+// IPSet.Ranges. Advancing past each range once keeps the comparison linear.
+func sourceRangesOverlap(left, right []netipx.IPRange) bool {
+	for len(left) > 0 && len(right) > 0 {
+		switch {
+		case left[0].To().Less(right[0].From()):
+			left = left[1:]
+		case right[0].To().Less(left[0].From()):
+			right = right[1:]
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func (s *serverSession) handlePacket(buffer *buf.Buffer) {
@@ -446,11 +547,13 @@ func (s *serverSession) handlePacket(buffer *buf.Buffer) {
 		return
 	}
 	s.server.access.RLock()
-	peerRoutes := s.peerRoutes
+	sourceOwner := s.server.sourceOwnerLocked(source)
+	assignedOwner := s.server.addresses[source]
+	allowedSource := assignedOwner == s || assignedOwner == nil && sourceOwner != nil && sourceOwner.user == s.user && rangesContain(s.peerRoutes, source)
 	s.server.access.RUnlock()
 	errorType := tun.ICMPErrorNoRoute
 	switch {
-	case !slices.Contains(s.addresses, source) && (s.server.reserved.Contains(source) || !rangesContain(peerRoutes, source)):
+	case !allowedSource:
 		errorType = tun.ICMPErrorSourcePolicy
 	case destination.IsLinkLocalUnicast() || destination.IsLinkLocalMulticast() || destination.IsInterfaceLocalMulticast():
 		buffer.Release()
