@@ -363,3 +363,9 @@ route/network_environment_macos.go
 route/network_environment_macos_stub.go
 route/rule/rule_set_mmap_ios.go
 transport/http/extended_connect_legacy.go
+
+third_party/netlink/.github
+third_party/netlink/.gitignore
+third_party/netlink/CHANGELOG.md
+third_party/netlink/README.md
+third_party/netlink/cmd

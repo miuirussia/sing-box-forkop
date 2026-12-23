@@ -183,3 +183,5 @@ replace github.com/sagernet/sing-vmess => ./third_party/sing-vmess
 replace github.com/sagernet/cronet-go => ./third_party/cronet-go
 
 replace github.com/sagernet/sing-tun => ./third_party/sing-tun
+
+replace github.com/sagernet/netlink => ./third_party/netlink

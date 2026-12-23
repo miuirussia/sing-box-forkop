@@ -5,6 +5,9 @@ on:
     paths:
       - 'common/desync/**'
       - 'third_party/sing-tun/**'
+      - 'third_party/netlink/**'
+      - 'transport/wireguard/**'
+      - 'protocol/warp/**'
       - 'go.mod'
       - 'go.sum'
       - 'common/qtls/**'
@@ -31,6 +34,9 @@ on:
     paths:
       - 'common/desync/**'
       - 'third_party/sing-tun/**'
+      - 'third_party/netlink/**'
+      - 'transport/wireguard/**'
+      - 'protocol/warp/**'
       - 'go.mod'
       - 'go.sum'
       - 'common/qtls/**'
@@ -69,7 +75,22 @@ jobs:
       - name: Check release compatibility metadata
         run: python3 tests/release/manifest.py
       - name: Install network tools
-        run: sudo apt-get update && sudo apt-get install -y iproute2 nftables tcpdump openssl
+        run: sudo apt-get update && sudo apt-get install -y iproute2 nftables tcpdump openssl kmod
+      - name: Check generic netlink header bounds
+        run: go test -race -count=1 -run '^TestGenlmsgSerializeDoesNotReadAdjacentMemory$' github.com/sagernet/netlink/nl
+      - name: Check native Kernel startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -c -race -p 2 -buildvcs=false \
+            -tags with_wireguard,with_gvisor,with_clash_api,badlinkname,with_utls,tfogo_checklinkname0 \
+            -ldflags=-checklinkname=0 -o "$RUNNER_TEMP/kernel-startup.test" ./protocol/warp
+          sudo unshare -n sh -c '
+            ip link set lo up
+            SING_BOX_TEST_KERNEL_WIREGUARD=1 "$1" \
+              -test.run=TestWARPLinuxBackends/plain_kernel_through_detour_with_domain_resolver \
+              -test.count=20 -test.timeout=120s
+          ' sh "$RUNNER_TEMP/kernel-startup.test"
       - name: Check concurrent stream, UDP and cache behavior
         run: go test -exec 'sudo -E' -race -tags integration,badlinkname,with_utls,tfogo_checklinkname0,with_clash_api,with_quic -ldflags=-checklinkname=0 ./common/desync ./common/qtls ./common/sniff ./route ./common/tls ./common/tlsspoof ./common/tlsfragment ./option ./protocol/desync ./experimental/cachefile ./include ./cmd/sing-box ./experimental/clashapi github.com/sagernet/sing-vmess/vless
       - name: Check fragmented QUIC rejection through gVisor
