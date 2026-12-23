@@ -87,10 +87,10 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 	// and we can unblock the Dial function and print correct net addresses in
 	// logs
 	gotConn := done.New()
+	var connection atomic.Pointer[httptrace.GotConnInfo]
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(connInfo httptrace.GotConnInfo) {
-			remoteAddr = connInfo.Conn.RemoteAddr()
-			localAddr = connInfo.Conn.LocalAddr()
+			connection.Store(&connInfo)
 			gotConn.Close()
 		},
 	})
@@ -107,7 +107,8 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 		return nil, nil, nil, err
 	}
 	FillStreamRequest(req, sessionId, "", c.options)
-	wrc = &WaitReadCloser{wait: done.New(), Cancel: cancel}
+	streamReader := &WaitReadCloser{wait: done.New(), Cancel: cancel}
+	wrc = streamReader
 	var failure atomic.Pointer[error]
 	go func() {
 		resp, err := c.client.Do(req)
@@ -119,7 +120,7 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 			cancel()
 			gotConn.Close()
 			common.Close(body)
-			wrc.Close()
+			streamReader.Close()
 			return
 		}
 		if resp.StatusCode != 200 || uploadOnly { // stream-up
@@ -127,15 +128,29 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 			resp.Body.Close() // if it is called immediately, the upload will be interrupted also
 			common.Close(body)
 			cancel()
-			wrc.Close()
+			streamReader.Close()
 			return
 		}
-		wrc.(*WaitReadCloser).Set(resp.Body)
+		streamReader.Set(resp.Body)
 	}()
-	<-gotConn.Wait()
+	// The request outlives the dial once its stream has a carrier, but waiting
+	// for that carrier still belongs to the caller's cancellation budget.
+	select {
+	case <-gotConn.Wait():
+	case <-ctx.Done():
+	}
+	if err = ctx.Err(); err != nil {
+		streamReader.Close()
+		common.Close(body)
+		return nil, nil, nil, err
+	}
 	// a request that failed before it had a connection fails the dial; a later failure ends the stream
 	if failed := failure.Load(); failed != nil {
 		err = *failed
+	}
+	if info := connection.Load(); info != nil {
+		remoteAddr = info.Conn.RemoteAddr()
+		localAddr = info.Conn.LocalAddr()
 	}
 	return
 }

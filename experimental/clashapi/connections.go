@@ -116,7 +116,7 @@ func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager)
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer closeWebsocketOnCancel(ctx, conn)()
 
 		intervalStr := r.URL.Query().Get("interval")
 		interval := 1000

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/common/ctxmutex"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -85,6 +86,7 @@ type ClientOptions struct {
 // carrying every CONNECT stream.
 type Client struct {
 	ctx            context.Context
+	cancel         context.CancelFunc
 	logger         logger.ContextLogger
 	dialer         N.Dialer
 	server         M.Socksaddr
@@ -100,9 +102,12 @@ type Client struct {
 	idleTimeout    time.Duration
 	staleWindow    time.Duration
 
-	access  sync.Mutex
-	session *clientSession
-	closed  bool
+	access        sync.Mutex
+	connectAccess sync.Mutex
+	connectCancel context.CancelFunc
+	generation    uint64
+	session       *clientSession
+	closed        bool
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -156,6 +161,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	contextLogger := options.Logger
 	if contextLogger == nil {
 		contextLogger = logger.NOP()
@@ -166,6 +172,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 	}
 	return &Client{
 		ctx:            ctx,
+		cancel:         cancel,
 		logger:         contextLogger,
 		dialer:         options.Dialer,
 		server:         options.Server,
@@ -221,6 +228,10 @@ func (c *Client) Check(ctx context.Context) error {
 // network changes: QUIC migration is off on the official endpoint.
 func (c *Client) Reset() {
 	c.access.Lock()
+	c.generation++
+	if c.connectCancel != nil {
+		c.connectCancel()
+	}
 	session := c.session
 	c.session = nil
 	c.access.Unlock()
@@ -232,6 +243,10 @@ func (c *Client) Reset() {
 func (c *Client) Close() error {
 	c.access.Lock()
 	c.closed = true
+	c.cancel()
+	if c.connectCancel != nil {
+		c.connectCancel()
+	}
 	session := c.session
 	c.session = nil
 	c.access.Unlock()
@@ -349,40 +364,113 @@ func retryable(err error) bool {
 // reports that the session was opened by this call.
 func (c *Client) getSession(ctx context.Context) (*clientSession, bool, error) {
 	c.access.Lock()
-	defer c.access.Unlock()
-	if c.closed {
-		return nil, false, net.ErrClosed
+	session, err := c.liveSessionLocked(ctx)
+	c.access.Unlock()
+	if session != nil || err != nil {
+		return session, false, err
 	}
-	if session := c.session; session != nil {
-		if session.conn.alive() {
-			session.markActivity()
-			return session, false, nil
+	// Only callers that need a new carrier wait on the connection gate.
+	callerCtx := ctx
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stopCaller := context.AfterFunc(callerCtx, cancel)
+	stopClient := context.AfterFunc(c.ctx, cancel)
+	release := context.CancelFunc(func() {
+		stopCaller()
+		stopClient()
+		cancel()
+	})
+	defer func() {
+		if release != nil {
+			release()
 		}
-		c.session = nil
-		session.close()
+	}()
+	if err := ctxmutex.Lock(ctx, &c.connectAccess); err != nil {
+		if callerErr := callerCtx.Err(); callerErr != nil {
+			err = callerErr
+		}
+		return nil, false, err
+	}
+	defer c.connectAccess.Unlock()
+	c.access.Lock()
+	session, err = c.liveSessionLocked(callerCtx)
+	if session != nil || err != nil {
+		c.access.Unlock()
+		return session, false, err
+	}
+	previous := c.session
+	c.session = nil
+	// Network I/O cannot hold the lifecycle lock. Reset cancels this attempt;
+	// its generation also fences a handshake that completes despite cancellation.
+	generation := c.generation
+	c.connectCancel = cancel
+	c.access.Unlock()
+	if previous != nil {
+		previous.close()
 		c.logger.DebugContext(ctx, "trusttunnel: session to ", c.server, " is closed")
 	}
 	c.logger.DebugContext(ctx, "trusttunnel: opening ", c.protocol, " session to ", c.server)
-	var (
-		conn sessionConn
-		err  error
-	)
+	var conn sessionConn
 	switch c.protocol {
 	case ProtocolHTTP3:
 		conn, err = c.connectQUIC(ctx)
 	default:
 		conn, err = c.connectHTTP2(ctx)
 	}
+	c.access.Lock()
+	c.connectCancel = nil
+	// The caller bounds establishment; the published carrier belongs to the
+	// client. Stop forwarding cancellation before validating and publishing it.
+	stopCaller()
+	if callerErr := callerCtx.Err(); callerErr != nil {
+		err = callerErr
+	}
+	if err == nil {
+		switch {
+		case c.closed:
+			err = net.ErrClosed
+		case c.ctx.Err() != nil:
+			err = c.ctx.Err()
+		case ctx.Err() != nil:
+			err = ctx.Err()
+		case generation != c.generation:
+			err = context.Canceled
+		}
+	}
 	if err != nil {
+		c.access.Unlock()
+		if conn != nil {
+			conn.close()
+		}
 		return nil, false, E.Cause(err, "trusttunnel: open session to ", c.server)
 	}
-	session := newClientSession(c.ctx, conn)
+	// Carriers may retain this context to interrupt pending I/O. Its cleanup
+	// belongs to the published session, rather than to this establishment call.
+	session = newClientSession(c.ctx, conn, release)
+	release = nil
 	c.session = session
 	if c.idleTimeout > 0 {
 		go c.idleWatcher(session)
 	}
+	c.access.Unlock()
 	c.logger.DebugContext(ctx, "trusttunnel: ", c.protocol, " session to ", c.server, " opened")
 	return session, true, nil
+}
+
+func (c *Client) liveSessionLocked(ctx context.Context) (*clientSession, error) {
+	if c.closed {
+		return nil, net.ErrClosed
+	}
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if session := c.session; session != nil && session.conn.alive() {
+		session.markActivity()
+		return session, nil
+	}
+	return nil, nil
 }
 
 func (c *Client) teardown(session *clientSession) {
@@ -434,6 +522,7 @@ type rawStream struct {
 	reader    io.Reader
 	writer    io.Writer
 	closeFunc func()
+	closeDone <-chan struct{}
 	deadline  deadlineSetter
 	wrapError func(error) error
 	closeOnce sync.Once
@@ -459,12 +548,15 @@ type clientSession struct {
 	closeOnce sync.Once
 }
 
-func newClientSession(ctx context.Context, conn sessionConn) *clientSession {
+func newClientSession(ctx context.Context, conn sessionConn, release context.CancelFunc) *clientSession {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	session := &clientSession{
-		conn:   conn,
-		ctx:    sessionCtx,
-		cancel: cancel,
+		conn: conn,
+		ctx:  sessionCtx,
+		cancel: func() {
+			cancel()
+			release()
+		},
 	}
 	session.markReceived()
 	return session
@@ -535,8 +627,20 @@ func (c *streamConn) Write(p []byte) (int, error) {
 func (c *streamConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.stream.close()
-		c.session.streams.Add(-1)
-		c.session.markActivity()
+		release := func() {
+			c.session.markActivity()
+			c.session.streams.Add(-1)
+		}
+		if c.stream.closeDone == nil {
+			release()
+			return
+		}
+		go func() {
+			// A graceful HTTP/3 close still uses the carrier while its FIN
+			// and accepted upload data reach the server.
+			<-c.stream.closeDone
+			release()
+		}()
 	})
 	return nil
 }

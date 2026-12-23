@@ -332,6 +332,8 @@ type ServerConn struct {
 	responded bool
 	closed    bool
 	done      chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (c *ServerConn) respondLocked() error {
@@ -402,25 +404,29 @@ func wrapWriteError(err error) error {
 // X-Warning code: 302 for a timeout, 301 for an unreachable host, 300
 // otherwise. After the CONNECT was answered it only closes the stream.
 func (c *ServerConn) Fail(err error) error {
-	c.access.Lock()
-	if !c.closed {
-		c.failLocked(err)
-	}
-	c.access.Unlock()
-	return c.Close()
+	return c.close(err)
 }
 
 func (c *ServerConn) Close() error {
-	c.access.Lock()
-	if c.closed {
+	return c.close(nil)
+}
+
+func (c *ServerConn) close(err error) error {
+	c.closeOnce.Do(func() {
+		if !c.access.TryLock() {
+			// A response write can be blocked on this stream's flow control.
+			// Interrupt it before waiting for its frame state, without closing
+			// the carrier or discarding a completed response's queued data.
+			_ = http.NewResponseController(c.writer).SetWriteDeadline(time.Now())
+			c.access.Lock()
+		}
+		c.failLocked(err)
+		c.closed = true
 		c.access.Unlock()
-		return nil
-	}
-	c.failLocked(nil)
-	c.closed = true
-	c.access.Unlock()
-	close(c.done)
-	return c.reader.Close()
+		close(c.done)
+		c.closeErr = c.reader.Close()
+	})
+	return c.closeErr
 }
 
 func (c *ServerConn) LocalAddr() net.Addr {

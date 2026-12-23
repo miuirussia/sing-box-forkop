@@ -279,26 +279,28 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 		return nil, err
 	}
 	defer response.Body.Close()
+	return ReadHTTPSResponse(response)
+}
+
+// ReadHTTPSResponse validates and decodes a DNS-over-HTTP response without
+// allocating from an untrusted Content-Length or reading an unbounded body.
+// The caller owns response.Body and must close it.
+func ReadHTTPSResponse(response *http.Response) (*mDNS.Msg, error) {
 	if response.StatusCode != http.StatusOK {
 		return nil, E.New("unexpected status: ", response.Status)
 	}
-	var responseMessage mDNS.Msg
-	if response.ContentLength > 0 {
-		responseBuffer := buf.NewSize(int(response.ContentLength))
-		defer responseBuffer.Release()
-		_, err = responseBuffer.ReadFullFrom(response.Body, int(response.ContentLength))
-		if err != nil {
-			return nil, err
-		}
-		err = responseMessage.Unpack(responseBuffer.Bytes())
-	} else {
-		rawMessage, err = io.ReadAll(response.Body)
-		if err != nil {
-			return nil, err
-		}
-		err = responseMessage.Unpack(rawMessage)
+	if response.ContentLength > mDNS.MaxMsgSize {
+		return nil, E.New("DNS response exceeds maximum message size: ", mDNS.MaxMsgSize)
 	}
+	rawMessage, err := io.ReadAll(io.LimitReader(response.Body, mDNS.MaxMsgSize+1))
 	if err != nil {
+		return nil, err
+	}
+	if len(rawMessage) > mDNS.MaxMsgSize {
+		return nil, E.New("DNS response exceeds maximum message size: ", mDNS.MaxMsgSize)
+	}
+	var responseMessage mDNS.Msg
+	if err := responseMessage.Unpack(rawMessage); err != nil {
 		return nil, err
 	}
 	return &responseMessage, nil

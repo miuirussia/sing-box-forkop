@@ -5,9 +5,13 @@ package trusttunnel
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -150,17 +154,98 @@ func (s *http3Session) roundTrip(ctx context.Context, authority string, header h
 		abort()
 		return nil, qtls.WrapError(err)
 	}
+	streamIO := &http3StreamIO{stream: stream, done: make(chan struct{})}
 	return &rawStream{
-		response: response,
-		reader:   stream,
-		writer:   stream,
-		closeFunc: func() {
-			stream.Close()
-			stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
-		},
-		deadline:  stream,
+		response:  response,
+		reader:    streamIO,
+		writer:    streamIO,
+		closeFunc: streamIO.close,
+		closeDone: streamIO.done,
+		deadline:  streamIO,
 		wrapError: qtls.WrapError,
 	}, nil
+}
+
+type http3StreamIO struct {
+	stream         *http3.RequestStream
+	readAccess     sync.Mutex
+	writeAccess    sync.Mutex
+	deadlineAccess sync.Mutex
+	closed         atomic.Bool
+	done           chan struct{}
+}
+
+func (w *http3StreamIO) Read(p []byte) (int, error) {
+	w.readAccess.Lock()
+	defer w.readAccess.Unlock()
+	if w.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	n, err := w.stream.Read(p)
+	if w.closed.Load() {
+		err = net.ErrClosed
+	}
+	return n, err
+}
+
+func (w *http3StreamIO) Write(p []byte) (int, error) {
+	w.writeAccess.Lock()
+	defer w.writeAccess.Unlock()
+	if w.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return w.stream.Write(p)
+}
+
+func (w *http3StreamIO) close() {
+	w.deadlineAccess.Lock()
+	w.closed.Store(true)
+	// Unblock the local reader without sending STOP_SENDING: that cancels
+	// the server's request context and can discard upload data still in flight.
+	w.stream.SetReadDeadline(time.Now())
+	w.deadlineAccess.Unlock()
+	if !w.writeAccess.TryLock() {
+		// A writer can be blocked on flow control. Interrupt it before waiting
+		// for its HTTP/3 frame state, which Close must not read concurrently.
+		w.stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeNoError))
+		w.writeAccess.Lock()
+	}
+	// An idle stream sends FIN, retaining data already queued by Write.
+	err := w.stream.Close()
+	w.writeAccess.Unlock()
+	if err != nil {
+		w.stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
+		close(w.done)
+		return
+	}
+	go func() {
+		defer close(w.done)
+		w.readAccess.Lock()
+		defer w.readAccess.Unlock()
+		// Drain the response until the server finishes the relay, with a bound
+		// for a peer that never ends its response after receiving our FIN.
+		w.stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.Copy(io.Discard, w.stream)
+		w.stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
+	}()
+}
+
+func (w *http3StreamIO) SetReadDeadline(deadline time.Time) error {
+	w.deadlineAccess.Lock()
+	defer w.deadlineAccess.Unlock()
+	if w.closed.Load() {
+		return net.ErrClosed
+	}
+	return w.stream.SetReadDeadline(deadline)
+}
+
+func (w *http3StreamIO) SetWriteDeadline(deadline time.Time) error {
+	w.deadlineAccess.Lock()
+	defer w.deadlineAccess.Unlock()
+	if w.closed.Load() {
+		return net.ErrClosed
+	}
+	return w.stream.SetWriteDeadline(deadline)
 }
 
 func (s *http3Session) alive() bool {

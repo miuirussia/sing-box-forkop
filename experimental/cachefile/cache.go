@@ -33,6 +33,9 @@ var (
 		string(bucketMode),
 		string(bucketRuleSet),
 		string(bucketRuleSetFile),
+		string(bucketLegacyBinaryFile),
+		string(bucketSubscriptionFile),
+		string(bucketWARPFile),
 		string(bucketRDRC),
 		string(bucketDNSCache),
 		string(bucketDesync),
@@ -47,6 +50,9 @@ var (
 )
 
 var _ adapter.CacheFile = (*CacheFile)(nil)
+
+// Old databases can retain subscription credentials in live or freed pages.
+const cacheFileMode = 0o600
 
 type CacheFile struct {
 	desync             desyncPending
@@ -226,15 +232,24 @@ func (c *CacheFile) startCacheCleanup(ctx context.Context) {
 }
 
 func (c *CacheFile) start() error {
-	const fileMode = 0o666
-	cacheFile, err := filemanager.OpenFile(c.ctx, c.path, os.O_RDWR|os.O_CREATE, fileMode)
+	if err := c.secureCacheFiles(); err != nil {
+		return err
+	}
+	cacheFile, err := filemanager.OpenFile(c.ctx, c.path, os.O_RDWR|os.O_CREATE, cacheFileMode)
 	if err != nil {
 		return err
 	}
-	cacheFile.Close()
+	err = cacheFile.Chmod(cacheFileMode)
+	closeErr := cacheFile.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
 	var db *bbolt.DB
 	for range 10 {
-		db, err = bbolt.Open(c.path, fileMode, &databaseOptions)
+		db, err = bbolt.Open(c.path, cacheFileMode, &databaseOptions)
 		if err == nil {
 			err = checkDatabase(db)
 			if err == nil {
@@ -379,7 +394,7 @@ func (c *CacheFile) resetDB(failedDB *bbolt.DB, reason any) {
 		c.DB = nil
 		return
 	}
-	db, err := bbolt.Open(c.path, 0o666, &databaseOptions)
+	db, err := bbolt.Open(c.path, cacheFileMode, &databaseOptions)
 	if err != nil {
 		c.logger.Error(E.Cause(err, "reset database"))
 		c.DB = nil
@@ -508,6 +523,13 @@ func (c *CacheFile) LoadRuleSet(tag string) *adapter.SavedBinary {
 	if saved, found := c.loadRuleSetFile(tag); found {
 		return saved
 	}
+	return c.loadLegacyRuleSet(tag)
+}
+
+func (c *CacheFile) loadLegacyRuleSet(tag string) *adapter.SavedBinary {
+	if saved, found := c.loadBinaryFile(tag, legacyBinaryFiles); found {
+		return saved
+	}
 	var savedSet adapter.SavedBinary
 	err := c.view(func(t *bbolt.Tx) error {
 		bucket := c.bucket(t, bucketRuleSet)
@@ -539,20 +561,20 @@ func (c *CacheFile) StoreSubscriptions() bool {
 	return c.storeSubscriptions
 }
 
-// WARP profiles and subscriptions are kept as the rule sets are, by tag, as the bucket of the rule
-// sets was theirs too: the start moves whatever it holds into the files.
+// Each kind has its own bucket and directory: tags belong to separate
+// configuration namespaces and may be equal across kinds.
 func (c *CacheFile) LoadWARPConfig(tag string) *adapter.SavedBinary {
-	return c.LoadRuleSet(tag)
+	return c.loadLegacyBinary(tag, warpFiles)
 }
 
 func (c *CacheFile) SaveWARPConfig(tag string, set *adapter.SavedBinary) error {
-	return c.SaveRuleSet(tag, set)
+	return c.saveBinaryFile(tag, set, warpFiles)
 }
 
 func (c *CacheFile) LoadSubscription(tag string) *adapter.SavedBinary {
-	return c.LoadRuleSet(tag)
+	return c.loadLegacyBinary(tag, subscriptionFiles)
 }
 
 func (c *CacheFile) SaveSubscription(tag string, sub *adapter.SavedBinary) error {
-	return c.SaveRuleSet(tag, sub)
+	return c.saveBinaryFile(tag, sub, subscriptionFiles)
 }

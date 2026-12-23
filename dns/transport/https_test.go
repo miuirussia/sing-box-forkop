@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	stdtls "crypto/tls"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +26,87 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
 )
+
+func TestHTTPSResponseSizeLimit(t *testing.T) {
+	query := new(mDNS.Msg)
+	query.SetQuestion("example.com.", mDNS.TypeA)
+	reply := new(mDNS.Msg)
+	reply.SetReply(query)
+	wire, err := reply.Pack()
+	require.NoError(t, err)
+	largeReply := new(mDNS.Msg)
+	largeReply.Response = true
+	largeReply.Answer = []mDNS.RR{&mDNS.RFC3597{
+		Hdr:   mDNS.RR_Header{Name: ".", Rrtype: 65280, Class: mDNS.ClassINET},
+		Rdata: string(bytes.Repeat([]byte("00"), mDNS.MaxMsgSize-23)),
+	}}
+	maxWire, err := largeReply.Pack()
+	require.NoError(t, err)
+	require.Len(t, maxWire, mDNS.MaxMsgSize)
+	for _, test := range []struct {
+		name    string
+		length  int64
+		body    []byte
+		wantErr bool
+	}{
+		{name: "huge declared length", length: 1<<63 - 1, wantErr: true},
+		{name: "oversized chunked body", length: -1, body: append(bytes.Clone(wire), make([]byte, mDNS.MaxMsgSize+1-len(wire))...), wantErr: true},
+		{name: "valid declared length", length: int64(len(wire)), body: wire},
+		{name: "valid chunked body", length: -1, body: wire},
+		{name: "maximum declared length", length: mDNS.MaxMsgSize, body: maxWire},
+		{name: "maximum chunked body", length: -1, body: maxWire},
+		{name: "truncated body", length: int64(len(wire)), body: wire[:len(wire)-1], wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if test.length >= 0 {
+					w.Header().Set("Content-Length", strconv.FormatInt(test.length, 10))
+				} else {
+					w.(http.Flusher).Flush()
+				}
+				_, _ = w.Write(test.body)
+			}))
+			defer server.Close()
+			u, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			transport := NewHTTPSRaw(dns.NewTransportAdapter(C.DNSTypeHTTPS, "test", nil), log.NewNOPFactory().Logger(),
+				N.SystemDialer, u, http.Header{}, M.ParseSocksaddr(u.Host), nil)
+			defer transport.Reset()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			require.NotPanics(t, func() {
+				response, err := transport.Exchange(ctx, query)
+				if test.wantErr {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+					require.True(t, response.Response)
+				}
+			})
+		})
+	}
+}
+
+func TestReadHTTPSResponseLimitsRead(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		length int64
+		read   int64
+	}{
+		{name: "declared oversize rejected before reading", length: 1<<63 - 1},
+		{name: "unknown length stops at wire limit", length: -1, read: mDNS.MaxMsgSize + 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const size = 2 * mDNS.MaxMsgSize
+			body := &io.LimitedReader{R: bytes.NewReader(make([]byte, size)), N: size}
+			_, err := ReadHTTPSResponse(&http.Response{
+				StatusCode: http.StatusOK, ContentLength: test.length, Body: io.NopCloser(body),
+			})
+			require.Error(t, err)
+			require.Equal(t, test.read, size-body.N)
+		})
+	}
+}
 
 // What a test DoH server does with the n-th request of a connection.
 type dohAction int

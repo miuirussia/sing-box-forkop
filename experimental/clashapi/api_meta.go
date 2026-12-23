@@ -53,7 +53,7 @@ func memory(ctx context.Context) func(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			defer closeWebsocketOnCancel(ctx, conn)()
 		}
 
 		if conn == nil {

@@ -45,6 +45,7 @@ var _ adapter.LifecycleService = (*Server)(nil)
 type Server struct {
 	warpScanAccess sync.Mutex
 	ctx            context.Context
+	cancel         context.CancelFunc
 	network        adapter.NetworkManager
 	router         adapter.Router
 	dnsRouter      adapter.DNSRouter
@@ -72,7 +73,7 @@ type Server struct {
 	geodataAccess            sync.Mutex
 }
 
-func NewServer(ctx context.Context, logFactory log.ObservableFactory, options option.ClashAPIOptions) (adapter.LifecycleService, error) {
+func NewServer(ctx context.Context, logFactory log.ObservableFactory, options option.ClashAPIOptions) (_ adapter.LifecycleService, err error) {
 	trafficManager := service.PtrFromContext[trafficcontrol.Manager](ctx)
 	if trafficManager == nil {
 		return nil, E.New("missing traffic manager")
@@ -85,9 +86,16 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 	if clashMode == nil {
 		return nil, E.New("missing clash mode manager")
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
 	chiRouter := chi.NewRouter()
 	s := &Server{
 		ctx:       ctx,
+		cancel:    cancel,
 		network:   service.FromContext[adapter.NetworkManager](ctx),
 		router:    service.FromContext[adapter.Router](ctx),
 		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
@@ -178,10 +186,10 @@ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStarted {
 		return nil
 	}
+	scope.Add(s.close)
 	if s.externalController {
 		// the controller does not wait for the archive: GitHub may be slow or out of reach
 		go s.checkAndDownloadExternalUI()
-		scope.Add(s.close)
 		if s.autodetect != nil {
 			s.autodetect.start(s.ctx)
 		}
@@ -253,13 +261,28 @@ func (s *Server) serve(listener net.Listener) {
 
 // close stops a listen retried in the background and the server.
 func (s *Server) close() error {
-	s.closeOnce.Do(func() { close(s.closed) })
+	s.closeOnce.Do(func() {
+		close(s.closed)
+		if s.cancel != nil {
+			s.cancel()
+		}
+	})
 	if s.autodetect != nil {
 		s.autodetect.close()
 	}
 	return common.Close(
 		common.PtrOrNil(s.httpServer),
 	)
+}
+
+// HTTP server shutdown excludes hijacked sockets. Closing them on cancellation
+// also interrupts a streaming handler whose peer has stopped reading.
+func closeWebsocketOnCancel(ctx context.Context, conn net.Conn) func() {
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	return func() {
+		stop()
+		conn.Close()
+	}
 }
 
 func authentication(serverSecret string) func(next http.Handler) http.Handler {
@@ -323,7 +346,7 @@ func traffic(ctx context.Context, trafficManager *trafficcontrol.Manager) func(w
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			defer closeWebsocketOnCancel(ctx, conn)()
 		}
 
 		if conn == nil {
@@ -398,7 +421,7 @@ func getLogs(ctx context.Context, logFactory log.ObservableFactory) func(w http.
 			if err != nil {
 				return
 			}
-			defer conn.Close()
+			defer closeWebsocketOnCancel(ctx, conn)()
 		}
 
 		if conn == nil {

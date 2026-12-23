@@ -19,10 +19,28 @@ import (
 
 // The content of a remote rule set goes into a file beside the cache file, the rest and the size of
 // the content into this bucket: bbolt never gives back the pages a changed list freed (podkop-engine).
-var bucketRuleSetFile = []byte("rule_set_file")
+var (
+	bucketLegacyBinaryFile = []byte("rule_set_file")
+	bucketRuleSetFile      = []byte("rule_set_file_v2")
+	bucketSubscriptionFile = []byte("subscription_file")
+	bucketWARPFile         = []byte("warp_file")
+)
+
+type binaryFileStore struct {
+	bucket []byte
+	suffix string
+	name   string
+}
+
+var (
+	ruleSetFiles      = binaryFileStore{bucketRuleSetFile, ruleSetFileSuffix, "rule-set"}
+	legacyBinaryFiles = binaryFileStore{bucketLegacyBinaryFile, ".rule-sets", "legacy"}
+	subscriptionFiles = binaryFileStore{bucketSubscriptionFile, ".subscriptions", "subscription"}
+	warpFiles         = binaryFileStore{bucketWARPFile, ".warp", "WARP"}
+)
 
 // ruleSetFileSuffix names the directory of the files: the path of the cache file with it.
-const ruleSetFileSuffix = ".rule-sets"
+const ruleSetFileSuffix = ".rule-sets-v2"
 
 // a file being written has this added to its name until it is complete
 const ruleSetFileWriting = ".new"
@@ -89,9 +107,13 @@ func parseRuleSetRecord(record []byte) (*adapter.SavedBinary, uint64, error) {
 // loadRuleSetFile reads a rule set saved in a file; found tells that it has a record,
 // which is then the only place it is read from (nil when its file is not whole).
 func (c *CacheFile) loadRuleSetFile(tag string) (saved *adapter.SavedBinary, found bool) {
+	return c.loadBinaryFile(tag, ruleSetFiles)
+}
+
+func (c *CacheFile) loadBinaryFile(tag string, store binaryFileStore) (saved *adapter.SavedBinary, found bool) {
 	var record []byte
 	_ = c.view(func(t *bbolt.Tx) error {
-		bucket := c.bucket(t, bucketRuleSetFile)
+		bucket := c.bucket(t, store.bucket)
 		if bucket == nil {
 			return nil
 		}
@@ -103,21 +125,31 @@ func (c *CacheFile) loadRuleSetFile(tag string) (saved *adapter.SavedBinary, fou
 	}
 	saved, size, err := parseRuleSetRecord(record)
 	if err != nil {
-		c.logger.Warn("rule-set cache ", tag, ": ", err)
+		c.logger.Warn(store.name, " cache ", tag, ": ", err)
 		return nil, true
 	}
-	path := filepath.Join(c.ruleSetDirectory(), ruleSetFileName(c.cacheID, tag))
+	path := filepath.Join(c.path+store.suffix, ruleSetFileName(c.cacheID, tag))
 	content, err := os.ReadFile(path)
 	if err != nil {
-		c.logger.Warn("rule-set cache ", tag, ": ", err)
+		c.logger.Warn(store.name, " cache ", tag, ": ", err)
 		return nil, true
 	}
 	if uint64(len(content)) != size {
-		c.logger.Warn("rule-set cache ", tag, ": the file of the content has ", len(content), " bytes of ", size, ", it is downloaded again")
+		c.logger.Warn(store.name, " cache ", tag, ": the file of the content has ", len(content), " bytes of ", size, ", it is downloaded again")
 		return nil, true
 	}
 	saved.Content = content
 	return saved, true
+}
+
+// Older versions shared a bucket and directory across kinds. Future writes use
+// separate stores, so the legacy payload stays available regardless of startup
+// order, including when a same-tag rule set updates before WARP reads its cache.
+func (c *CacheFile) loadLegacyBinary(tag string, store binaryFileStore) *adapter.SavedBinary {
+	if saved, found := c.loadBinaryFile(tag, store); found {
+		return saved
+	}
+	return c.loadLegacyRuleSet(tag)
 }
 
 // UpdateRuleSetLastUpdated updates the metadata of a file-backed rule set.
@@ -161,25 +193,35 @@ func (c *CacheFile) UpdateRuleSetLastUpdated(tag string, updatedAt time.Time, ur
 	return found, err
 }
 
-// saveRuleSetFile writes the content of a rule set into its file, then its record; the
-// record of an earlier version goes.
+// saveRuleSetFile writes the content of a rule set into its file, then its record.
 func (c *CacheFile) saveRuleSetFile(tag string, set *adapter.SavedBinary) error {
+	return c.saveBinaryFile(tag, set, ruleSetFiles)
+}
+
+func (c *CacheFile) saveBinaryFile(tag string, set *adapter.SavedBinary, store binaryFileStore) error {
 	record, err := ruleSetRecord(set, uint64(len(set.Content)))
 	if err != nil {
 		return err
 	}
-	directory := c.ruleSetDirectory()
-	err = filemanager.MkdirAll(c.ctx, directory, 0o755)
+	directory := c.path + store.suffix
+	err = filemanager.MkdirAll(c.ctx, directory, 0o700)
 	if err != nil {
+		return err
+	}
+	if err = os.Chmod(directory, 0o700); err != nil {
 		return err
 	}
 	path := filepath.Join(directory, ruleSetFileName(c.cacheID, tag))
 	writing := path + ruleSetFileWriting
-	file, err := filemanager.OpenFile(c.ctx, writing, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	file, err := filemanager.OpenFile(c.ctx, writing, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, cacheFileMode)
 	if err != nil {
 		return err
 	}
-	_, err = file.Write(set.Content)
+	// An interrupted write from an older version may have left a public file.
+	err = file.Chmod(cacheFileMode)
+	if err == nil {
+		_, err = file.Write(set.Content)
+	}
 	if err == nil {
 		err = file.Sync()
 	}
@@ -195,7 +237,7 @@ func (c *CacheFile) saveRuleSetFile(tag string, set *adapter.SavedBinary) error 
 		return err
 	}
 	return c.batch(func(t *bbolt.Tx) error {
-		bucket, err := c.createBucket(t, bucketRuleSetFile)
+		bucket, err := c.createBucket(t, store.bucket)
 		if err != nil {
 			return err
 		}
@@ -203,15 +245,47 @@ func (c *CacheFile) saveRuleSetFile(tag string, set *adapter.SavedBinary) error 
 		if err != nil {
 			return err
 		}
-		if legacy := c.bucket(t, bucketRuleSet); legacy != nil && legacy.Get([]byte(tag)) != nil {
-			return legacy.Delete([]byte(tag))
+		if store.suffix == legacyBinaryFiles.suffix {
+			if legacy := c.bucket(t, bucketRuleSet); legacy != nil && legacy.Get([]byte(tag)) != nil {
+				return legacy.Delete([]byte(tag))
+			}
 		}
 		return nil
 	})
 }
 
-// moveRuleSetsToFiles moves the rule sets an earlier version kept in the database into their files,
-// one at a time; one that cannot be written stays and is read from there.
+// Legacy shared files may still contain profiles or subscription credentials,
+// including payloads that are retained for compatibility and never rewritten.
+func (c *CacheFile) secureCacheFiles() error {
+	if err := os.Chmod(c.path+".compact", cacheFileMode); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, store := range []binaryFileStore{ruleSetFiles, subscriptionFiles, warpFiles, legacyBinaryFiles} {
+		directory := c.path + store.suffix
+		if err := os.Chmod(directory, 0o700); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		entries, err := os.ReadDir(directory)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				if err := os.Chmod(filepath.Join(directory, entry.Name()), cacheFileMode); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// moveRuleSetsToFiles moves the shared payloads an earlier version kept in the
+// database into legacy files, without guessing their kind. One that cannot be
+// written stays and is read from the database.
 func (c *CacheFile) moveRuleSetsToFiles() {
 	var tags []string
 	_ = c.view(func(t *bbolt.Tx) error {
@@ -232,7 +306,7 @@ func (c *CacheFile) moveRuleSetsToFiles() {
 		if err != nil {
 			continue
 		}
-		err = c.saveRuleSetFile(tag, &saved)
+		err = c.saveBinaryFile(tag, &saved, legacyBinaryFiles)
 		if err != nil {
 			c.logger.Warn("rule-set cache ", tag, ": move it into its file: ", err)
 			return
@@ -258,7 +332,7 @@ func (c *CacheFile) compactSparse(db *bbolt.DB) (*bbolt.DB, error) {
 	}
 	compact := c.path + ".compact"
 	_ = os.Remove(compact)
-	destination, err := bbolt.Open(compact, 0o666, &bbolt.Options{Timeout: time.Second})
+	destination, err := bbolt.Open(compact, cacheFileMode, &bbolt.Options{Timeout: time.Second})
 	if err != nil {
 		return db, nil
 	}
@@ -277,7 +351,7 @@ func (c *CacheFile) compactSparse(db *bbolt.DB) (*bbolt.DB, error) {
 	if err != nil {
 		_ = os.Remove(compact)
 	}
-	db, openErr := bbolt.Open(c.path, 0o666, &bbolt.Options{Timeout: time.Second})
+	db, openErr := bbolt.Open(c.path, cacheFileMode, &bbolt.Options{Timeout: time.Second})
 	if openErr != nil {
 		return nil, openErr
 	}
@@ -291,7 +365,14 @@ func (c *CacheFile) compactSparse(db *bbolt.DB) (*bbolt.DB, error) {
 // pruneRuleSetFiles removes the files of the directory that no record names (of any cache
 // ID), and files whose write was cut.
 func (c *CacheFile) pruneRuleSetFiles(db *bbolt.DB) {
-	entries, err := os.ReadDir(c.ruleSetDirectory())
+	for _, store := range []binaryFileStore{ruleSetFiles, subscriptionFiles, warpFiles, legacyBinaryFiles} {
+		c.pruneBinaryFiles(db, store)
+	}
+}
+
+func (c *CacheFile) pruneBinaryFiles(db *bbolt.DB, store binaryFileStore) {
+	directory := c.path + store.suffix
+	entries, err := os.ReadDir(directory)
 	if err != nil {
 		return
 	}
@@ -306,17 +387,17 @@ func (c *CacheFile) pruneRuleSetFiles(db *bbolt.DB) {
 				return nil
 			})
 		}
-		collect(nil, t.Bucket(bucketRuleSetFile))
+		collect(nil, t.Bucket(store.bucket))
 		return t.ForEach(func(name []byte, bucket *bbolt.Bucket) error {
 			if len(name) > 0 && name[0] == 0 {
-				collect(bytes.Clone(name), bucket.Bucket(bucketRuleSetFile))
+				collect(bytes.Clone(name), bucket.Bucket(store.bucket))
 			}
 			return nil
 		})
 	})
 	for _, entry := range entries {
 		if !named[entry.Name()] {
-			_ = os.Remove(filepath.Join(c.ruleSetDirectory(), entry.Name()))
+			_ = os.Remove(filepath.Join(directory, entry.Name()))
 		}
 	}
 }

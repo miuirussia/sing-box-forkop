@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -15,6 +16,67 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestPrivateCacheArtifacts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix file permissions")
+	}
+	path := filepath.Join(t.TempDir(), "cache.db")
+	cache := openTestCacheFile(t, path)
+	stores := []binaryFileStore{ruleSetFiles, subscriptionFiles, warpFiles, legacyBinaryFiles}
+	for _, store := range stores {
+		require.NoError(t, cache.saveBinaryFile("secret", &adapter.SavedBinary{Content: []byte(store.name)}, store))
+	}
+	require.NoError(t, cache.Close())
+	assertPrivate := func() {
+		t.Helper()
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "cache database")
+		for _, store := range stores {
+			directory := path + store.suffix
+			info, err = os.Stat(directory)
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(0o700), info.Mode().Perm(), store.name+" directory")
+			info, err = os.Stat(filepath.Join(directory, ruleSetFileName(nil, "secret")))
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(0o600), info.Mode().Perm(), store.name+" payload")
+		}
+	}
+	assertPrivate()
+	// An older installation can already have public files, including legacy
+	// payloads that no future update will overwrite.
+	require.NoError(t, os.Chmod(path, 0o666))
+	compact := path + ".compact"
+	require.NoError(t, os.WriteFile(compact, []byte("old private database pages"), 0o644))
+	require.NoError(t, os.Chmod(compact, 0o644))
+	for _, store := range stores {
+		directory := path + store.suffix
+		require.NoError(t, os.Chmod(directory, 0o755))
+		require.NoError(t, os.Chmod(filepath.Join(directory, ruleSetFileName(nil, "secret")), 0o644))
+	}
+	cache = openTestCacheFile(t, path)
+	defer cache.Close()
+	assertPrivate()
+	info, err := os.Stat(compact)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "interrupted compaction")
+	for _, store := range stores {
+		saved, found := cache.loadBinaryFile("secret", store)
+		require.True(t, found)
+		require.NotNil(t, saved)
+		require.Equal(t, store.name, string(saved.Content))
+		// Normal writes also repair a pre-existing directory and interrupted
+		// temporary file before placing credentials in them.
+		directory := path + store.suffix
+		require.NoError(t, os.Chmod(directory, 0o755))
+		writing := filepath.Join(directory, ruleSetFileName(nil, "secret")) + ruleSetFileWriting
+		require.NoError(t, os.WriteFile(writing, nil, 0o644))
+		require.NoError(t, os.Chmod(writing, 0o644))
+		require.NoError(t, cache.saveBinaryFile("secret", saved, store))
+	}
+	assertPrivate()
+}
 
 // A big list changed again and again takes its size once in the file beside the cache file,
 // and the cache file stays small; what is saved comes back across a reopen.
@@ -106,7 +168,7 @@ func TestRuleSetFileFromDatabase(t *testing.T) {
 	require.NoError(t, cacheFile.SaveRuleSet("lists", &adapter.SavedBinary{Content: []byte("new.lab.example\n"), LastUpdated: time.Unix(60, 0)}))
 	require.Equal(t, "new.lab.example\n", string(cacheFile.LoadRuleSet("lists").Content))
 	require.NoError(t, cacheFile.view(func(tx *bbolt.Tx) error {
-		require.Nil(t, cacheFile.bucket(tx, bucketRuleSet).Get([]byte("lists")), "the record of the earlier version is left")
+		require.NotNil(t, cacheFile.bucket(tx, bucketRuleSet).Get([]byte("lists")), "a new rule set must leave the shared legacy payload available to other kinds")
 		return nil
 	}))
 	require.NoError(t, cacheFile.Close())
@@ -143,8 +205,8 @@ func TestRuleSetFileBroken(t *testing.T) {
 	require.ElementsMatch(t, []string{ruleSetFileName(nil, "lists"), ruleSetFileName([]byte("\x00other"), "lists")}, names)
 }
 
-// Subscriptions and WARP profiles share the bucket of the lists: the move at the start takes them
-// along, and they are read and saved where the lists are.
+// The startup move keeps old subscriptions and WARP profiles in the legacy
+// shared store; their first normal update writes into the corresponding kind.
 func TestSubscriptionAndWARPProfileMovedWithTheLists(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
 	cacheFile := openTestCacheFile(t, path)
@@ -210,6 +272,9 @@ func TestRuleSetFileMovedAndCompacted(t *testing.T) {
 	info, err = os.Stat(path)
 	require.NoError(t, err)
 	require.Less(t, info.Size(), int64(len(list)/4), "the cache file is not compacted")
+	if runtime.GOOS != "windows" {
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "compacted cache database")
+	}
 	saved := cacheFile.LoadRuleSet("big")
 	require.NotNil(t, saved)
 	require.Equal(t, list, saved.Content)
