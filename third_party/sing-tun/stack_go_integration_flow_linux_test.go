@@ -21,6 +21,44 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestGoKernelSpliceSmallSocketBuffers(t *testing.T) {
+	const bufferSize = 4096
+	left, right := kernelSpliceSocketPair(t, bufferSize)
+	var receiveBuffers [2]int
+	var sendMSS [2]uint32
+	for index, socket := range []*net.TCPConn{left, right} {
+		raw, err := socket.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var optionErr error
+		err = raw.Control(func(fd uintptr) {
+			receiveBuffers[index], optionErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
+			if optionErr != nil {
+				return
+			}
+			info, infoErr := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
+			optionErr = infoErr
+			if infoErr == nil {
+				sendMSS[index] = info.Snd_mss
+			}
+		})
+		if err != nil || optionErr != nil {
+			t.Fatal(E.Errors(err, optionErr))
+		}
+		if receiveBuffers[index] != 2*bufferSize {
+			t.Fatalf("socket %d receive buffer: got %d, want %d", index, receiveBuffers[index], 2*bufferSize)
+		}
+	}
+	for index, mss := range sendMSS {
+		// A loopback MSS negotiated before shrinking SO_RCVBUF can exceed
+		// the entire peer buffer and force repeated zero-window probes.
+		if mss == 0 || mss > uint32(receiveBuffers[1-index]) {
+			t.Errorf("socket %d MSS %d exceeds peer receive buffer %d", index, mss, receiveBuffers[1-index])
+		}
+	}
+}
+
 func TestGoKernelWindowClamp(t *testing.T) {
 	previous := runtime.GOMAXPROCS(4)
 	defer runtime.GOMAXPROCS(previous)

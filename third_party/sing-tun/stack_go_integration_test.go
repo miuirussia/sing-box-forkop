@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -434,33 +435,7 @@ func (s *kernelSocket) Close() error {
 func (f *kernelStackFixture) splicePair(t *testing.T, ipv6 bool) (*net.TCPConn, *net.TCPConn, *atomic.Int64, *atomic.Int64) {
 	t.Helper()
 	client, goConn := f.pair(t, ipv6)
-	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	remote, err := net.DialTCP("tcp4", nil, listener.Addr().(*net.TCPAddr))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { remote.Close() })
-	peer, err := listener.AcceptTCP()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { peer.Close() })
-	if f.upstreamSocketBuffer > 0 {
-		for _, socket := range []*net.TCPConn{remote, peer} {
-			err = socket.SetReadBuffer(f.upstreamSocketBuffer)
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = socket.SetWriteBuffer(f.upstreamSocketBuffer)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	remote, peer := kernelSpliceSocketPair(t, f.upstreamSocketBuffer)
 	peer.SetDeadline(time.Now().Add(10 * time.Second))
 	upload := new(atomic.Int64)
 	download := new(atomic.Int64)
@@ -473,6 +448,42 @@ func (f *kernelStackFixture) splicePair(t *testing.T, ipv6 bool) (*net.TCPConn, 
 		t.Fatal("splice refused")
 	}
 	return client, peer, upload, download
+}
+
+func kernelSpliceSocketPair(t *testing.T, bufferSize int) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	var control func(string, string, syscall.RawConn) error
+	if bufferSize > 0 {
+		// Configure both ends before the handshake so the loopback MSS fits
+		// the small receive buffers instead of forcing zero-window probes.
+		control = func(_, _ string, raw syscall.RawConn) error {
+			var optionErr error
+			err := raw.Control(func(fd uintptr) {
+				optionErr = kernelSetSocketBuffers(fd, bufferSize)
+			})
+			return E.Errors(err, optionErr)
+		}
+	}
+	listenConfig := net.ListenConfig{Control: control}
+	listener, err := listenConfig.Listen(context.Background(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	dialer := net.Dialer{Control: control}
+	remoteConn, err := dialer.DialContext(context.Background(), "tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := remoteConn.(*net.TCPConn)
+	t.Cleanup(func() { remote.Close() })
+	peerConn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := peerConn.(*net.TCPConn)
+	t.Cleanup(func() { peer.Close() })
+	return remote, peer
 }
 
 func kernelPayload(size int, seed uint32) []byte {
