@@ -242,7 +242,22 @@ func newEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		PrivateKey: options.PrivateKey,
 		ListenPort: options.ListenPort,
 		ResolvePeer: func(resolveCtx context.Context, domain string) ([]netip.Addr, error) {
-			return ep.dnsRouter.Lookup(resolveCtx, domain, outboundDialer.(dialer.ResolveDialer).QueryOptions())
+			var queryOptions adapter.DNSQueryOptions
+			if resolver, ok := outboundDialer.(dialer.ResolveDialer); ok {
+				queryOptions = resolver.QueryOptions()
+			} else {
+				var err error
+				queryOptions, err = dialer.NewDNSQueryOptions(ctx, options.DomainResolver, false)
+				if err != nil {
+					return nil, err
+				}
+				//nolint:staticcheck
+				if options.DomainStrategy != option.DomainStrategy(C.DomainStrategyAsIS) && queryOptions.Strategy == C.DomainStrategyAsIS {
+					//nolint:staticcheck
+					queryOptions.Strategy = C.DomainStrategy(options.DomainStrategy)
+				}
+			}
+			return ep.dnsRouter.Lookup(resolveCtx, domain, queryOptions)
 		},
 		Peers: common.Map(options.Peers, func(it option.WireGuardPeer) wireguard.PeerOptions {
 			return wireguard.PeerOptions{

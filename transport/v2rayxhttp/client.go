@@ -158,7 +158,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	}, nil
 }
 
-func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+func (c *Client) DialContext(ctx context.Context) (_ net.Conn, err error) {
 	options := c.options
 	mode := c.mode
 	sessionId := ""
@@ -202,14 +202,20 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 			}
 		},
 	}
-	var err error
+	defer func() {
+		if err != nil {
+			body.Close()
+			writer.Close()
+			conn.teardown()
+		}
+	}()
 	if mode == "stream-one" {
 		requestURL.Path = options.GetNormalizedPath()
 		if xmuxClient != nil {
 			xmuxClient.LeftRequests.Add(-1)
 		}
 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, body, false)
-		if err != nil { // browser dialer only
+		if err != nil {
 			return nil, err
 		}
 		return &conn, nil
@@ -218,7 +224,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 			xmuxClient2.LeftRequests.Add(-1)
 		}
 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient2.OpenStream(ctx, requestURL2.String(), sessionId, nil, false)
-		if err != nil { // browser dialer only
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -227,7 +233,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 			xmuxClient.LeftRequests.Add(-1)
 		}
 		_, _, _, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, body, true)
-		if err != nil { // browser dialer only
+		if err != nil {
 			return nil, err
 		}
 		return &conn, nil
@@ -525,14 +531,21 @@ func createHTTPClient(ctx context.Context, dest M.Socksaddr, dialer N.Dialer, op
 			DisableKeepAlives: true,
 		}
 	}
+	clientCtx, cancel := context.WithCancel(ctx)
 	client := &DefaultDialerClient{
+		ctx:     clientCtx,
+		cancel:  cancel,
 		options: options,
 		client: &http.Client{
 			Transport: transport,
 		},
-		httpVersion:    httpVersion,
-		uploadRawPool:  &sync.Pool{},
-		dialUploadConn: dialContext,
+	}
+	if httpVersion == "1.1" {
+		// Downloads keep their own connection; completed packet uploads can reuse theirs.
+		uploadTransport := transport.(*http.Transport).Clone()
+		uploadTransport.DisableKeepAlives = false
+		uploadTransport.MaxIdleConnsPerHost = maxUnansweredPosts
+		client.uploadClient = &http.Client{Transport: uploadTransport}
 	}
 	return client
 }

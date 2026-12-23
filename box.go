@@ -362,10 +362,20 @@ func New(options Options) (*Box, error) {
 			return nil, E.Cause(err, "initialize inbound[", i, "] ", inboundOptions.Type, "[", tag, "]")
 		}
 	}
-	options.Outbounds = append(options.Outbounds, option.Outbound{
-		Tag:  "Compatible",
-		Type: C.TypeDirect,
-	})
+	outboundTags := make(map[string]bool, len(options.Outbounds))
+	for i, outboundOptions := range options.Outbounds {
+		tag := outboundOptions.Tag
+		if tag == "" {
+			tag = F.ToString(i)
+		}
+		if outboundTags[tag] {
+			return nil, E.New("duplicate outbound tag: ", tag)
+		}
+		outboundTags[tag] = true
+	}
+	if !outboundTags["Compatible"] {
+		options.Outbounds = append(options.Outbounds, option.Outbound{Tag: "Compatible", Type: C.TypeDirect})
+	}
 	for i, serviceOptions := range options.Services {
 		var tag string
 		if serviceOptions.Tag != "" {

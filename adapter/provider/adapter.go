@@ -22,6 +22,7 @@ import (
 
 type Adapter struct {
 	ctx            context.Context
+	cancel         context.CancelFunc
 	outbound       adapter.OutboundManager
 	router         adapter.Router
 	logFactory     log.Factory
@@ -31,6 +32,10 @@ type Adapter struct {
 	outbounds      []adapter.Outbound
 	outboundsByTag map[string]adapter.Outbound
 	ticker         *time.Ticker
+	healthAccess   sync.Mutex
+	healthTasks    sync.WaitGroup
+	started        bool
+	closed         bool
 	checking       atomic.Bool
 	history        *urltest.HistoryStorage
 	callbackAccess sync.Mutex
@@ -53,6 +58,7 @@ type Adapter struct {
 }
 
 func NewAdapter(ctx context.Context, router adapter.Router, outbound adapter.OutboundManager, logFactory log.Factory, logger log.ContextLogger, providerTag string, providerType string, options option.ProviderHealthCheckOptions) Adapter {
+	ctx, cancel := context.WithCancel(ctx)
 	timeout := time.Duration(options.Timeout)
 	if timeout == 0 {
 		timeout = 3 * time.Second
@@ -66,6 +72,7 @@ func NewAdapter(ctx context.Context, router adapter.Router, outbound adapter.Out
 	}
 	return Adapter{
 		ctx:          ctx,
+		cancel:       cancel,
 		outbound:     outbound,
 		router:       router,
 		logFactory:   logFactory,
@@ -113,11 +120,27 @@ func (a *Adapter) SetOverrideDialerOptions(options *option.DialerOptions) {
 }
 
 func (a *Adapter) Start() error {
+	a.healthAccess.Lock()
+	defer a.healthAccess.Unlock()
+	if err := a.ctx.Err(); err != nil {
+		return err
+	}
+	if a.started {
+		return nil
+	}
+	a.started = true
 	a.history = service.PtrFromContext[urltest.HistoryStorage](a.ctx)
 	if a.history == nil {
 		a.history = urltest.NewHistoryStorage()
 	}
-	go a.loopCheck()
+	if a.enabled {
+		a.ticker = time.NewTicker(a.interval)
+		a.healthTasks.Add(1)
+		go func() {
+			defer a.healthTasks.Done()
+			a.loopCheck(a.ticker)
+		}()
+	}
 	return nil
 }
 
@@ -320,9 +343,11 @@ func (a *Adapter) publishOutbounds(preparedOutbounds []preparedOutbound) error {
 }
 
 func (a *Adapter) HealthCheck(ctx context.Context) (map[string]uint16, error) {
-	if a.ticker != nil {
+	a.healthAccess.Lock()
+	if !a.closed && a.ticker != nil {
 		a.ticker.Reset(a.interval)
 	}
+	a.healthAccess.Unlock()
 	return a.healthcheck(ctx)
 }
 
@@ -353,9 +378,16 @@ func (a *Adapter) UpdateGroups() {
 }
 
 func (a *Adapter) Close() error {
+	a.healthAccess.Lock()
+	a.closed = true
+	if a.cancel != nil {
+		a.cancel()
+	}
 	if a.ticker != nil {
 		a.ticker.Stop()
 	}
+	a.healthAccess.Unlock()
+	a.healthTasks.Wait()
 	a.access.Lock()
 	closeOrder := a.outboundCloseOrder
 	a.outbounds = nil
@@ -377,17 +409,13 @@ func (a *Adapter) Close() error {
 	return err
 }
 
-func (a *Adapter) loopCheck() {
-	if !a.enabled {
-		return
-	}
-	a.ticker = time.NewTicker(a.interval)
+func (a *Adapter) loopCheck(ticker *time.Ticker) {
 	a.healthcheck(a.ctx)
 	for {
 		select {
 		case <-a.ctx.Done():
 			return
-		case <-a.ticker.C:
+		case <-ticker.C:
 			a.healthcheck(a.ctx)
 		}
 	}
@@ -395,11 +423,28 @@ func (a *Adapter) loopCheck() {
 
 func (a *Adapter) healthcheck(ctx context.Context) (map[string]uint16, error) {
 	result := make(map[string]uint16)
+	a.healthAccess.Lock()
+	if err := ctx.Err(); err != nil {
+		a.healthAccess.Unlock()
+		return result, err
+	}
+	if a.closed || a.ctx.Err() != nil {
+		a.healthAccess.Unlock()
+		return result, context.Canceled
+	}
 	if a.checking.Swap(true) {
+		a.healthAccess.Unlock()
 		return result, nil
 	}
+	a.healthTasks.Add(1)
+	a.healthAccess.Unlock()
+	defer a.healthTasks.Done()
 	defer a.checking.Store(false)
-	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(a.ctx, cancel)
+	defer stop()
+	b, checkCtx := batch.New(ctx, batch.WithConcurrencyNum[any](10))
 	var resultAccess sync.Mutex
 	checked := make(map[string]bool)
 	for _, detour := range a.Outbounds() {
@@ -409,9 +454,15 @@ func (a *Adapter) healthcheck(ctx context.Context) (map[string]uint16, error) {
 		}
 		checked[tag] = true
 		b.Go(tag, func() (any, error) {
-			ctx, cancel := context.WithTimeout(a.ctx, a.timeout)
+			if checkCtx.Err() != nil {
+				return nil, nil
+			}
+			probeCtx, cancel := context.WithTimeout(checkCtx, a.timeout)
 			defer cancel()
-			t, err := urltest.URLTest(ctx, a.link, detour)
+			t, err := urltest.URLTest(probeCtx, a.link, detour)
+			if checkCtx.Err() != nil {
+				return nil, nil
+			}
 			if err != nil {
 				a.logger.Debug("outbound ", tag, " unavailable: ", err)
 				a.history.DeleteURLTestHistory(tag)
@@ -429,11 +480,12 @@ func (a *Adapter) healthcheck(ctx context.Context) (map[string]uint16, error) {
 		})
 	}
 	b.Wait()
-	return result, nil
+	return result, ctx.Err()
 }
 
 func normalizeOutboundTags(opts []option.Outbound, removeEmojis bool, tagOverride *override) {
 	used := make(map[string]bool, len(opts))
+	nextSuffix := make(map[string]int)
 	tags := make(map[string]string)
 	for i, opt := range opts {
 		originalTag := opt.Tag
@@ -448,9 +500,11 @@ func normalizeOutboundTags(opts []option.Outbound, removeEmojis bool, tagOverrid
 		// A repeated name is numbered until it is free, so no two outbounds share a tag.
 		if used[tag] {
 			base := tag
-			for index := 2; used[tag]; index++ {
+			index := max(2, nextSuffix[base])
+			for ; used[tag]; index++ {
 				tag = F.ToString(base, " #", index)
 			}
+			nextSuffix[base] = index
 		}
 		used[tag] = true
 		opts[i].Tag = tag

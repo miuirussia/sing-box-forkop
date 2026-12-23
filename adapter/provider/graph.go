@@ -465,6 +465,15 @@ func removeOutbound(scope *adapter.Scope, outbound adapter.Outbound) error {
 }
 
 func (a *Adapter) replaceUnstartedOutbounds(oldOutbounds, newOutbounds []preparedOutbound) ([]preparedOutbound, error) {
+	owned := make(map[string]bool, len(oldOutbounds))
+	for _, outbound := range oldOutbounds {
+		owned[outbound.tag] = true
+	}
+	for _, outbound := range newOutbounds {
+		if _, exists := a.outbound.Outbound(outbound.tag); exists && !owned[outbound.tag] {
+			return nil, E.New("provider outbound tag already exists: ", outbound.tag)
+		}
+	}
 	affected := affectedOutbounds(oldOutbounds, newOutbounds)
 	removed := make(map[string]bool)
 	for index := len(oldOutbounds) - 1; index >= 0; index-- {

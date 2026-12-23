@@ -202,15 +202,15 @@ func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) (err er
 		}
 		s.outbounds[tag] = detour
 	}
+	if len(s.providerTags) > 0 {
+		return s.onProviderUpdated(s.providerTags[0])
+	}
 	if !s.automaticSelection {
 		selected, err := s.outboundSelect()
 		if err != nil {
 			return err
 		}
 		s.selected.Store(selected)
-	}
-	if len(s.providerTags) > 0 {
-		return s.onProviderUpdated(s.providerTags[0])
 	}
 	return nil
 }

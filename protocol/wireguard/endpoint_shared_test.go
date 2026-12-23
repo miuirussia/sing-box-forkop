@@ -149,6 +149,26 @@ func twoIdenticalClients(keys tunnelKeys) []string {
 	return []string{keys.client("client-a", ""), keys.client("client-b", "")}
 }
 
+func TestPeerAddressMayChangeFromIPToDomain(t *testing.T) {
+	var port uint16
+	instance, _ := startTunnelBoxWithOptions(t, "direct", func(keys tunnelKeys) []string {
+		port = uint16(keys.port)
+		return []string{keys.client("client", "")}
+	}, func(ctx context.Context, options *option.Options) {
+		dnsOptions, err := json.UnmarshalExtendedContext[option.DNSOptions](ctx, []byte(`{
+			"servers":[{"type":"hosts","tag":"hosts","predefined":{"peer.example":["127.0.0.1"]}}]
+		}`))
+		require.NoError(t, err)
+		options.DNS = &dnsOptions
+	})
+	client, loaded := instance.Endpoint().Get("client")
+	require.True(t, loaded)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, client.(*wireguard.Endpoint).SetPeerEndpoint(ctx, M.ParseSocksaddrHostPort("peer.example", port)))
+	require.NoError(t, dialThrough(t, instance, "client", startEchoListener(t)))
+}
+
 // A WireGuard server keeps one session and one address per client key and
 // refuses a second handshake right after the first as a flood, so two devices
 // holding one key could not both carry traffic.

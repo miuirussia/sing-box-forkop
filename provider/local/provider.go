@@ -2,9 +2,11 @@ package provider
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/sagernet/fswatch"
@@ -34,14 +36,16 @@ var _ adapter.Provider = (*ProviderLocal)(nil)
 
 type ProviderLocal struct {
 	provider.Adapter
-	ctx         context.Context
-	logger      log.ContextLogger
-	provider    adapter.ProviderManager
-	path        string
-	exclude     *regexp.Regexp
-	include     *regexp.Regexp
-	lastUpdated time.Time
-	watcher     *fswatch.Watcher
+	ctx            context.Context
+	logger         log.ContextLogger
+	provider       adapter.ProviderManager
+	path           string
+	exclude        *regexp.Regexp
+	include        *regexp.Regexp
+	updateAccess   sync.Mutex
+	metadataAccess sync.RWMutex
+	lastUpdated    time.Time
+	watcher        *fswatch.Watcher
 }
 
 func NewProviderInline(ctx context.Context, router adapter.Router, logFactory log.Factory, tag string, options option.ProviderInlineOptions) (adapter.Provider, error) {
@@ -135,14 +139,24 @@ func (s *ProviderLocal) Start(stage adapter.StartStage, scope *adapter.Scope) er
 }
 
 func (s *ProviderLocal) UpdatedAt() time.Time {
+	s.metadataAccess.RLock()
+	defer s.metadataAccess.RUnlock()
 	return s.lastUpdated
 }
 
 func (s *ProviderLocal) reloadFile(path string) error {
-	if fileInfo, err := os.Stat(path); err == nil {
-		s.lastUpdated = fileInfo.ModTime()
+	s.updateAccess.Lock()
+	defer s.updateAccess.Unlock()
+	file, err := os.Open(path)
+	if err != nil {
+		return err
 	}
-	content, err := os.ReadFile(path)
+	defer file.Close()
+	fileInfo, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	content, err := io.ReadAll(file)
 	if err != nil {
 		return err
 	}
@@ -158,6 +172,9 @@ func (s *ProviderLocal) reloadFile(path string) error {
 	if err := s.UpdateOutbounds(outboundOpts); err != nil {
 		return err
 	}
+	s.metadataAccess.Lock()
+	s.lastUpdated = fileInfo.ModTime()
+	s.metadataAccess.Unlock()
 	return nil
 }
 

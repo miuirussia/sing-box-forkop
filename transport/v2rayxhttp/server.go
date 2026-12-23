@@ -307,7 +307,10 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		case option.PlacementBody:
 			payload = bodyPayload
 		case option.PlacementAuto:
-			payload = slices.Concat(headerPayload, cookiePayload, bodyPayload)
+			payload = bodyPayload
+			if len(headerPayload)+len(cookiePayload) > 0 {
+				payload = slices.Concat(headerPayload, cookiePayload, bodyPayload)
+			}
 		}
 		if len(payload) > scMaxEachPostBytes {
 			s.logger.ErrorContext(request.Context(), "Too large upload. scMaxEachPostBytes is set to ", scMaxEachPostBytes, "but request size exceed it. Adjust scMaxEachPostBytes on the server to be at least as large as client.")

@@ -43,3 +43,33 @@ func TestLeaveDoesNotWriteTheRecordBeingRead(t *testing.T) {
 		require.False(t, metadata.ClosedAt.IsZero(), "the record that is kept has no closing time")
 	}
 }
+
+func TestClosedSnapshotSurvivesEvictionAndClear(t *testing.T) {
+	manager := NewManager()
+	tracker := &recordTracker{metadata: TrackerMetadata{ID: uuid.Must(uuid.NewV4()), Upload: new(atomic.Int64), Download: new(atomic.Int64)}}
+	manager.join(tracker)
+	manager.leave(tracker)
+	snapshot := manager.ClosedConnections()
+	for range closedConnectionsLimit {
+		next := &recordTracker{metadata: TrackerMetadata{ID: uuid.Must(uuid.NewV4()), Upload: new(atomic.Int64), Download: new(atomic.Int64)}}
+		manager.join(next)
+		manager.leave(next)
+	}
+	manager.Clear()
+	require.Empty(t, manager.ClosedConnections())
+	require.Equal(t, tracker.metadata.ID, snapshot[0].ID)
+	require.False(t, snapshot[0].ClosedAt.IsZero())
+}
+
+func BenchmarkClosedConnections(b *testing.B) {
+	manager := NewManager()
+	for range closedConnectionsLimit {
+		manager.closedConnections.PushBack(new(TrackerMetadata))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if len(manager.ClosedConnections()) != closedConnectionsLimit {
+			b.Fatal("missing connections")
+		}
+	}
+}

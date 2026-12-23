@@ -37,7 +37,7 @@ var (
 type Manager struct {
 	connections             compatible.Map[uuid.UUID, Tracker]
 	closedConnectionsAccess sync.Mutex
-	closedConnections       list.List[TrackerMetadata]
+	closedConnections       list.List[*TrackerMetadata]
 	closedUploadTotal       int64
 	closedDownloadTotal     int64
 
@@ -105,7 +105,7 @@ func (m *Manager) leave(tracker Tracker) {
 		m.closedUploadTotal += evicted.Upload.Load()
 		m.closedDownloadTotal += evicted.Download.Load()
 	}
-	m.closedConnections.PushBack(metadataCopy)
+	m.closedConnections.PushBack(&metadataCopy)
 	m.closedConnectionsAccess.Unlock()
 	m.eventSubscriber.Emit(ConnectionEvent{
 		Type:     ConnectionEventClosed,
@@ -148,16 +148,8 @@ func (m *Manager) Connections() []*TrackerMetadata {
 
 func (m *Manager) ClosedConnections() []*TrackerMetadata {
 	m.closedConnectionsAccess.Lock()
-	values := m.closedConnections.Array()
-	m.closedConnectionsAccess.Unlock()
-	if len(values) == 0 {
-		return nil
-	}
-	connections := make([]*TrackerMetadata, len(values))
-	for i := range values {
-		connections[i] = &values[i]
-	}
-	return connections
+	defer m.closedConnectionsAccess.Unlock()
+	return m.closedConnections.Array()
 }
 
 func (m *Manager) Connection(id uuid.UUID) Tracker {
