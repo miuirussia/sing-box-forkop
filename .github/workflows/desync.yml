@@ -68,8 +68,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v5.0.0
-      - uses: actions/setup-go@v5
+      - uses: miuirussia/sing-box-forkop/.github/actions/checkout@9683b725dc2d60ec4e87d6bfb9e0aee90a1f6095
+      - uses: miuirussia/sing-box-forkop/.github/actions/setup-go@9683b725dc2d60ec4e87d6bfb9e0aee90a1f6095
         with:
           go-version-file: release/forkop/GO_VERSION
       - name: Check release compatibility metadata
@@ -109,7 +109,7 @@ jobs:
           for arch in amd64 arm64 mipsle; do
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOMIPS=softfloat go build -tags badlinkname,with_utls,tfogo_checklinkname0,with_clash_api,with_quic -ldflags=-checklinkname=0 -o "/tmp/desync-sing-box-$arch" ./cmd/sing-box
           done
-      - uses: actions/upload-artifact@v4
+      - uses: miuirussia/sing-box-forkop/.github/actions/upload-artifact@9683b725dc2d60ec4e87d6bfb9e0aee90a1f6095
         if: always()
         with:
           name: desync-packets
