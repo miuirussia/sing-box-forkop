@@ -159,6 +159,7 @@ func (d *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		server := derpserver.New(config.PrivateKey, func(format string, args ...any) {
 			d.logger.Debug(fmt.Sprintf(format, args...))
 		})
+		scope.Add(server.Close)
 
 		if len(d.verifyClientURL) > 0 {
 			var httpClients []*http.Client
@@ -295,7 +296,7 @@ func (d *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				return E.New("missing mesh psk")
 			}
 			for _, options := range d.meshWith {
-				err := d.startMeshWithHost(d.server, options)
+				err := d.startMeshWithHost(d.server, options, scope)
 				if err != nil {
 					return err
 				}
@@ -316,9 +317,9 @@ func checkMeshKey(meshKey string) error {
 	return nil
 }
 
-func (d *Service) startMeshWithHost(derpServer *derpserver.Server, server *option.DERPMeshOptions) error {
+func (d *Service) startMeshWithHost(derpServer *derpserver.Server, server *option.DERPMeshOptions, scope *adapter.Scope) error {
 	meshDialer, err := dialer.NewWithOptions(dialer.Options{
-		Context:        d.ctx,
+		Context:        scope.Context(),
 		Options:        server.DialerOptions,
 		RemoteIsDomain: server.ServerIsDomain(),
 		NewDialer:      true,
@@ -338,7 +339,7 @@ func (d *Service) startMeshWithHost(derpServer *derpserver.Server, server *optio
 	)
 	if server.TLS != nil && server.TLS.Enabled {
 		tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
-			Context:        d.ctx,
+			Context:        scope.Context(),
 			Logger:         d.logger,
 			ServerAddress:  hostname,
 			Options:        *server.TLS,
@@ -393,7 +394,19 @@ func (d *Service) startMeshWithHost(derpServer *derpserver.Server, server *optio
 	add := func(m derp.PeerPresentMessage) { derpServer.AddPacketForwarder(m.Key, meshClient) }
 	remove := func(m derp.PeerGoneMessage) { derpServer.RemovePacketForwarder(m.Peer, meshClient) }
 	notifyError := func(err error) { d.logger.Error(err) }
-	go meshClient.RunWatchConnectionLoop(context.Background(), derpServer.PublicKey(), logf, add, remove, notifyError)
+	ctx, cancel := context.WithCancel(scope.Context())
+	meshClient.BaseContext = func() context.Context { return ctx }
+	done := make(chan struct{})
+	scope.Add(func() error {
+		cancel()
+		err := meshClient.Close()
+		<-done
+		return err
+	})
+	go func() {
+		defer close(done)
+		meshClient.RunWatchConnectionLoop(ctx, derpServer.PublicKey(), logf, add, remove, notifyError)
+	}()
 	return nil
 }
 

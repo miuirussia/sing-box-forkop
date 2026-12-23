@@ -40,8 +40,21 @@ func requestRequiresHTTP1(request *http.Request) bool {
 		strings.EqualFold(request.Header.Get("Upgrade"), "websocket")
 }
 
-func requestReplayable(request *http.Request) bool {
+func requestBodyRewindable(request *http.Request) bool {
 	return request.Body == nil || request.Body == http.NoBody || request.GetBody != nil
+}
+
+func requestReplayable(request *http.Request) bool {
+	if !requestBodyRewindable(request) {
+		return false
+	}
+	switch request.Method {
+	case "", http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+		return true
+	}
+	_, hasIdempotencyKey := request.Header["Idempotency-Key"]
+	_, hasXIdempotencyKey := request.Header["X-Idempotency-Key"]
+	return hasIdempotencyKey || hasXIdempotencyKey
 }
 
 func cloneRequestForRetry(request *http.Request) (*http.Request, error) {

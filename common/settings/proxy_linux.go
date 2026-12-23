@@ -6,7 +6,6 @@ import (
 	"context"
 	"os"
 	"os/exec"
-	"strings"
 
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -33,11 +32,17 @@ func NewSystemProxy(ctx context.Context, serverAddr M.Socksaddr, supportSOCKS bo
 		if os.Getuid() != 0 {
 			return shell.Exec(name, args...).Attach().Run()
 		} else if sudoUser != "" {
-			return shell.Exec("su", "-", sudoUser, "-c", F.ToString(name, " ", strings.Join(args, " "))).Attach().Run()
+			return sudoSystemProxyCommand(sudoUser, name, args...).Attach().Run()
 		} else {
 			return E.New("set system proxy: unable to set as root")
 		}
 	})
+}
+
+func sudoSystemProxyCommand(user string, name string, args ...string) *shell.Shell {
+	// The fixed script receives the executable and its arguments through "$@".
+	commandArgs := []string{"-", user, "-s", "/bin/sh", "-c", `exec "$@"`, "--", "sing-box-system-proxy", name}
+	return shell.Exec("su", append(commandArgs, args...)...)
 }
 
 func NewLinuxSystemProxy(serverAddr M.Socksaddr, supportSOCKS bool, execute func(name string, args ...string) error) (*LinuxSystemProxy, error) {

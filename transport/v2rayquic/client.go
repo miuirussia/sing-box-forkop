@@ -11,6 +11,7 @@ import (
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/ctxmutex"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -23,15 +24,20 @@ import (
 var _ adapter.V2RayMultiplexClientTransport = (*Client)(nil)
 
 type Client struct {
-	ctx        context.Context
-	dialer     N.Dialer
-	serverAddr M.Socksaddr
-	tlsConfig  tls.Config
-	quicConfig *quic.Config
-	connAccess sync.Mutex
-	conn       common.TypedValue[*clientConnection]
-	rawConn    net.Conn
-	closeIdle  atomic.Bool
+	ctx           context.Context
+	dialer        N.Dialer
+	serverAddr    M.Socksaddr
+	tlsConfig     tls.Config
+	quicConfig    *quic.Config
+	connectAccess sync.Mutex
+	connAccess    sync.Mutex
+	pending       *pendingDial
+	conn          common.TypedValue[*clientConnection]
+	closeIdle     atomic.Bool
+}
+
+type pendingDial struct {
+	cancel context.CancelCauseFunc
 }
 
 type clientConnection struct {
@@ -93,49 +99,96 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	}, nil
 }
 
-func (c *Client) offer() (*clientConnection, error) {
+func (c *Client) offer(ctx context.Context) (*clientConnection, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
 	conn := c.conn.Load()
 	if conn != nil && conn.active() {
 		return conn, nil
 	}
-	c.connAccess.Lock()
-	defer c.connAccess.Unlock()
+	if err := ctxmutex.Lock(ctx, &c.connectAccess); err != nil {
+		return nil, err
+	}
+	defer c.connectAccess.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
 	conn = c.conn.Load()
 	if conn != nil && conn.active() {
 		return conn, nil
 	}
-	conn, err := c.offerNew()
+	// The opening caller bounds establishment; the published carrier owns its
+	// context until QUIC ends or the transport is reset.
+	sessionCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	stopInstance := context.AfterFunc(c.ctx, func() { cancel(c.ctx.Err()) })
+	cancelSession := func() { stopInstance(); cancel(net.ErrClosed) }
+	pending := &pendingDial{cancel: cancel}
+	c.connAccess.Lock()
+	c.pending = pending
+	c.connAccess.Unlock()
+	stopCaller := context.AfterFunc(ctx, func() { cancel(ctx.Err()) })
+	conn, err := c.offerNew(sessionCtx, cancelSession)
+	if !stopCaller() {
+		cancel(ctx.Err())
+	}
+	c.connAccess.Lock()
+	if c.pending != pending {
+		err = net.ErrClosed
+	} else {
+		c.pending = nil
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if sessionCtx.Err() != nil {
+			err = context.Cause(sessionCtx)
+		}
+	}
+	if err == nil {
+		c.conn.Store(conn)
+	}
+	c.connAccess.Unlock()
 	if err != nil {
+		cancelSession()
+		if conn != nil {
+			conn.CloseWithError(0, "")
+		}
 		return nil, err
 	}
 	return conn, nil
 }
 
-func (c *Client) offerNew() (*clientConnection, error) {
-	udpConn, err := c.dialer.DialContext(c.ctx, "udp", c.serverAddr)
+func (c *Client) offerNew(ctx context.Context, cancel context.CancelFunc) (*clientConnection, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	udpConn, err := c.dialer.DialContext(adapter.ContextForMultiplexSession(ctx), N.NetworkUDP, c.serverAddr)
 	if err != nil {
 		return nil, err
 	}
-	quicConn, err := qtls.Dial(c.ctx, udpConn, c.tlsConfig, c.quicConfig, nil)
+	var closeOnce sync.Once
+	closeRaw := func() { closeOnce.Do(func() { udpConn.Close() }) }
+	context.AfterFunc(ctx, closeRaw)
+	quicConn, err := qtls.Dial(ctx, udpConn, c.tlsConfig, c.quicConfig, nil)
 	if err != nil {
-		udpConn.Close()
+		closeRaw()
 		return nil, err
 	}
 	// quic-go does not take ownership of the conn passed to Dial:
 	// when the connection ends it only stops reading.
-	go func() {
-		<-quicConn.Context().Done()
-		udpConn.Close()
-	}()
+	context.AfterFunc(quicConn.Context(), cancel)
 	conn := &clientConnection{Conn: quicConn, closeIdle: &c.closeIdle}
-	c.conn.Store(conn)
-	c.rawConn = udpConn
 	return conn, nil
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	for {
-		conn, err := c.offer()
+		conn, err := c.offer(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -178,14 +231,15 @@ func (c *Client) CloseIdleConnections() {
 
 func (c *Client) Close() error {
 	c.connAccess.Lock()
-	defer c.connAccess.Unlock()
+	pending := c.pending
+	c.pending = nil
 	conn := c.conn.Swap(nil)
+	c.connAccess.Unlock()
+	if pending != nil {
+		pending.cancel(net.ErrClosed)
+	}
 	if conn != nil {
 		conn.CloseWithError(0, "")
 	}
-	if c.rawConn != nil {
-		c.rawConn.Close()
-	}
-	c.rawConn = nil
 	return nil
 }

@@ -6,8 +6,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net"
+	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
@@ -29,6 +32,9 @@ type Bridge struct {
 	username      string
 	password      string
 	authenticator *auth.Authenticator
+	access        sync.Mutex
+	closed        bool
+	pending       map[*net.TCPConn]struct{}
 }
 
 func New(ctx context.Context, logger logger.ContextLogger, tag string, dialer N.Dialer) (*Bridge, error) {
@@ -43,6 +49,7 @@ func New(ctx context.Context, logger logger.ContextLogger, tag string, dialer N.
 		username:      username,
 		password:      password,
 		authenticator: auth.NewAuthenticator([]auth.User{{Username: username, Password: password}}),
+		pending:       make(map[*net.TCPConn]struct{}),
 	}, nil
 }
 
@@ -75,7 +82,20 @@ func (b *Bridge) Password() string {
 }
 
 func (b *Bridge) Close() error {
-	return common.Close(common.PtrOrNil(b.tcpListener))
+	b.access.Lock()
+	if b.closed {
+		b.access.Unlock()
+		return nil
+	}
+	b.closed = true
+	pending := b.pending
+	b.pending = nil
+	b.access.Unlock()
+	err := common.Close(common.PtrOrNil(b.tcpListener))
+	for conn := range pending {
+		_ = conn.Close()
+	}
+	return err
 }
 
 func (b *Bridge) acceptLoop() {
@@ -84,18 +104,73 @@ func (b *Bridge) acceptLoop() {
 		if err != nil {
 			return
 		}
-		ctx := log.ContextWithNewID(b.ctx)
-		go func() {
-			hErr := socks.HandleConnectionEx(ctx, tcpConn, std_bufio.NewReader(tcpConn), b.authenticator, b, nil, 0, M.SocksaddrFromNet(tcpConn.RemoteAddr()), nil)
-			if hErr == nil {
-				return
-			}
-			if E.IsClosedOrCanceled(hErr) {
-				b.logger.DebugContext(ctx, E.Cause(hErr, b.tag, " connection closed"))
-				return
-			}
-			b.logger.ErrorContext(ctx, E.Cause(hErr, b.tag))
-		}()
+		b.access.Lock()
+		if b.closed {
+			b.access.Unlock()
+			tcpConn.Close()
+			return
+		}
+		b.pending[tcpConn] = struct{}{}
+		b.access.Unlock()
+		go b.handshake(tcpConn)
+	}
+}
+
+func (b *Bridge) handshake(conn *net.TCPConn) {
+	ctx := log.ContextWithNewID(b.ctx)
+	_ = conn.SetDeadline(time.Now().Add(C.TCPTimeout))
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	defer func() {
+		b.access.Lock()
+		delete(b.pending, conn)
+		b.access.Unlock()
+	}()
+	handler := &handshakeHandler{Bridge: b, conn: conn, stop: stop}
+	err := socks.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), b.authenticator, handler, nil, 0, M.SocksaddrFromNet(conn.RemoteAddr()), nil)
+	N.CloseOnHandshakeFailure(conn, nil, err)
+	if err != nil {
+		if E.IsClosedOrCanceled(err) {
+			b.logger.DebugContext(ctx, E.Cause(err, b.tag, " connection closed"))
+		} else {
+			b.logger.ErrorContext(ctx, E.Cause(err, b.tag))
+		}
+	}
+}
+
+type handshakeHandler struct {
+	*Bridge
+	conn *net.TCPConn
+	stop func() bool
+}
+
+func (h *handshakeHandler) transfer() bool {
+	if !h.stop() || h.ctx.Err() != nil {
+		h.conn.Close()
+		return false
+	}
+	h.access.Lock()
+	delete(h.pending, h.conn)
+	closed := h.closed
+	h.access.Unlock()
+	if closed || h.conn.SetDeadline(time.Time{}) != nil {
+		h.conn.Close()
+		return false
+	}
+	return true
+}
+
+func (h *handshakeHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if h.transfer() {
+		h.Bridge.NewConnectionEx(ctx, conn, source, destination, onClose)
+	}
+}
+
+func (h *handshakeHandler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+	if h.transfer() {
+		h.Bridge.NewPacketConnectionEx(ctx, conn, source, destination, onClose)
+	} else {
+		conn.Close()
 	}
 }
 

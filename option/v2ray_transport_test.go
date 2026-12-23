@@ -2,12 +2,43 @@ package option
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
+	"github.com/sagernet/sing-box/schema"
 	"github.com/sagernet/sing/common/json"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestTransportSchemaIncludesRuntimeVariants(t *testing.T) {
+	content, err := schema.Generate(context.Background(), reflect.TypeFor[V2RayTransportOptions]())
+	require.NoError(t, err)
+	var root schema.Node
+	require.NoError(t, json.Unmarshal(content, &root))
+	definition, ok := root.Defs.Get("V2RayTransport")
+	require.True(t, ok)
+	variants := make(map[string]*schema.Node)
+	for _, variant := range definition.OneOf {
+		discriminator, ok := variant.Properties.Get("type")
+		require.True(t, ok)
+		variants[discriminator.Const.(string)] = variant
+	}
+	for _, transportType := range []string{"http", "ws", "quic", "grpc", "httpupgrade", "xhttp"} {
+		t.Run(transportType, func(t *testing.T) {
+			var transport V2RayTransportOptions
+			require.NoError(t, json.Unmarshal([]byte(`{"type":"`+transportType+`"}`), &transport))
+			require.Contains(t, variants, transport.Type, "runtime transport is rejected by every schema alternative")
+			require.Equal(t, []string{"type"}, variants[transport.Type].Required, "runtime defaults must stay optional")
+		})
+	}
+	if xhttp := variants["xhttp"]; xhttp != nil {
+		for _, field := range []string{"path", "mode", "download", "xmux", "x_padding_bytes"} {
+			_, ok := xhttp.Properties.Get(field)
+			require.True(t, ok, "missing XHTTP field %s", field)
+		}
+	}
+}
 
 // An XHTTP leg that names no padding range gets Xray's, 100 to 1000 bytes, which an Xray server checks the
 // requests against; a range with a bound of zero or less is refused, as Xray refuses it.

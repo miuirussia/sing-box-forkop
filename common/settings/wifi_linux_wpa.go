@@ -19,11 +19,11 @@ import (
 var wpaSocketCounter atomic.Uint64
 
 type wpaSupplicantMonitor struct {
-	socketPath  string
-	callback    func(adapter.WIFIState)
-	cancel      context.CancelFunc
-	monitorConn *net.UnixConn
-	connMutex   sync.Mutex
+	socketPath string
+	callback   func(adapter.WIFIState)
+	cancel     context.CancelFunc
+	done       chan struct{}
+	connMutex  sync.Mutex
 }
 
 func newWpaSupplicantMonitor(callback func(adapter.WIFIState)) (WIFIMonitor, error) {
@@ -131,31 +131,41 @@ func (m *wpaSupplicantMonitor) Start() error {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	m.connMutex.Lock()
 	m.cancel = cancel
+	m.done = make(chan struct{})
+	done := m.done
+	m.connMutex.Unlock()
 
 	state := m.ReadWIFIState(ctx)
-	go m.monitorEvents(ctx, state)
-	m.callback(state)
+	if ctx.Err() == nil {
+		m.callback(state)
+	}
+	go func() {
+		defer close(done)
+		m.monitorEvents(ctx, state)
+	}()
 
 	return nil
 }
 
 func (m *wpaSupplicantMonitor) monitorEvents(ctx context.Context, lastState adapter.WIFIState) {
 	var consecutiveErrors int
-	var debounceTimer *time.Timer
-	var debounceMutex sync.Mutex
+	var debounceAt time.Time
+	if ctx.Err() != nil {
+		return
+	}
 
-	localAddr := &net.UnixAddr{Name: fmt.Sprintf("@sing-box-wpa-mon-%d", os.Getpid()), Net: "unixgram"}
+	id := wpaSocketCounter.Add(1)
+	localAddr := &net.UnixAddr{Name: fmt.Sprintf("@sing-box-wpa-mon-%d-%d", os.Getpid(), id), Net: "unixgram"}
 	remoteAddr := &net.UnixAddr{Name: m.socketPath, Net: "unixgram"}
 	conn, err := net.DialUnix("unixgram", localAddr, remoteAddr)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
-
-	m.connMutex.Lock()
-	m.monitorConn = conn
-	m.connMutex.Unlock()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 
 	// ATTACH/DETACH commands use os_strcmp() for exact matching in wpa_supplicant,
 	// so they must be sent without trailing newlines.
@@ -171,23 +181,27 @@ func (m *wpaSupplicantMonitor) monitorEvents(ctx context.Context, lastState adap
 		return
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			debounceMutex.Lock()
-			if debounceTimer != nil {
-				debounceTimer.Stop()
-			}
-			debounceMutex.Unlock()
-			conn.Write([]byte("DETACH"))
-			return
-		default:
+	for ctx.Err() == nil {
+		deadline := time.Now().Add(30 * time.Second)
+		// Debounce on this loop so state queries and callbacks stay ordered.
+		if !debounceAt.IsZero() {
+			deadline = debounceAt
 		}
-
-		conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		conn.SetReadDeadline(deadline)
 		n, err := conn.Read(buf)
 		if err != nil {
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				if !debounceAt.IsZero() && !time.Now().Before(debounceAt) {
+					debounceAt = time.Time{}
+					state := m.ReadWIFIState(ctx)
+					if ctx.Err() != nil {
+						return
+					}
+					if state != lastState {
+						lastState = state
+						m.callback(state)
+					}
+				}
 				continue
 			}
 			select {
@@ -199,37 +213,31 @@ func (m *wpaSupplicantMonitor) monitorEvents(ctx context.Context, lastState adap
 			if consecutiveErrors > 10 {
 				return
 			}
-			time.Sleep(time.Second)
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 			continue
 		}
 		consecutiveErrors = 0
 
 		msg := string(buf[:n])
 		if strings.Contains(msg, "CTRL-EVENT-CONNECTED") || strings.Contains(msg, "CTRL-EVENT-DISCONNECTED") {
-			debounceMutex.Lock()
-			if debounceTimer != nil {
-				debounceTimer.Stop()
-			}
-			debounceTimer = time.AfterFunc(500*time.Millisecond, func() {
-				state := m.ReadWIFIState(ctx)
-				if state != lastState {
-					lastState = state
-					m.callback(state)
-				}
-			})
-			debounceMutex.Unlock()
+			debounceAt = time.Now().Add(500 * time.Millisecond)
 		}
 	}
 }
 
 func (m *wpaSupplicantMonitor) Close() error {
-	if m.cancel != nil {
-		m.cancel()
-	}
 	m.connMutex.Lock()
-	if m.monitorConn != nil {
-		m.monitorConn.Close()
-	}
+	cancel, done := m.cancel, m.done
 	m.connMutex.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
 	return nil
 }

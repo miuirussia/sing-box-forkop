@@ -6,7 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -42,8 +42,7 @@ type neighborResolver struct {
 func newNeighborResolver(resolverLogger logger.ContextLogger, leaseFiles []string) (adapter.NeighborResolver, error) {
 	if len(leaseFiles) == 0 {
 		for _, path := range defaultLeaseFiles {
-			info, err := os.Stat(path)
-			if err == nil && info.Size() > 0 {
+			if leaseFileAvailable(path) {
 				leaseFiles = append(leaseFiles, path)
 			}
 		}
@@ -69,8 +68,16 @@ func (r *neighborResolver) Start() error {
 	}
 	r.doReloadLeaseFiles()
 	if len(r.leaseFiles) > 0 {
+		watchPaths := make([]string, len(r.leaseFiles))
+		for i, path := range r.leaseFiles {
+			watchPaths[i] = path
+			if isKeaLeaseFile(path) {
+				// LFC creates, renames and removes generations beside the primary.
+				watchPaths[i] = filepath.Dir(path)
+			}
+		}
 		watcher, err := fswatch.NewWatcher(fswatch.Options{
-			Path:   r.leaseFiles,
+			Path:   watchPaths,
 			Logger: r.logger,
 			Callback: func(_ string) {
 				r.doReloadLeaseFiles()

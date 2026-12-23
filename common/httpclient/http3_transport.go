@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -95,7 +96,7 @@ func (t *http3Transport) RoundTrip(request *http.Request) (*http.Response, error
 
 func roundTripHTTP3(transport *http3.Transport, request *http.Request) (*http.Response, error) {
 	response, err := transport.RoundTrip(request)
-	if !errors.Is(err, http3.ErrNoMoreStreams) || !requestReplayable(request) {
+	if !errors.Is(err, http3.ErrNoMoreStreams) || !requestBodyRewindable(request) {
 		return response, err
 	}
 	request, err = cloneRequestForRetry(request)
@@ -127,15 +128,7 @@ func (t *http3FallbackTransport) roundTripHTTP3(request *http.Request) (*http.Re
 		return t.h2Fallback.RoundTrip(request)
 	}
 	if !requestReplayable(request) {
-		response, err := t.h3Transport.RoundTrip(request)
-		if err == nil {
-			t.clearH3Broken(authority)
-			return response, nil
-		}
-		if !errors.Is(err, http3.ErrNoMoreStreams) {
-			t.markH3Broken(authority)
-		}
-		return nil, err
+		return t.roundTripHTTP3Once(request, authority)
 	}
 	response, err := t.h3Transport.RoundTripOpt(request, http3.RoundTripOpt{OnlyCachedConn: true})
 	if err == nil {
@@ -151,6 +144,40 @@ func (t *http3FallbackTransport) roundTripHTTP3(request *http.Request) (*http.Re
 		return t.h2Fallback.RoundTrip(request)
 	}
 	return t.roundTripHTTP3Race(request, authority)
+}
+
+func (t *http3FallbackTransport) roundTripHTTP3Once(request *http.Request, authority string) (*http.Response, error) {
+	// Use a cached HTTP/3 connection once. A cold connection uses TCP before
+	// transmitting the request, so fallback cannot duplicate its side effects.
+	body := &fallbackRequestBody{ReadCloser: request.Body}
+	cachedRequest := request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { body.connected.Store(true) },
+	}))
+	if request.Body != nil && request.Body != http.NoBody {
+		cachedRequest.Body = body
+	}
+	response, err := t.h3Transport.RoundTripOpt(cachedRequest, http3.RoundTripOpt{OnlyCachedConn: true})
+	if err == nil {
+		t.clearH3Broken(authority)
+		return response, nil
+	}
+	if !errors.Is(err, http3.ErrNoCachedConn) && !errors.Is(err, http3.ErrNoMoreStreams) {
+		t.markH3Broken(authority)
+	}
+	if !body.connected.Load() {
+		// The HTTP/3 transport closes the body on error. The wrapper preserves
+		// ownership for TCP while no connection has been acquired.
+		return t.h2Fallback.RoundTrip(request)
+	}
+	if errors.Is(err, http3.ErrNoMoreStreams) && requestBodyRewindable(request) {
+		// GOAWAY prevented opening a stream, so the request was not sent.
+		request, err = cloneRequestForRetry(request)
+		if err != nil {
+			return nil, err
+		}
+		return t.h2Fallback.RoundTrip(request)
+	}
+	return nil, err
 }
 
 func (t *http3FallbackTransport) roundTripHTTP3Race(request *http.Request, authority string) (*http.Response, error) {
