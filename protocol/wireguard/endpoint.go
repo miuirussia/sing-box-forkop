@@ -2,6 +2,7 @@ package wireguard
 
 import (
 	"context"
+	"crypto/rand"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -199,6 +200,10 @@ func newEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		kernelKind = endpointType
 	}
 	device := &sharedDevice{registry: registry, configuration: configuration, identities: identities}
+	if len(options.Peers) == 1 {
+		peer := options.Peers[0]
+		device.warpControl.Current = adapter.WARPEndpointState{Address: peer.Address, Port: peer.Port, Instance: rand.Text()}
+	}
 	wgEndpoint, err := wireguard.NewEndpoint(wireguard.EndpointOptions{
 		Context:         ctx,
 		Logger:          logger,
@@ -237,8 +242,8 @@ func newEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		Address:    options.Address,
 		PrivateKey: options.PrivateKey,
 		ListenPort: options.ListenPort,
-		ResolvePeer: func(domain string) ([]netip.Addr, error) {
-			return ep.dnsRouter.Lookup(ctx, domain, outboundDialer.(dialer.ResolveDialer).QueryOptions())
+		ResolvePeer: func(resolveCtx context.Context, domain string) ([]netip.Addr, error) {
+			return ep.dnsRouter.Lookup(resolveCtx, domain, outboundDialer.(dialer.ResolveDialer).QueryOptions())
 		},
 		Peers: common.Map(options.Peers, func(it option.WireGuardPeer) wireguard.PeerOptions {
 			return wireguard.PeerOptions{

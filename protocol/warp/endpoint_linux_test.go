@@ -305,7 +305,12 @@ func warpTestKey(t *testing.T) wgtypes.Key {
 	return key
 }
 
-func seedWARPTestProfile(t *testing.T, ctx context.Context, options option.CacheFileOptions, clientKey, serverKey wgtypes.Key, port int) {
+func seedWARPTestProfile(t *testing.T, ctx context.Context, options option.CacheFileOptions, clientKey, serverKey wgtypes.Key, port int, tags ...string) {
+	t.Helper()
+	seedWARPTestProfilePorts(t, ctx, options, clientKey, serverKey, []int{port}, tags...)
+}
+
+func seedWARPTestProfilePorts(t *testing.T, ctx context.Context, options option.CacheFileOptions, clientKey, serverKey wgtypes.Key, ports []int, tags ...string) {
 	t.Helper()
 	config := warp.Config{PrivateKey: clientKey.String()}
 	config.Interface.Addresses.V4 = " 10.77.0.2 "
@@ -313,7 +318,7 @@ func seedWARPTestProfile(t *testing.T, ctx context.Context, options option.Cache
 	var peer cloudflare.Peer
 	peer.PublicKey = " " + serverKey.String() + " "
 	peer.Endpoint.Host = "127.0.0.1"
-	peer.Endpoint.Ports = []int{port}
+	peer.Endpoint.Ports = ports
 	config.Peers = append(config.Peers, peer)
 	content, err := json.Marshal(config)
 	if err != nil {
@@ -326,7 +331,12 @@ func seedWARPTestProfile(t *testing.T, ctx context.Context, options option.Cache
 	if err = scope.Start("warp-test-cache", cache, adapter.StartStateInitialize); err != nil {
 		t.Fatal(err)
 	}
-	if err = cache.SaveWARPConfig("warp", &adapter.SavedBinary{Content: content, LastUpdated: time.Now()}); err != nil {
-		t.Fatal(err)
+	if len(tags) == 0 {
+		tags = []string{"warp"}
+	}
+	for _, tag := range tags {
+		if err = cache.SaveWARPConfig(tag, &adapter.SavedBinary{Content: content, LastUpdated: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

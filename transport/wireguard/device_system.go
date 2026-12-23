@@ -110,6 +110,13 @@ func (w *systemDevice) Start() error {
 	w.options.Logger.Info("started at ", w.options.Name)
 	w.device = tunInterface
 	w.closeRoutes = closeRoutes
+	if w.options.CreateDialer == nil {
+		return errors.Join(errors.New("missing system WireGuard dialer factory"), w.Close())
+	}
+	w.dialer = w.options.CreateDialer(w.options.Name)
+	if w.dialer == nil {
+		return errors.Join(errors.New("cannot create system WireGuard dialer"), w.Close())
+	}
 	batchTUN, isBatchTUN := tunInterface.(tun.LinuxTUN)
 	if isBatchTUN && batchTUN.BatchSize() > 1 {
 		w.batchDevice = batchTUN

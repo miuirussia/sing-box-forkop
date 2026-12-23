@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/common/ctxmutex"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -37,6 +38,7 @@ type ClientBind struct {
 	reservedAccess      sync.RWMutex
 	reservedForEndpoint map[netip.AddrPort][3]uint8
 	connAccess          sync.Mutex
+	addressAccess       sync.RWMutex
 	conn                atomic.Pointer[wireConn]
 	connected           chan struct{}
 	done                chan struct{}
@@ -109,8 +111,9 @@ func (c *ClientBind) connect() (*wireConn, error) {
 		}
 		// A detour's RemoteAddr can identify the proxy transport instead of the peer.
 		serverConn = &wireConn{
-			PacketConn: bufio.NewUnbindPacketConnWithAddr(udpConn, c.connectAddr),
-			done:       make(chan struct{}),
+			PacketConn:  bufio.NewUnbindPacketConnWithAddr(udpConn, c.connectAddr),
+			done:        make(chan struct{}),
+			destination: c.connectAddr,
 		}
 	} else {
 		udpConn, err := c.dialer.ListenPacket(c.bindCtx, M.Socksaddr{Addr: netip.IPv4Unspecified()})
@@ -220,8 +223,8 @@ func (c *ClientBind) receive(packets [][]byte, sizes []int, eps []conn.Endpoint)
 		b := packets[0]
 		clear(b[1:4])
 	}
-	if c.connectAddr.IsFqdn() {
-		eps[0] = domainEndpoint{c, c.connectAddr}
+	if udpConn.destination.IsFqdn() {
+		eps[0] = domainEndpoint{c, udpConn.destination}
 	} else {
 		eps[0] = remoteEndpoint{c, M.SocksaddrFromNet(addr).Unwrap().AddrPort()}
 	}
@@ -286,6 +289,8 @@ func (c *ClientBind) Send(bufs [][]byte, ep conn.Endpoint, offset int) error {
 }
 
 func (c *ClientBind) ParseEndpoint(s string) (conn.Endpoint, error) {
+	c.addressAccess.RLock()
+	defer c.addressAccess.RUnlock()
 	if c.connectAddr.IsFqdn() && s == c.connectAddr.String() {
 		return domainEndpoint{c, c.connectAddr}, nil
 	}
@@ -294,6 +299,25 @@ func (c *ClientBind) ParseEndpoint(s string) (conn.Endpoint, error) {
 		return nil, err
 	}
 	return remoteEndpoint{c, ap}, nil
+}
+
+// SetConnectAddress retires the old proxied UDP session before the next write.
+// Its receive path keeps the destination captured when that session was opened.
+func (c *ClientBind) SetConnectAddress(ctx context.Context, destination M.Socksaddr) error {
+	if err := ctxmutex.Lock(ctx, &c.connAccess); err != nil {
+		return err
+	}
+	defer c.connAccess.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.addressAccess.Lock()
+	c.connectAddr = destination
+	c.addressAccess.Unlock()
+	if current := c.conn.Load(); current != nil {
+		_ = current.Close()
+	}
+	return nil
 }
 
 func (c *ClientBind) BatchSize() int {
@@ -308,11 +332,12 @@ func (c *ClientBind) SetReservedForEndpoint(destination netip.AddrPort, reserved
 
 type wireConn struct {
 	net.PacketConn
-	conn      net.Conn
-	access    sync.Mutex
-	done      chan struct{}
-	received  atomic.Bool
-	delivered atomic.Bool
+	destination M.Socksaddr
+	conn        net.Conn
+	access      sync.Mutex
+	done        chan struct{}
+	received    atomic.Bool
+	delivered   atomic.Bool
 }
 
 func (w *wireConn) noteReceived() {

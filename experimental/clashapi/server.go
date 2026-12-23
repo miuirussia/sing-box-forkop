@@ -43,6 +43,7 @@ func init() {
 var _ adapter.LifecycleService = (*Server)(nil)
 
 type Server struct {
+	warpScanAccess sync.Mutex
 	ctx            context.Context
 	network        adapter.NetworkManager
 	router         adapter.Router
@@ -150,6 +151,7 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		r.Mount("/desync", desyncRouter(ctx))
 		r.Mount("/dns", dnsRouter(s.dnsRouter))
 		r.Mount("/tailscale", tailscaleRouter(s.endpoint))
+		r.Mount("/warp", warpRouter(s))
 		r.Post("/geodata/download", s.downloadGeodata)
 
 		s.setupMetaAPI(r)

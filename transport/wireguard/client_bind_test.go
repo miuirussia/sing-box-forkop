@@ -392,7 +392,7 @@ func TestClientBindDialsLonePeerByNameThroughDetour(t *testing.T) {
 		Dialer:     proxy,
 		Address:    []netip.Prefix{netip.MustParsePrefix("10.77.0.2/32")},
 		PrivateKey: clientPrivate,
-		ResolvePeer: func(string) ([]netip.Addr, error) {
+		ResolvePeer: func(context.Context, string) ([]netip.Addr, error) {
 			resolved.Store(true)
 			return []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("127.0.0.1")}, nil
 		},

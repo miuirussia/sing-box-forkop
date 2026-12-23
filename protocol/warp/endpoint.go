@@ -5,9 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"math/rand"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +46,11 @@ type Endpoint struct {
 	ctx          context.Context
 	logger       log.ContextLogger
 	options      option.WARPEndpointOptions
+	router       adapter.Router
+	scanAccess   sync.Mutex
+	scanConfig   *Config
+	operations   sync.WaitGroup
+	closed       bool
 	access       sync.RWMutex
 	endpoint     adapter.Endpoint
 	startHandler func(scope *adapter.Scope)
@@ -82,6 +87,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		logger:  logger,
 		cancel:  cancel,
 		options: options,
+		router:  router,
 		await:   make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -128,7 +134,9 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 		peer := config.Peers[0]
 		peerAddress := warpPeerAddress(peer.Endpoint.Host)
-		peerPort := uint16(peer.Endpoint.Ports[rand.Intn(len(peer.Endpoint.Ports))])
+		// Compatible aliases must select the same automatic port before the
+		// WireGuard registry compares their full configurations for device sharing.
+		peerPort := uint16(slices.Min(peer.Endpoint.Ports))
 		if options.Address != "" {
 			peerAddress = options.Address
 		}
@@ -273,8 +281,12 @@ func (w *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 	endpointScope := adapter.NewScope(w.ctx, w.logger)
 	scope.Add(func() error {
+		w.access.Lock()
+		w.closed = true
 		w.cancel()
+		w.access.Unlock()
 		<-w.done
+		w.operations.Wait()
 		return endpointScope.Close()
 	})
 	go func() {

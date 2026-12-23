@@ -210,7 +210,7 @@ func TestKernelWireGuardTunnel(t *testing.T) {
 			clientOptions := EndpointOptions{
 				Context: ctx, Logger: log, Dialer: listenDialer{}, Address: clientAddresses,
 				PrivateKey: clientPrivate, KernelKind: test.kind, Name: "wg-test", Phobos: test.phobos, Amnezia: test.amnezia,
-				ResolvePeer: func(string) ([]netip.Addr, error) {
+				ResolvePeer: func(context.Context, string) ([]netip.Addr, error) {
 					local := netip.MustParseAddr("127.0.0.1")
 					if test.ipv6DNS {
 						return []netip.Addr{netip.IPv6Loopback()}, nil

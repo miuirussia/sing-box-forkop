@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/phobos"
 	"github.com/sagernet/sing-box/transport/wireguard"
@@ -27,6 +28,7 @@ type sharedDevice struct {
 	identities    []string
 	endpoint      *wireguard.Endpoint
 	bindAccess    sync.Mutex
+	warpControl   adapter.WARPEndpointControl
 	startAccess   sync.Mutex
 	started       [2]bool
 	startErr      [2]error

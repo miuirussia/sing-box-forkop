@@ -49,6 +49,8 @@ type Endpoint struct {
 	pause         pause.Manager
 	pauseCallback *list.Element[pause.Callback]
 	stateAccess   sync.Mutex
+	bind          conn.Bind
+	peerOverride  atomic.Pointer[M.Socksaddr]
 }
 
 // defaultMTU leaves room for the S4 padding AmneziaWG adds to every data packet, so that a full one
@@ -254,13 +256,21 @@ func (e *Endpoint) Start(postStart bool) error {
 			if !found {
 				return nil, nil
 			}
-			addresses, lookupErr := e.options.ResolvePeer(peer.destination.Fqdn)
+			target := peer.destination
+			if override := e.peerOverride.Load(); override != nil && len(e.peers) == 1 {
+				target = *override
+			}
+			if target.Addr.IsValid() {
+				resolved, err := bind.ParseEndpoint(target.String())
+				return []conn.Endpoint{resolved}, err
+			}
+			addresses, lookupErr := e.options.ResolvePeer(e.options.Context, target.Fqdn)
 			if lookupErr != nil {
 				return nil, lookupErr
 			}
 			endpoints := make([]conn.Endpoint, 0, len(addresses))
 			for _, address := range addresses {
-				destination := netip.AddrPortFrom(address, peer.destination.Port)
+				destination := netip.AddrPortFrom(address, target.Port)
 				if peer.reserved != ([3]uint8{}) {
 					bind.SetReservedForEndpoint(destination, peer.reserved)
 				}
@@ -369,6 +379,7 @@ func (e *Endpoint) Start(postStart bool) error {
 		return E.Cause(err, "setup wireguard")
 	}
 	e.device = wgDevice
+	e.bind = bind
 	e.allowedIPs = wgDevice.AllowedIPs()
 	e.registerPause()
 	if kernelFallbackErr != nil {

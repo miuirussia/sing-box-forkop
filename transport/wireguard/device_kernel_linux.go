@@ -27,6 +27,9 @@ import (
 var kernelSetupAccess sync.Mutex
 
 type linuxKernelDevice struct {
+	config      kernelConfig
+	resolvePeer func(context.Context, string) ([]netip.Addr, error)
+	peerConfig  peerConfig
 	link        netlink.Link
 	rules       []*netlink.Rule
 	relay       *kernelUDPRelay
@@ -108,6 +111,7 @@ func startKernelDevice(endpoint *Endpoint) (_ kernelDevice, err error) {
 		return nil, err
 	}
 	device := &linuxKernelDevice{link: link, relay: relay, moduleRelay: moduleRelay}
+	device.resolvePeer = endpoint.options.ResolvePeer
 	defer func() {
 		if err != nil {
 			if closeErr := device.Close(); closeErr != nil {
@@ -120,6 +124,7 @@ func startKernelDevice(endpoint *Endpoint) (_ kernelDevice, err error) {
 		return nil, kernelSetupError("find "+linkKind+" generic netlink family", err)
 	}
 	config := kernelConfig{family: family, index: link.Attrs().Index, amnezia: kind == C.TypeAmneziaWG}
+	device.config = config
 	listenPort := options.ListenPort
 	if relay != nil || moduleRelay != nil {
 		listenPort = 0
@@ -132,6 +137,9 @@ func startKernelDevice(endpoint *Endpoint) (_ kernelDevice, err error) {
 	err = config.apply(endpoint, mark, listenPort, peers)
 	if err != nil {
 		return nil, err
+	}
+	if len(peers) == 1 {
+		device.peerConfig = peers[0]
 	}
 
 	err = device.addAddresses(options.Address, options.System)

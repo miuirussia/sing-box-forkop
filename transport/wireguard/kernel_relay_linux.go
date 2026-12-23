@@ -3,6 +3,7 @@
 package wireguard
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/sagernet/netlink"
 	"github.com/sagernet/sing/common"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/wireguard-go/conn"
 	"github.com/sagernet/wireguard-go/device"
 	"github.com/vishvananda/netns"
@@ -226,6 +228,35 @@ func (r *kernelUDPRelay) run() {
 }
 
 func (r *kernelUDPRelay) rebind() error {
+	return r.rebindPeer(nil)
+}
+
+func (r *kernelUDPRelay) setPeerEndpoint(ctx context.Context, destination M.Socksaddr) error {
+	if len(r.peers) != 1 {
+		return errors.New("relay endpoint update requires a single peer")
+	}
+	if destination.IsDomain() && r.detour == nil {
+		addresses, err := r.endpoint.options.ResolvePeer(ctx, destination.Fqdn)
+		if err != nil {
+			return err
+		}
+		if len(addresses) == 0 {
+			return errors.New("WARP peer hostname has no addresses")
+		}
+		destination = M.Socksaddr{Addr: addresses[0], Port: destination.Port}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.detour != nil {
+		if err := r.detour.SetConnectAddress(ctx, destination); err != nil {
+			return err
+		}
+	}
+	return r.rebindPeer(&destination)
+}
+
+func (r *kernelUDPRelay) rebindPeer(destination *M.Socksaddr) error {
 	// Keep the loopback sockets and their ports, which are configured as
 	// endpoints on the kernel device. Only reopen the outer UDP bind.
 	var errs []error
@@ -242,6 +273,17 @@ func (r *kernelUDPRelay) rebind() error {
 			return err
 		}
 		peer.handshakePending.Store(false)
+	}
+	if destination != nil {
+		remote, err := r.bind.ParseEndpoint(destination.String())
+		if err != nil {
+			return err
+		}
+		for _, peer := range r.peers {
+			peer.remote = remote
+			r.peers = map[string]*kernelRelayPeer{destination.String(): peer}
+			break
+		}
 	}
 	receive, port, err := r.bind.Open(r.listenPort)
 	if err != nil {

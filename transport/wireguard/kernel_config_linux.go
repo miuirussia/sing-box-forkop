@@ -219,7 +219,7 @@ func resolveKernelPeers(endpoint *Endpoint) ([]peerConfig, error) {
 		if endpoint.options.ResolvePeer == nil {
 			return nil, fmt.Errorf("%w: no peer resolver", errKernelUnavailable)
 		}
-		addresses, err := endpoint.options.ResolvePeer(peer.destination.Fqdn)
+		addresses, err := endpoint.options.ResolvePeer(endpoint.options.Context, peer.destination.Fqdn)
 		if err != nil {
 			return nil, fmt.Errorf("%w: resolve peer %s: %w", errKernelUnavailable, peer.destination.Fqdn, err)
 		}

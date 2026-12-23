@@ -1,0 +1,109 @@
+package warp
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
+)
+
+type warpTraceCertificateStore struct {
+	adapter.CertificateStore
+	pool *x509.CertPool
+}
+
+func (s *warpTraceCertificateStore) Pool() *x509.CertPool { return s.pool }
+
+type warpTraceDialer struct {
+	target string
+	calls  atomic.Int32
+}
+
+func (d *warpTraceDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if destination.String() != "1.1.1.1:443" {
+		return nil, net.ErrClosed
+	}
+	d.calls.Add(1)
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, network, d.target)
+}
+func (d *warpTraceDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, net.ErrClosed
+}
+
+func TestWARPCheckUsesVerifiedTLSAndBoundedTrace(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.ParseIP("1.1.1.1")}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := tls.X509KeyPair(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body atomic.Value
+	body.Store("ip=198.51.100.1\nloc=FI\ncolo=HEL\nwarp=on\n")
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/cdn-cgi/trace" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		io.WriteString(w, body.Load().(string))
+	}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
+	server.StartTLS()
+	defer server.Close()
+	pool := x509.NewCertPool()
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.AddCert(parsed)
+	ctx := service.ContextWith[adapter.CertificateStore](context.Background(), &warpTraceCertificateStore{pool: pool})
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	dialer := &warpTraceDialer{target: server.Listener.Addr().String()}
+	if result := checkWARP(ctx, dialer); !result.OK || result.Colo != "HEL" {
+		t.Fatalf("confirmed trace: %+v", result)
+	}
+	// An untrusted server must not count as a working WARP endpoint.
+	untrusted, cancelUntrusted := context.WithTimeout(context.Background(), time.Second)
+	defer cancelUntrusted()
+	if checkWARP(untrusted, dialer).OK {
+		t.Fatal("untrusted TLS certificate accepted")
+	}
+	body.Store(strings.Repeat("x", 4097))
+	if checkWARP(ctx, dialer).OK {
+		t.Fatal("oversized trace accepted")
+	}
+	body.Store("ip=198.51.100.1\nloc=FI\ncolo=HEL\nwarp=off\n")
+	if checkWARP(ctx, dialer).OK {
+		t.Fatal("direct traffic accepted as WARP")
+	}
+	if dialer.calls.Load() != 4 {
+		t.Fatal("check did not use the specified outbound")
+	}
+}
