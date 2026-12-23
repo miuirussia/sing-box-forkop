@@ -129,6 +129,8 @@ func newGSOHandshakePair(t *testing.T, sendErr error) *gsoHandshakePair {
 	if peerA == nil || peerB == nil {
 		t.Fatal("peer lookup failed")
 	}
+	peerA.Start()
+	peerB.Start()
 	return &gsoHandshakePair{devA: devA, devB: devB, peerA: peerA, peerB: peerB, log: log}
 }
 
@@ -169,7 +171,7 @@ func TestLXHandshakeGSORetryLog(t *testing.T) {
 			failure: "Failed to send handshake response",
 			send: func(t *testing.T, p *gsoHandshakePair) error {
 				p.consumeInitiationFromB(t)
-				return p.peerA.SendHandshakeResponse()
+				return p.peerA.SendHandshakeResponse(false)
 			},
 		},
 	}

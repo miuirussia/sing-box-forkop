@@ -54,12 +54,12 @@ func TestResolveOutboundStopsAtAGroupThatDialsItsMembers(t *testing.T) {
 	fallback := &groupTestDialingGroup{groupTestSelector{newGroupTestOutbound("fallback", "fallback"), node}}
 	selector := &groupTestSelector{newGroupTestOutbound("selector", "selector"), fallback}
 
-	chain, err := resolveOutbound(selector, N.NetworkTCP)
+	chain, err := resolveOutbound(selector, &adapter.InboundContext{Network: N.NetworkTCP})
 	require.NoError(t, err)
 	require.Equal(t, []adapter.Outbound{selector, fallback}, chain)
 
 	selector.selected = node
-	chain, err = resolveOutbound(selector, N.NetworkUDP)
+	chain, err = resolveOutbound(selector, &adapter.InboundContext{Network: N.NetworkUDP})
 	require.NoError(t, err)
 	require.Equal(t, []adapter.Outbound{selector, node}, chain)
 }

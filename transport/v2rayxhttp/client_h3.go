@@ -65,7 +65,7 @@ func newHTTP3Transport(ctx context.Context, dest M.Socksaddr, dialer N.Dialer, o
 				if dErr != nil {
 					return nil, dErr
 				}
-				conn, dErr := qtls.DialEarly(ctx, udpConn, tlsConfig, cfg)
+				conn, dErr := qtls.DialEarly(ctx, udpConn, tlsConfig, cfg, nil)
 				if dErr != nil {
 					_ = udpConn.Close()
 					return nil, dErr

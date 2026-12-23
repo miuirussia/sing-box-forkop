@@ -152,7 +152,7 @@ func parseHysteria2Link(link string) (option.Outbound, error) {
 	}
 	options := &option.Hysteria2OutboundOptions{
 		ServerOptions:               option.ServerOptions{Server: server, ServerPort: port},
-		ServerPorts:                 ports,
+		ServerPorts:                 option.LegacyListable[string](ports),
 		BBRProfile:                  q.get("bbr-profile", "bbr_profile"),
 		DisableChromeParrot:         q.flag("disable-chrome-parrot", "disable_chrome_parrot"),
 		OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: subscription.QUICSecurity(tls)},

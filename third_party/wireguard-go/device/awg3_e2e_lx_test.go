@@ -173,6 +173,7 @@ func TestAWG3EndToEnd(t *testing.T) {
 	sendTun := func() { pair.tunA.toDevice <- append([]byte(nil), pkt...) }
 	sendTun()
 	awaitPacket(t, pair.tunB, pkt, sendTun)
+	originalDatagrams := len(tap.snapshot())
 
 	// B -> A (the responder's transport path).
 	pktBack := buildIPv4Packet(testIPB, testIPA, 40)
@@ -189,7 +190,7 @@ func TestAWG3EndToEnd(t *testing.T) {
 	// Wire format.
 	var sawInit, sawTransport, sawPaddedData bool
 	const dataDatagram = awg3S4 + MessageTransportSize + 20 + payloadLen // exact size without addition
-	for _, dg := range tap.snapshot() {
+	for index, dg := range tap.snapshot() {
 		if len(dg) >= awg3S1+MessageInitiationSize && unmaskType(t, key, dg, awg3S1) == MessageInitiationType {
 			sawInit = true
 			if raw := binary.LittleEndian.Uint32(dg[awg3S1:]); raw == MessageInitiationType {
@@ -202,8 +203,12 @@ func TestAWG3EndToEnd(t *testing.T) {
 			if raw := binary.LittleEndian.Uint32(dg[awg3S4:]); raw == MessageTransportType {
 				t.Errorf("transport type word is in the clear on the wire")
 			}
-			// content_padding_addition=10-100 grows the 100-byte data packet's
-			// datagram by 10..100 (the UDP window of 500 leaves room)
+			// Only the first phase carries the 100-byte payload. A later,
+			// smaller injected packet can have the same total length after padding.
+			if index >= originalDatagrams {
+				continue
+			}
+			// content_padding_addition=10-100 grows the original datagram.
 			if len(dg) > dataDatagram && len(dg) <= dataDatagram+100 {
 				sawPaddedData = true
 			}

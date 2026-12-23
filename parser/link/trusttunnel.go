@@ -121,7 +121,9 @@ func parseTrustTunnelLink(link string) (option.Outbound, error) {
 	tlsOptions := &option.OutboundTLSOptions{
 		Enabled:  true,
 		Insecure: parsed.skipVerification,
-		Fragment: parsed.antiDPI && !parsed.http3,
+	}
+	if parsed.antiDPI && !parsed.http3 {
+		tlsOptions.Fragment = C.TLSFragmentSegment
 	}
 	serverName := parsed.hostname
 	if parsed.customSNI != "" {
@@ -292,7 +294,7 @@ func generateTrustTunnelLink(outbound option.Outbound) (string, error) {
 	if options.TLS.Insecure {
 		payload = appendTrustTunnelField(payload, trustTunnelFieldSkipVerification, []byte{1})
 	}
-	if options.TLS.Fragment {
+	if options.TLS.Fragment != "" {
 		payload = appendTrustTunnelField(payload, trustTunnelFieldAntiDPI, []byte{1})
 	}
 	if len(certificate) > 0 {

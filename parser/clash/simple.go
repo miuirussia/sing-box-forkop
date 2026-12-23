@@ -85,7 +85,7 @@ func (s *sshOptions) Build() (any, error) {
 		Password:             s.Password,
 		PrivateKeyPassphrase: s.PrivateKeyPassphrase,
 		HostKey:              badoption.Listable[string](s.HostKey),
-		HostKeyAlgorithms:    badoption.Listable[string](s.HostKeyAlgorithms),
+		HostKeyAlgorithms:    option.LegacyListable[string](s.HostKeyAlgorithms),
 	}
 	if strings.Contains(s.PrivateKey, "PRIVATE KEY") {
 		options.PrivateKey = nonEmptyLines(s.PrivateKey)

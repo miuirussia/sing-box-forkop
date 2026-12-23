@@ -205,3 +205,50 @@ func TestSTUNReplyLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestReceiverDecodesSharedSlabWithoutTouchingOtherPackets(t *testing.T) {
+	for _, mode := range []string{"STUN", "NONE", "AUTO", "MEDIA"} {
+		t.Run(mode, func(t *testing.T) {
+			inner := new(testBind)
+			bind := NewBind(inner, Options{Key: "test", Masking: mode})
+			if _, _, err := bind.Open(0); err != nil {
+				t.Fatal(err)
+			}
+			defer bind.Close()
+			payloads := [][]byte{{4, 0, 0, 0, 1, 2, 3, 4}, {4, 0, 0, 0, 5, 6, 7, 8}}
+			wires := make([][]byte, len(payloads))
+			for i, payload := range payloads {
+				if err := bind.Send([][]byte{payload}, testEndpoint{}, 0); err != nil {
+					t.Fatal(err)
+				}
+				wires[i] = bytes.Clone(inner.sent[len(inner.sent)-1])
+			}
+			slab := bytes.Repeat([]byte{0xcc}, 512)
+			packets := make([]conn.ReceivedPacket, 3)
+			receive := bind.receiver(func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
+				for i, wire := range wires {
+					offset := 8 + i*128
+					copy(slab[offset:], wire)
+					packets[i] = conn.ReceivedPacket{Offset: offset, Size: len(wire), Endpoint: testEndpoint{}}
+				}
+				packets[2] = conn.ReceivedPacket{Offset: len(slab) + 1, Size: 1}
+				return 3, nil
+			})
+			n, err := receive(slab, packets)
+			if err != nil || n != 3 {
+				t.Fatalf("receive: count=%d error=%v", n, err)
+			}
+			for i, payload := range payloads {
+				if packets[i].Offset != 8+i*128 || !bytes.Equal(packets[i].Bytes(slab), payload) {
+					t.Fatalf("packet %d: %+v", i, packets[i])
+				}
+			}
+			if packets[2].Size != 0 {
+				t.Fatal("invalid packet was accepted")
+			}
+			if !bytes.Equal(slab[:8], bytes.Repeat([]byte{0xcc}, 8)) || !bytes.Equal(slab[264:], bytes.Repeat([]byte{0xcc}, len(slab)-264)) {
+				t.Fatal("receive wrote outside packet regions")
+			}
+		})
+	}
+}

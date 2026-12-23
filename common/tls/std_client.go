@@ -8,12 +8,11 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/tlsfragment"
-	"github.com/sagernet/sing-box/common/tlsspoof"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -23,17 +22,13 @@ import (
 )
 
 type STDClientConfig struct {
-	ctx                   context.Context
-	config                *tls.Config
-	serverName            string
-	disableSNI            bool
-	verifyServerName      bool
-	handshakeTimeout      time.Duration
-	fragment              bool
-	fragmentFallbackDelay time.Duration
-	recordFragment        bool
-	spoof                 string
-	spoofMethod           tlsspoof.Method
+	ctx              context.Context
+	config           *tls.Config
+	serverName       string
+	disableSNI       bool
+	verifyServerName bool
+	handshakeTimeout time.Duration
+	clientHello      clientHelloOptions
 }
 
 func (c *STDClientConfig) ServerName() string {
@@ -75,10 +70,7 @@ func (c *STDClientConfig) STDConfig() (*STDConfig, error) {
 }
 
 func (c *STDClientConfig) Client(conn net.Conn) (Conn, error) {
-	if c.fragment || c.recordFragment {
-		conn = tf.NewConn(conn, c.ctx, c.fragment, c.recordFragment, c.fragmentFallbackDelay)
-	}
-	conn, err := applyTLSSpoof(conn, c.spoof, c.spoofMethod)
+	conn, err := c.clientHello.wrapConn(c.ctx, conn)
 	if err != nil {
 		return nil, err
 	}
@@ -86,21 +78,10 @@ func (c *STDClientConfig) Client(conn net.Conn) (Conn, error) {
 }
 
 func (c *STDClientConfig) Clone() Config {
-	cloned := &STDClientConfig{
-		ctx:                   c.ctx,
-		config:                c.config.Clone(),
-		serverName:            c.serverName,
-		disableSNI:            c.disableSNI,
-		verifyServerName:      c.verifyServerName,
-		handshakeTimeout:      c.handshakeTimeout,
-		fragment:              c.fragment,
-		fragmentFallbackDelay: c.fragmentFallbackDelay,
-		recordFragment:        c.recordFragment,
-		spoof:                 c.spoof,
-		spoofMethod:           c.spoofMethod,
-	}
-	cloned.SetServerName(cloned.serverName)
-	return cloned
+	cloned := *c
+	cloned.config = c.config.Clone()
+	cloned.SetServerName(c.serverName)
+	return &cloned
 }
 
 func (c *STDClientConfig) ECHConfigList() []byte {
@@ -134,13 +115,13 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 	} else if options.DisableSNI {
 		tlsConfig.InsecureSkipVerify = true
 	}
-	if len(options.CertificatePublicKeySHA256) > 0 {
+	if len(options.CertificateSHA256) > 0 || len(options.CertificatePublicKeySHA256) > 0 {
 		if len(options.Certificate) > 0 || options.CertificatePath != "" {
-			return nil, E.New("certificate_public_key_sha256 is conflict with certificate or certificate_path")
+			return nil, E.New("certificate_sha256 or certificate_public_key_sha256 is conflict with certificate or certificate_path")
 		}
 		tlsConfig.InsecureSkipVerify = true
 		tlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-			return VerifyPublicKeySHA256(options.CertificatePublicKeySHA256, rawCerts)
+			return VerifyPinnedCertificate(options.CertificateSHA256, options.CertificatePublicKeySHA256, rawCerts)
 		}
 	}
 	if len(options.ALPN) > 0 {
@@ -196,6 +177,9 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 		if len(options.CertificatePublicKeySHA256) > 0 {
 			return nil, E.New("verify_server_name is conflict with certificate_public_key_sha256")
 		}
+		if len(options.CertificateSHA256) > 0 {
+			return nil, E.New("verify_server_name is conflict with certificate_sha256")
+		}
 		tlsConfig.InsecureSkipVerify = true
 		tlsConfig.VerifyPeerCertificate = verifyByServerName(tlsConfig.RootCAs, tlsConfig.Time, options.VerifyServerName)
 	}
@@ -234,22 +218,18 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 	} else {
 		handshakeTimeout = C.TCPTimeout
 	}
-	spoof, spoofMethod, err := parseTLSSpoofOptions(serverName, options)
+	clientHello, err := parseClientHelloOptions(serverName, options)
 	if err != nil {
 		return nil, err
 	}
 	var config Config = &STDClientConfig{
-		ctx:                   ctx,
-		config:                &tlsConfig,
-		serverName:            serverName,
-		disableSNI:            options.DisableSNI,
-		verifyServerName:      options.DisableSNI && !options.Insecure && len(options.VerifyServerName) == 0,
-		handshakeTimeout:      handshakeTimeout,
-		fragment:              options.Fragment,
-		fragmentFallbackDelay: time.Duration(options.FragmentFallbackDelay),
-		recordFragment:        options.RecordFragment,
-		spoof:                 spoof,
-		spoofMethod:           spoofMethod,
+		ctx:              ctx,
+		config:           &tlsConfig,
+		serverName:       serverName,
+		disableSNI:       options.DisableSNI,
+		verifyServerName: options.DisableSNI && !options.Insecure && len(options.VerifyServerName) == 0,
+		handshakeTimeout: handshakeTimeout,
+		clientHello:      clientHello,
 	}
 	config.SetServerName(serverName)
 	if options.ECH != nil && options.ECH.Enabled {
@@ -309,24 +289,26 @@ func verifyByServerName(rootCAs *x509.CertPool, timeFunc func() time.Time, serve
 	}
 }
 
-func VerifyPublicKeySHA256(knownHashValues [][]byte, rawCerts [][]byte) error {
+func VerifyPinnedCertificate(certificateHashes [][]byte, publicKeyHashes [][]byte, rawCerts [][]byte) error {
 	if len(rawCerts) == 0 {
-		return E.New("missing remote certificate")
+		return E.New("missing peer certificate")
+	}
+	certificateHash := sha256.Sum256(rawCerts[0])
+	if slices.ContainsFunc(certificateHashes, func(value []byte) bool { return bytes.Equal(value, certificateHash[:]) }) {
+		return nil
 	}
 	leafCertificate, err := x509.ParseCertificate(rawCerts[0])
 	if err != nil {
-		return E.Cause(err, "failed to parse leaf certificate")
+		return E.Cause(err, "parse leaf certificate")
 	}
-
-	pubKeyBytes, err := x509.MarshalPKIXPublicKey(leafCertificate.PublicKey)
+	publicKeyBytes, err := x509.MarshalPKIXPublicKey(leafCertificate.PublicKey)
 	if err != nil {
-		return E.Cause(err, "failed to marshal public key")
+		return E.Cause(err, "marshal public key")
 	}
-	hashValue := sha256.Sum256(pubKeyBytes)
-	for _, value := range knownHashValues {
-		if bytes.Equal(value, hashValue[:]) {
-			return nil
-		}
+	publicKeyHash := sha256.Sum256(publicKeyBytes)
+	if slices.ContainsFunc(publicKeyHashes, func(value []byte) bool { return bytes.Equal(value, publicKeyHash[:]) }) {
+		return nil
 	}
-	return E.New("unrecognized remote public key: ", base64.StdEncoding.EncodeToString(hashValue[:]))
+	return E.New("unrecognized peer certificate: sha256 ", base64.StdEncoding.EncodeToString(certificateHash[:]),
+		", public key sha256 ", base64.StdEncoding.EncodeToString(publicKeyHash[:]))
 }

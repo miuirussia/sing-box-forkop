@@ -2,43 +2,30 @@ package v2raygrpclite
 
 import (
 	"context"
-	"io"
 	"net"
 	"net/http"
-	"net/http/httptrace"
-	"net/url"
-	"os"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/force_close"
 	"github.com/sagernet/sing-box/common/tls"
-	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
-	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing-box/transport/http2client"
+	"github.com/sagernet/sing/common"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"golang.org/x/net/http2"
 )
 
 var _ adapter.V2RayMultiplexClientTransport = (*Client)(nil)
 
-var defaultClientHeader = http.Header{
+var defaultClientHeader = common.Must1(http2client.NewHeader(http.Header{
 	"Content-Type": []string{"application/grpc"},
 	"User-Agent":   []string{"grpc-go/1.48.0"},
 	"TE":           []string{"trailers"},
-}
+}))
 
 type Client struct {
-	ctx        context.Context
-	serverAddr M.Socksaddr
-	transport  *http2.Transport
-	options    option.V2RayGRPCOptions
-	url        *url.URL
-	host       string
-	closeIdle  atomic.Bool
+	*http2client.Client
+	request http2client.Request
 }
 
 func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayGRPCOptions, tlsConfig tls.Config) adapter.V2RayClientTransport {
@@ -48,109 +35,35 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	} else {
 		host = serverAddr.String()
 	}
-	client := &Client{
-		ctx:        ctx,
-		serverAddr: serverAddr,
-		options:    options,
-		transport: &http2.Transport{
-			ReadIdleTimeout:    time.Duration(options.IdleTimeout),
-			PingTimeout:        time.Duration(options.PingTimeout),
-			DisableCompression: true,
-		},
-		url: &url.URL{
-			Scheme: "https",
-			Host:   serverAddr.String(),
-			Path:   grpcPath(options.ServiceName),
-		},
-		host: host,
-	}
-	if tlsConfig == nil {
-		client.transport.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
-			return dialer.DialContext(adapter.ContextForMultiplexSession(ctx), network, M.ParseSocksaddr(addr))
-		}
-	} else {
+	if tlsConfig != nil {
 		if len(tlsConfig.NextProtos()) == 0 {
-			tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
+			tlsConfig.SetNextProtos([]string{"h2"})
 		}
-		tlsDialer := tls.NewDialer(dialer, tlsConfig)
-		client.transport.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
-			return tlsDialer.DialTLSContext(adapter.ContextForMultiplexSession(ctx), M.ParseSocksaddr(addr))
-		}
+		dialer = tls.NewDialer(dialer, tlsConfig)
 	}
-
-	return client
+	return &Client{
+		Client: http2client.NewClient(http2client.Config{
+			SendPingTimeout: time.Duration(options.IdleTimeout),
+			PingTimeout:     time.Duration(options.PingTimeout),
+		}, http2client.NewDialFunc(dialer, serverAddr)),
+		request: http2client.Request{
+			Method:    http.MethodPost,
+			Authority: host,
+			Scheme:    "https",
+			Path:      grpcPath(options.ServiceName),
+			Header:    defaultClientHeader,
+		},
+	}
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
-	pipeInReader, pipeInWriter := io.Pipe()
-	requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	request := &http.Request{
-		Method: http.MethodPost,
-		Body:   pipeInReader,
-		URL:    c.url,
-		Header: defaultClientHeader,
-		Host:   c.host,
+	stream, _, err := c.Open(ctx, c.request)
+	if err != nil {
+		return nil, err
 	}
-	conn := newLateGunConn(pipeInWriter, cancel)
-	keepSession := adapter.KeepSessionFromContext(ctx)
-	conn.onClose = func() {
-		if c.closeIdle.Load() && !keepSession {
-			c.transport.CloseIdleConnections()
-		}
-	}
-	handshakeTimeout := C.TCPTimeout
-	if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
-		handshakeTimeout = time.Until(deadline)
-	}
-	var handshakeTimedOut atomic.Bool
-	handshakeTimer := time.AfterFunc(handshakeTimeout, func() {
-		handshakeTimedOut.Store(true)
-		cancel()
-	})
-	// gRPC servers send the response headers together with the first message, so RoundTrip
-	// returning does not mark the stream as established; the request headers being written does.
-	request = request.WithContext(httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
-		WroteHeaders: func() {
-			handshakeTimer.Stop()
-		},
-	}))
-	go func() {
-		response, err := c.transport.RoundTrip(request)
-		handshakeTimer.Stop()
-		if err != nil {
-			if handshakeTimedOut.Load() {
-				err = os.ErrDeadlineExceeded
-			}
-			pipeInReader.CloseWithError(err)
-			conn.setup(nil, err)
-		} else if response.StatusCode != 200 {
-			response.Body.Close()
-			err = E.New("v2ray-grpc: unexpected status: ", response.Status)
-			pipeInReader.CloseWithError(err)
-			conn.setup(nil, err)
-		} else {
-			conn.setup(response.Body, nil)
-		}
-	}()
-	return conn, nil
+	return newGunConn(stream), nil
 }
 
 func (c *Client) MultiplexEnabled() bool {
 	return true
-}
-
-func (c *Client) SetKeepIdleConnections(keep bool) {
-	c.closeIdle.Store(!keep)
-	if !keep {
-		c.CloseIdleConnections()
-	}
-}
-
-func (c *Client) CloseIdleConnections() {
-	c.transport.CloseIdleConnections()
-}
-
-func (c *Client) Close() error {
-	force_close.ResetTransport(c.transport)
-	return nil
 }

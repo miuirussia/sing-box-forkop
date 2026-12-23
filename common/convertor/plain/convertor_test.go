@@ -38,7 +38,15 @@ func TestToOptionsMixedList(t *testing.T) {
 		t.Fatalf("unexpected domains: %v", rules[0].DefaultOptions.DomainSuffix)
 	}
 	wantPrefixes := []string{"192.0.2.1", "198.51.100.0/24", "2001:db8::1"}
-	if !slices.Equal(rules[1].DefaultOptions.IPCIDR, wantPrefixes) {
+	prefixes := make([]string, len(rules[1].DefaultOptions.IPCIDR))
+	for i, prefix := range rules[1].DefaultOptions.IPCIDR {
+		value, err := prefix.MarshalJSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefixes[i] = strings.Trim(string(value), "\"")
+	}
+	if !slices.Equal(prefixes, wantPrefixes) {
 		t.Fatalf("unexpected prefixes: %v", rules[1].DefaultOptions.IPCIDR)
 	}
 }

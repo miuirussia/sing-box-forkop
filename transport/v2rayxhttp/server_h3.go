@@ -44,7 +44,7 @@ func newH3Server(ctx context.Context, options *option.V2RayXHTTPOptions, server 
 }
 
 func (h *h3Server) serve(s *Server, listener net.PacketConn) error {
-	quicListener, err := qtls.ListenEarly(listener, s.tlsConfig, h.quicConfig)
+	quicListener, err := qtls.ListenEarly(listener, s.tlsConfig, h.quicConfig, qtls.ListenOptions{})
 	if err != nil {
 		return err
 	}

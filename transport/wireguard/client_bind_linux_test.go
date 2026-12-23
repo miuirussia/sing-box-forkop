@@ -15,7 +15,6 @@ import (
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/phobos"
-	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/logger"
 )
 
@@ -40,7 +39,7 @@ func TestNativeWireGuardBindHonorsDialerOptions(t *testing.T) {
 			}
 			peer := server.LocalAddr().(*net.UDPAddr).AddrPort()
 			source := netip.MustParseAddr("127.0.0.2")
-			bindAddress := badoption.Addr(source)
+			bindAddress := option.BindAddress{Addr: source}
 			options := option.DialerOptions{AbstractDialerOptions: option.AbstractDialerOptions{Inet4BindAddress: &bindAddress}}
 			direct, err := dialer.NewDefault(ctx, options)
 			if err != nil {

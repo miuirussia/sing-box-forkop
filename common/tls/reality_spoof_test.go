@@ -22,8 +22,8 @@ func TestRealityClientTakesSpoof(t *testing.T) {
 	require.NoError(t, err)
 	reality, isReality := config.(*RealityClientConfig)
 	require.True(t, isReality)
-	require.Equal(t, "packagist.org", reality.uClient.spoof)
-	require.Equal(t, tlsspoof.MethodWrongMD5Sig, reality.uClient.spoofMethod)
+	require.Equal(t, "packagist.org", reality.uClient.clientHello.spoof)
+	require.Equal(t, tlsspoof.MethodWrongMD5Sig, reality.uClient.clientHello.spoofMethod)
 
 	options.Spoof = options.ServerName
 	_, err = NewClient(context.Background(), logger, "192.0.2.1", options)

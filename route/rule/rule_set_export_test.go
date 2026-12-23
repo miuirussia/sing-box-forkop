@@ -1,6 +1,8 @@
 package rule
 
 import (
+	"github.com/sagernet/sing/common/json/badoption"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -14,16 +16,16 @@ import (
 
 func TestRuleSetIPCIDRExport(t *testing.T) {
 	rules := []option.HeadlessRule{
-		defaultExportRule(option.DefaultHeadlessRule{IPCIDR: []string{"10.0.0.0/8", "2001:db8::/32"}}),
+		defaultExportRule(option.DefaultHeadlessRule{IPCIDR: exportTestPrefixes("10.0.0.0/8", "2001:db8::/32")}),
 		defaultExportRule(option.DefaultHeadlessRule{
-			IPCIDR:    []string{"192.0.2.0/24", "2001:db9::/32"},
+			IPCIDR:    exportTestPrefixes("192.0.2.0/24", "2001:db9::/32"),
 			Port:      []uint16{443},
 			PortRange: []string{"80:81"},
 		}),
 		// Destination matchers in one default rule are alternatives, so the IP branch is safe to export.
 		defaultExportRule(option.DefaultHeadlessRule{
 			DomainSuffix: []string{"example.com"},
-			IPCIDR:       []string{"198.51.100.0/24"},
+			IPCIDR:       exportTestPrefixes("198.51.100.0/24"),
 		}),
 		{
 			Type: C.RuleTypeLogical,
@@ -31,7 +33,7 @@ func TestRuleSetIPCIDRExport(t *testing.T) {
 				Mode: C.LogicalTypeAnd,
 				Rules: []option.HeadlessRule{
 					defaultExportRule(option.DefaultHeadlessRule{DomainSuffix: []string{"required.example"}}),
-					defaultExportRule(option.DefaultHeadlessRule{IPCIDR: []string{"203.0.113.0/24"}}),
+					defaultExportRule(option.DefaultHeadlessRule{IPCIDR: exportTestPrefixes("203.0.113.0/24")}),
 				},
 			},
 		},
@@ -40,14 +42,14 @@ func TestRuleSetIPCIDRExport(t *testing.T) {
 		// to widen the rule, and one that can needs to be told.
 		defaultExportRule(option.DefaultHeadlessRule{
 			Network: []string{"tcp"},
-			IPCIDR:  []string{"172.16.0.0/12"},
+			IPCIDR:  exportTestPrefixes("172.16.0.0/12"),
 		}),
 		defaultExportRule(option.DefaultHeadlessRule{
-			IPCIDR: []string{"172.31.0.0/16"},
+			IPCIDR: exportTestPrefixes("172.31.0.0/16"),
 			Invert: true,
 		}),
 		defaultExportRule(option.DefaultHeadlessRule{
-			IPCIDR:    []string{"192.0.3.0/24"},
+			IPCIDR:    exportTestPrefixes("192.0.3.0/24"),
 			PortRange: []string{"100:50"},
 		}),
 		{
@@ -56,7 +58,7 @@ func TestRuleSetIPCIDRExport(t *testing.T) {
 				Mode: C.LogicalTypeAnd,
 				Rules: []option.HeadlessRule{
 					defaultExportRule(option.DefaultHeadlessRule{
-						IPCIDR:    []string{"192.0.4.0/24"},
+						IPCIDR:    exportTestPrefixes("192.0.4.0/24"),
 						PortRange: []string{"80:100"},
 					}),
 					defaultExportRule(option.DefaultHeadlessRule{PortRange: []string{"90:110"}}),
@@ -67,20 +69,20 @@ func TestRuleSetIPCIDRExport(t *testing.T) {
 		// one transport and only on some of its ports.
 		defaultExportRule(option.DefaultHeadlessRule{
 			Network:   []string{"udp"},
-			IPCIDR:    []string{"104.16.0.0/12"},
+			IPCIDR:    exportTestPrefixes("104.16.0.0/12"),
 			PortRange: []string{"50000:65535"},
 		}),
 		// Both transports is every transport a connection can be, so it
 		// constrains nothing and the addresses stay plain.
 		defaultExportRule(option.DefaultHeadlessRule{
 			Network: []string{"tcp", "udp"},
-			IPCIDR:  []string{"192.168.0.0/16"},
+			IPCIDR:  exportTestPrefixes("192.168.0.0/16"),
 		}),
 		// A transport no connection can carry never matches, so exporting it
 		// would hand the consumer a name it can only guess at.
 		defaultExportRule(option.DefaultHeadlessRule{
 			Network: []string{"icmp"},
-			IPCIDR:  []string{"100.100.0.0/16"},
+			IPCIDR:  exportTestPrefixes("100.100.0.0/16"),
 		}),
 		{
 			Type: C.RuleTypeLogical,
@@ -89,7 +91,7 @@ func TestRuleSetIPCIDRExport(t *testing.T) {
 				Rules: []option.HeadlessRule{
 					defaultExportRule(option.DefaultHeadlessRule{
 						Network: []string{"tcp", "udp"},
-						IPCIDR:  []string{"203.0.114.0/24"},
+						IPCIDR:  exportTestPrefixes("203.0.114.0/24"),
 					}),
 					defaultExportRule(option.DefaultHeadlessRule{Network: []string{"udp"}}),
 				},
@@ -191,8 +193,8 @@ func TestRuleSetIPCIDREmptyExportIsIterable(t *testing.T) {
 
 func TestRuleSetIPCIDRRepeatedSnapshotDoesNotAllocate(t *testing.T) {
 	export := buildRuleSetIPCIDRExport([]option.HeadlessRule{
-		defaultExportRule(option.DefaultHeadlessRule{IPCIDR: []string{"192.0.2.0/24", "2001:db8::/32"}}),
-		defaultExportRule(option.DefaultHeadlessRule{IPCIDR: []string{"198.51.100.0/24"}, Port: []uint16{443}}),
+		defaultExportRule(option.DefaultHeadlessRule{IPCIDR: exportTestPrefixes("192.0.2.0/24", "2001:db8::/32")}),
+		defaultExportRule(option.DefaultHeadlessRule{IPCIDR: exportTestPrefixes("198.51.100.0/24"), Port: []uint16{443}}),
 	})
 	first := export.snapshot()
 	var next adapter.RuleSetIPCIDRExport
@@ -207,16 +209,16 @@ func TestRuleSetIPCIDRExportDigest(t *testing.T) {
 	export := func(options option.DefaultHeadlessRule) adapter.RuleSetIPCIDRExport {
 		return buildRuleSetIPCIDRExport([]option.HeadlessRule{defaultExportRule(options)}).snapshot()
 	}
-	plain := export(option.DefaultHeadlessRule{IPCIDR: []string{"192.0.2.0/24"}})
+	plain := export(option.DefaultHeadlessRule{IPCIDR: exportTestPrefixes("192.0.2.0/24")})
 	require.Len(t, plain.Digest, 64)
-	require.Equal(t, plain.Digest, export(option.DefaultHeadlessRule{IPCIDR: []string{"192.0.2.0/24"}}).Digest)
-	require.Equal(t, plain.Digest, export(option.DefaultHeadlessRule{IPCIDR: []string{"192.0.2.0/25", "192.0.2.128/25"}}).Digest,
+	require.Equal(t, plain.Digest, export(option.DefaultHeadlessRule{IPCIDR: exportTestPrefixes("192.0.2.0/24")}).Digest)
+	require.Equal(t, plain.Digest, export(option.DefaultHeadlessRule{IPCIDR: exportTestPrefixes("192.0.2.0/25", "192.0.2.128/25")}).Digest,
 		"rules that export the same prefixes are the same content")
 
 	for _, changed := range []adapter.RuleSetIPCIDRExport{
-		export(option.DefaultHeadlessRule{IPCIDR: []string{"198.51.100.0/24"}}),
-		export(option.DefaultHeadlessRule{IPCIDR: []string{"192.0.2.0/24"}, Network: []string{"udp"}}),
-		export(option.DefaultHeadlessRule{IPCIDR: []string{"192.0.2.0/24"}, Port: []uint16{443}}),
+		export(option.DefaultHeadlessRule{IPCIDR: exportTestPrefixes("198.51.100.0/24")}),
+		export(option.DefaultHeadlessRule{IPCIDR: exportTestPrefixes("192.0.2.0/24"), Network: []string{"udp"}}),
+		export(option.DefaultHeadlessRule{IPCIDR: exportTestPrefixes("192.0.2.0/24"), Port: []uint16{443}}),
 		emptyRuleSetIPCIDRExport.snapshot(),
 	} {
 		require.Len(t, changed.Digest, 64)
@@ -226,4 +228,17 @@ func TestRuleSetIPCIDRExportDigest(t *testing.T) {
 
 func defaultExportRule(options option.DefaultHeadlessRule) option.HeadlessRule {
 	return option.HeadlessRule{Type: C.RuleTypeDefault, DefaultOptions: options}
+}
+
+func exportTestPrefixes(values ...string) []*badoption.Prefixable {
+	prefixes := make([]*badoption.Prefixable, len(values))
+	for i, value := range values {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil {
+			address := netip.MustParseAddr(value)
+			prefix = netip.PrefixFrom(address, address.BitLen())
+		}
+		prefixes[i] = new(badoption.Prefixable(prefix))
+	}
+	return prefixes
 }

@@ -5,22 +5,10 @@ package wireguard
 import (
 	"context"
 	"errors"
-	"net"
-	"net/netip"
-	"os"
-	"strings"
-	"sync"
-	"testing"
-	"time"
-
-	"github.com/sagernet/gvisor/pkg/tcpip"
-	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
-	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv4"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -28,6 +16,13 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+	"net"
+	"net/netip"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
 )
 
 type stalledPeerDialer struct{ entered, release chan struct{} }
@@ -126,7 +121,7 @@ func TestPeerEndpointMovesBetweenNodes(t *testing.T) {
 					PrivateKey: serverPrivate, ListenPort: port, Address: []netip.Prefix{netip.MustParsePrefix("10.77.0.1/32")},
 					Peers: []PeerOptions{{PublicKey: clientPublic, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.77.0.2/32")}}}}, false)
 				stack := endpoint.tunDevice.(*stackDevice).stack
-				socket, err := gonet.DialUDP(stack, &tcpip.FullAddress{NIC: tun.DefaultNIC, Addr: tun.AddressFromAddr(netip.MustParseAddr("10.77.0.1")), Port: 12345}, nil, ipv4.ProtocolNumber)
+				socket, err := stack.ListenUDP(netip.MustParseAddrPort("10.77.0.1:12345"))
 				if err != nil {
 					t.Fatal(err)
 				}

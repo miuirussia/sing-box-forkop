@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sagernet/sing-box/common/ipset"
 	"github.com/sagernet/sing-box/common/srs"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -115,10 +116,11 @@ func export(path string, catalog *Catalog, tag string, output io.Writer, sorted 
 		return fmt.Errorf("%s tag %q is empty", catalog.Kind, tag)
 	}
 	if catalog.Kind == "geoip" {
-		rule.IPSet, err = networks.IPSet()
+		networkSet, err := networks.IPSet()
 		if err != nil {
 			return err
 		}
+		rule.IPSet = ipset.FromIPSet(networkSet)
 	} else {
 		rule.Domain = unique(rule.Domain)
 		rule.DomainSuffix = unique(rule.DomainSuffix)

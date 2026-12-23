@@ -10,10 +10,10 @@ package device
 import "github.com/sagernet/wireguard-go/conn"
 
 const (
-	QueueStagedSize            = conn.IdealBatchSize
-	QueueOutboundSize          = 1024
-	QueueInboundSize           = 1024
-	QueueHandshakeSize         = 1024
-	MaxSegmentSize             = (1 << 16) - 1 // largest possible UDP datagram
-	PreallocatedBuffersPerPool = 256           // StdNetBind's two receive loops hold two batches, two more may be in flight
+	DefaultQueueStagedSize        = conn.IdealBatchSize
+	DefaultQueueOutboundSize      = 1024
+	DefaultQueueInboundSize       = 1024
+	DefaultQueueHandshakeSize     = 1024
+	MaxSegmentSize                = (1 << 16) - 1 // largest possible UDP datagram
+	DefaultQueueStagedGlobalLimit = 0
 )

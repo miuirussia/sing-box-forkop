@@ -60,7 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$INPUT_RELEASE" = true ]; then
-            if [ "$REF_TYPE" != tag ] || ! [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$ ]]; then
+            if [ "$REF_TYPE" != tag ] || ! [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?-r[0-9]+$ ]]; then
               echo "::error::A release is built from its vX.Y.Z-rN tag: choose the tag in Use workflow from"
               exit 1
             fi
@@ -188,6 +188,10 @@ jobs:
               exit 1
             fi
           else
-            gh release create "$TAG" --draft --verify-tag --generate-notes
+            release_flags=(--draft --verify-tag --generate-notes)
+            if [[ "$TAG" =~ -(alpha|beta|rc)\.[0-9]+-r[0-9]+$ ]]; then
+              release_flags+=(--prerelease)
+            fi
+            gh release create "$TAG" "${release_flags[@]}"
           fi
           gh release upload "$TAG" --clobber -- *.ipk *.apk release.json SHA256SUMS

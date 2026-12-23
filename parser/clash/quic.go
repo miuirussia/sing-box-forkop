@@ -54,7 +54,7 @@ func (h *hysteriaOptions) Build() (any, error) {
 	return &option.HysteriaOutboundOptions{
 		DialerOptions:               dialer,
 		ServerOptions:               h.serverOptions.build(),
-		ServerPorts:                 subscription.PortRanges(string(h.Ports)),
+		ServerPorts:                 option.LegacyListable[string](subscription.PortRanges(string(h.Ports))),
 		HopInterval:                 badoption.Duration(time.Duration(h.HopInterval) * time.Second),
 		Up:                          subscription.ParseBandwidth(string(h.Up)),
 		UpMbps:                      int(h.UpSpeed),
@@ -95,7 +95,7 @@ func (h *hysteria2Options) Build() (any, error) {
 	options := &option.Hysteria2OutboundOptions{
 		DialerOptions:               h.dialerOptions.build(),
 		ServerOptions:               h.serverOptions.build(),
-		ServerPorts:                 subscription.PortRanges(string(h.Ports)),
+		ServerPorts:                 option.LegacyListable[string](subscription.PortRanges(string(h.Ports))),
 		UpMbps:                      subscription.BandwidthMbps(string(h.Up)),
 		DownMbps:                    subscription.BandwidthMbps(string(h.Down)),
 		Password:                    string(h.Password),

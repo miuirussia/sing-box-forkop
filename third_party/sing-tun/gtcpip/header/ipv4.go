@@ -149,6 +149,8 @@ const (
 	// IPv4ProtocolNumber is IPv4's network protocol number.
 	IPv4ProtocolNumber tcpip.NetworkProtocolNumber = 0x0800
 
+	IPv4EncapsulationProtocolNumber = 4
+
 	// IPv4Version is the version of the IPv4 protocol.
 	IPv4Version = 4
 
@@ -263,6 +265,31 @@ func IPVersion(b []byte) int {
 	return int(b[versIHL] >> ipVersionShift)
 }
 
+func IPPacketLength(packet []byte) int {
+	switch IPVersion(packet) {
+	case IPv4Version:
+		if ip := IPv4(packet); ip.IsValid(len(packet)) {
+			return int(ip.TotalLength())
+		}
+	case IPv6Version:
+		if ip := IPv6(packet); ip.IsValid(len(packet)) {
+			return IPv6MinimumSize + int(ip.PayloadLength())
+		}
+	}
+	return 0
+}
+
+func IPEncapsulationProtocol(packet []byte) uint8 {
+	switch IPVersion(packet) {
+	case IPv4Version:
+		return IPv4EncapsulationProtocolNumber
+	case IPv6Version:
+		return IPv6EncapsulationProtocolNumber
+	default:
+		return 0
+	}
+}
+
 // RFC 791 page 11 shows the header length (IHL) is in the lower 4 bits
 // of the first byte, and is counted in multiples of 4 bytes.
 //
@@ -321,6 +348,10 @@ func (b IPv4) FlagsDarwinRaw() uint8 {
 // More returns whether the more fragments flag is set.
 func (b IPv4) More() bool {
 	return b.Flags()&IPv4FlagMoreFragments != 0
+}
+
+func (b IPv4) IsFragment() bool {
+	return b.More() || b.FragmentOffset() != 0
 }
 
 // TTL returns the "TTL" field of the IPv4 header.
@@ -478,10 +509,16 @@ func (b IPv4) SetDestinationAddress(addr tcpip.Address) {
 
 // CalculateChecksum calculates the checksum of the IPv4 header.
 func (b IPv4) CalculateChecksum() uint16 {
-	// return checksum.Checksum(b[:b.HeaderLength()], 0)
-	xsum0 := checksum.Checksum(b[:xsum], 0)
-	xsum0 = checksum.Checksum(b[xsum+2:b.HeaderLength()], xsum0)
-	return xsum0
+	_ = b[IPv4MinimumSize-1]
+	sum := uint64(binary.BigEndian.Uint32(b)) +
+		uint64(binary.BigEndian.Uint32(b[id:])) +
+		uint64(binary.BigEndian.Uint16(b[ttl:])) +
+		uint64(binary.BigEndian.Uint32(b[srcAddr:])) +
+		uint64(binary.BigEndian.Uint32(b[dstAddr:]))
+	for offset := IPv4MinimumSize; offset < int(b.HeaderLength()); offset += 4 {
+		sum += uint64(binary.BigEndian.Uint32(b[offset:]))
+	}
+	return checksum.Fold(sum)
 }
 
 // Encode encodes all the fields of the IPv4 header.
@@ -573,8 +610,7 @@ func (b IPv4) IsChecksumValid() bool {
 	//        same set of octets, including the checksum field.  If the result
 	//        is all 1 bits (-0 in 1's complement arithmetic), the check
 	//        succeeds.
-	//return b.CalculateChecksum() == 0xffff
-	return checksum.Checksum(b[:b.HeaderLength()], 0) == 0xffff
+	return checksum.Combine(b.CalculateChecksum(), b.Checksum()) == 0xffff
 }
 
 // IsV4MulticastAddress determines if the provided address is an IPv4 multicast

@@ -142,7 +142,7 @@ type RawDefaultRule struct {
 	IPVersion                int                                                                         `json:"ip_version,omitempty" enum:"4,6"`
 	Network                  badoption.Listable[string]                                                  `json:"network,omitempty" enum:"tcp,udp,icmp"`
 	AuthUser                 badoption.Listable[string]                                                  `json:"auth_user,omitempty"`
-	Protocol                 badoption.Listable[string]                                                  `json:"protocol,omitempty" enum:"tls,http,quic,dns,stun,bittorrent,dtls,ssh,rdp,ntp"`
+	Protocol                 badoption.Listable[string]                                                  `json:"protocol,omitempty" enum:"tls,http,quic,dns,stun,wireguard,tailscale-disco,bittorrent,dtls,ssh,rdp,ntp"`
 	Client                   badoption.Listable[string]                                                  `json:"client,omitempty"`
 	Domain                   badoption.Listable[string]                                                  `json:"domain,omitempty"`
 	DomainSuffix             badoption.Listable[string]                                                  `json:"domain_suffix,omitempty"`
@@ -151,9 +151,9 @@ type RawDefaultRule struct {
 	Geosite                  badoption.Listable[string]                                                  `json:"geosite,omitempty" schema:"omit"`
 	SourceGeoIP              badoption.Listable[string]                                                  `json:"source_geoip,omitempty" schema:"omit"`
 	GeoIP                    badoption.Listable[string]                                                  `json:"geoip,omitempty" schema:"omit"`
-	SourceIPCIDR             badoption.Listable[string]                                                  `json:"source_ip_cidr,omitempty"`
+	SourceIPCIDR             badoption.Listable[*badoption.Prefixable]                                   `json:"source_ip_cidr,omitempty"`
 	SourceIPIsPrivate        bool                                                                        `json:"source_ip_is_private,omitempty"`
-	IPCIDR                   badoption.Listable[string]                                                  `json:"ip_cidr,omitempty"`
+	IPCIDR                   badoption.Listable[*badoption.Prefixable]                                   `json:"ip_cidr,omitempty"`
 	IPIsPrivate              bool                                                                        `json:"ip_is_private,omitempty"`
 	SourcePort               badoption.Listable[uint16]                                                  `json:"source_port,omitempty"`
 	SourcePortRange          badoption.Listable[string]                                                  `json:"source_port_range,omitempty"`
@@ -175,9 +175,12 @@ type RawDefaultRule struct {
 	InterfaceAddress         *badjson.TypedMap[string, badoption.Listable[*badoption.Prefixable]]        `json:"interface_address,omitempty"`
 	NetworkInterfaceAddress  *badjson.TypedMap[InterfaceType, badoption.Listable[*badoption.Prefixable]] `json:"network_interface_address,omitempty"`
 	DefaultInterfaceAddress  badoption.Listable[*badoption.Prefixable]                                   `json:"default_interface_address,omitempty"`
+	GatewayMACAddress        badoption.Listable[string]                                                  `json:"gateway_mac_address,omitempty"`
 	SourceMACAddress         badoption.Listable[string]                                                  `json:"source_mac_address,omitempty"`
 	SourceHostname           badoption.Listable[string]                                                  `json:"source_hostname,omitempty"`
 	PreferredBy              badoption.Listable[string]                                                  `json:"preferred_by,omitempty"`
+	DNSServerAddress         *badjson.TypedMap[string, badoption.Listable[*badoption.Prefixable]]        `json:"dns_server_address,omitempty"`
+	DNSSearchDomain          *badjson.TypedMap[string, badoption.Listable[string]]                       `json:"dns_search_domain,omitempty"`
 	RuleSet                  badoption.Listable[string]                                                  `json:"rule_set,omitempty" reference:"rule_set"`
 	RuleSetIPCIDRMatchSource bool                                                                        `json:"rule_set_ip_cidr_match_source,omitempty"`
 	Invert                   bool                                                                        `json:"invert,omitempty"`
@@ -195,12 +198,12 @@ func (r DefaultRule) MarshalJSON() ([]byte, error) {
 	return badjson.MarshallObjects(r.RawDefaultRule, r.RuleAction)
 }
 
-func (r *DefaultRule) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, &r.RawDefaultRule)
+func (r *DefaultRule) UnmarshalJSONContext(ctx context.Context, data []byte) error {
+	err := json.UnmarshalContext(ctx, data, &r.RawDefaultRule)
 	if err != nil {
 		return err
 	}
-	return badjson.UnmarshallExcluded(data, &r.RawDefaultRule, &r.RuleAction)
+	return badjson.UnmarshallExcludedContext(ctx, data, &r.RawDefaultRule, &r.RuleAction)
 }
 
 func (r DefaultRule) IsValid() bool {
@@ -224,12 +227,12 @@ func (r LogicalRule) MarshalJSON() ([]byte, error) {
 	return badjson.MarshallObjects(r.RawLogicalRule, r.RuleAction)
 }
 
-func (r *LogicalRule) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, &r.RawLogicalRule)
+func (r *LogicalRule) UnmarshalJSONContext(ctx context.Context, data []byte) error {
+	err := json.UnmarshalContext(ctx, data, &r.RawLogicalRule)
 	if err != nil {
 		return err
 	}
-	return badjson.UnmarshallExcluded(data, &r.RawLogicalRule, &r.RuleAction)
+	return badjson.UnmarshallExcludedContext(ctx, data, &r.RawLogicalRule, &r.RuleAction)
 }
 
 func rulePayloadWithoutType(ctx context.Context, data []byte) ([]byte, error) {

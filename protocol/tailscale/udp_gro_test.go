@@ -1,4 +1,4 @@
-//go:build with_gvisor && linux
+//go:build with_tailscale && linux
 
 package tailscale
 
@@ -10,9 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/sagernet/tailscale/net/batching"
-	wgconn "github.com/sagernet/wireguard-go/conn"
 
-	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,7 +22,7 @@ func TestReceiveBatchTakesTwoCoalescedReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer receiver.Close()
-	conn, isBatching := batching.TryUpgradeToConn(receiver, "udp4", wgconn.IdealBatchSize, "", nil).(batching.Conn)
+	conn, isBatching := batching.TryUpgradeToConn(receiver, "udp4", "", nil).(batching.Conn)
 	if !isBatching {
 		t.Skip("the kernel reads no message batches")
 	}
@@ -47,26 +45,19 @@ func TestReceiveBatchTakesTwoCoalescedReads(t *testing.T) {
 		}
 	}
 
-	messages := make([]ipv6.Message, wgconn.IdealBatchSize)
-	for i := range messages {
-		messages[i].Buffers = [][]byte{make([]byte, 1<<16)}
-		messages[i].OOB = make([]byte, batching.MinControlMessageSize())
-	}
+	slab := make([]byte, 2*batching.ReadSlabMultiple)
+	packets := make([]batching.ReceivedPacket, max(2*datagrams, batching.MinimumReadBatchSize))
 	receiver.SetReadDeadline(time.Now().Add(5 * time.Second))
 	for received := 0; received < 2*datagrams; {
-		for i := range messages {
-			messages[i].N, messages[i].NN = 0, 0
-			messages[i].OOB = messages[i].OOB[:cap(messages[i].OOB)]
-		}
-		n, err := conn.ReadBatch(messages, 0)
+		n, err := conn.ReadBatch(slab, packets)
 		if err != nil {
 			t.Fatalf("after %d datagrams: %v", received, err)
 		}
-		for _, message := range messages[:n] {
-			if message.N != 0 && message.N != datagram {
-				t.Fatalf("a datagram of %d bytes, want %d", message.N, datagram)
+		for _, packet := range packets[:n] {
+			if packet.Size != 0 && packet.Size != datagram {
+				t.Fatalf("a datagram of %d bytes, want %d", packet.Size, datagram)
 			}
-			if message.N != 0 {
+			if packet.Size != 0 {
 				received++
 			}
 		}

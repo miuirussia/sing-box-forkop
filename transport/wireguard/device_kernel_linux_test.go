@@ -8,26 +8,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/netip"
-	"os"
-	"slices"
-	"strings"
-	"testing"
-	"time"
-
-	"github.com/sagernet/gvisor/pkg/tcpip"
-	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
-	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv4"
-	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv6"
 	"github.com/sagernet/netlink"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/transport/phobos"
-	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/logger"
@@ -36,6 +22,14 @@ import (
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
 	"github.com/vishvananda/netns"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -464,12 +458,8 @@ func testKernelEcho(t *testing.T, client *Endpoint, server *stackDevice, address
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	const port = 12345
-	fullAddress := tcpip.FullAddress{NIC: tun.DefaultNIC, Addr: tun.AddressFromAddr(address), Port: port}
-	protocol := ipv6.ProtocolNumber
-	if address.Is4() {
-		protocol = ipv4.ProtocolNumber
-	}
-	listener, err := gonet.ListenTCP(server.stack, fullAddress, protocol)
+	fullAddress := netip.AddrPortFrom(address, port)
+	listener, err := server.stack.ListenTCP(fullAddress)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -496,7 +486,7 @@ func testKernelEcho(t *testing.T, client *Endpoint, server *stackDevice, address
 		t.Fatalf("read TCP reply %q from %s: %v", reply, address, err)
 	}
 
-	udpServer, err := gonet.DialUDP(server.stack, &fullAddress, nil, protocol)
+	udpServer, err := server.stack.ListenUDP(fullAddress)
 	if err != nil {
 		t.Fatal(err)
 	}

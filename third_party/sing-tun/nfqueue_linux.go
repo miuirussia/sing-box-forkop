@@ -5,77 +5,160 @@ package tun
 import (
 	"context"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 
 	"github.com/florianl/go-nfqueue/v2"
 	"github.com/mdlayher/netlink"
+	"go4.org/netipx"
 	"golang.org/x/sys/unix"
 )
 
-type nfqueueHandler struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	handler    Handler
-	logger     logger.Logger
-	nfq        *nfqueue.Nfqueue
-	queue      uint16
-	inputMark  uint32
-	outputMark uint32
-	resetMark  uint32
-	markMask   func(mark uint32) uint32
-	closed     atomic.Bool
+type nfqueueAddressFilter struct {
+	hasInclude4 bool
+	include4    *netipx.IPSet
+	hasInclude6 bool
+	include6    *netipx.IPSet
+	exclude4    *netipx.IPSet
+	exclude6    *netipx.IPSet
 }
 
-type nfqueueOptions struct {
-	Context    context.Context
-	Handler    Handler
-	Logger     logger.Logger
-	Queue      uint16
-	InputMark  uint32
-	OutputMark uint32
-	ResetMark  uint32
-	MarkMask   func(mark uint32) uint32
-}
-
-func newNFQueueHandler(options nfqueueOptions) (*nfqueueHandler, error) {
-	ctx, cancel := context.WithCancel(options.Context)
-	return &nfqueueHandler{
-		ctx:        ctx,
-		cancel:     cancel,
-		handler:    options.Handler,
-		logger:     options.Logger,
-		queue:      options.Queue,
-		inputMark:  options.InputMark,
-		outputMark: options.OutputMark,
-		resetMark:  options.ResetMark,
-		markMask:   options.MarkMask,
+func buildNFQueueAddressFilter(addresses routeAddresses) (*nfqueueAddressFilter, error) {
+	buildSet := func(prefixes []netip.Prefix) (*netipx.IPSet, error) {
+		if len(prefixes) == 0 {
+			return nil, nil
+		}
+		var builder netipx.IPSetBuilder
+		for _, prefix := range prefixes {
+			builder.AddPrefix(prefix)
+		}
+		return builder.IPSet()
+	}
+	include4, err := buildSet(addresses.include4)
+	if err != nil {
+		return nil, err
+	}
+	include6, err := buildSet(addresses.include6)
+	if err != nil {
+		return nil, err
+	}
+	exclude4, err := buildSet(addresses.exclude4)
+	if err != nil {
+		return nil, err
+	}
+	exclude6, err := buildSet(addresses.exclude6)
+	if err != nil {
+		return nil, err
+	}
+	return &nfqueueAddressFilter{
+		hasInclude4: len(addresses.include4) > 0,
+		include4:    include4,
+		hasInclude6: len(addresses.include6) > 0,
+		include6:    include6,
+		exclude4:    exclude4,
+		exclude6:    exclude6,
 	}, nil
 }
 
-func (h *nfqueueHandler) setVerdict(packetID uint32, packetMark uint32, verdict int, mark uint32) {
+func (f *nfqueueAddressFilter) allow(destination netip.Addr) bool {
+	destination = destination.Unmap()
+	if destination.Is4() {
+		if f.hasInclude4 && (f.include4 == nil || !f.include4.Contains(destination)) {
+			return false
+		}
+		if f.exclude4 != nil && f.exclude4.Contains(destination) {
+			return false
+		}
+		return true
+	}
+	if f.hasInclude6 && (f.include6 == nil || !f.include6.Contains(destination)) {
+		return false
+	}
+	if f.exclude6 != nil && f.exclude6.Contains(destination) {
+		return false
+	}
+	return true
+}
+
+type nfqueueHandler struct {
+	ctx             context.Context
+	cancel          context.CancelFunc
+	handler         AutoRedirectHandler
+	tunOptions      *Options
+	interfaceFinder control.InterfaceFinder
+	dnsServer4      netip.Addr
+	dnsServer6      netip.Addr
+	addressFilter   atomic.Pointer[nfqueueAddressFilter]
+	logger          logger.Logger
+	nfq             *nfqueue.Nfqueue
+	queue           uint16
+	inputMark       uint32
+	outputMark      uint32
+	resetMark       uint32
+	tproxyMark      uint32
+	markMask        func(mark uint32) uint32
+	repeatOnAccept  bool
+	closed          atomic.Bool
+	judgingAccess   sync.Mutex
+	judging         map[flowKey]*nfqueueJudgement
+}
+
+type nfqueueJudgement struct {
+	packet           preMatchPacket
+	judgeDestination netip.AddrPort
+	queued           []queuedPacket
+}
+
+type queuedPacket struct {
+	id   uint32
+	mark uint32
+}
+
+func (h *nfqueueHandler) acceptVerdict(packet preMatchPacket) (verdict int, mark uint32) {
+	if !h.repeatOnAccept {
+		return nfqueue.NfAccept, 0
+	}
+	if packet.protocol != uint8(unix.IPPROTO_TCP) {
+		return nfqueue.NfRepeat, h.inputMark
+	}
+	if packet.destination.Addr().Is6() {
+		if h.tproxyMark != 0 {
+			return nfqueue.NfRepeat, h.tproxyMark
+		}
+		return nfqueue.NfRepeat, h.inputMark
+	}
+	return nfqueue.NfAccept, 0
+}
+
+func (h *nfqueueHandler) setVerdict(queued queuedPacket, verdict int, mark uint32) {
 	var err error
 	if mark != 0 {
-		err = h.nfq.SetVerdictWithOption(packetID, verdict, nfqueue.WithMark(packetMark&^h.markMask(mark)|mark))
+		err = h.nfq.SetVerdictWithOption(queued.id, verdict, nfqueue.WithMark(queued.mark&^h.markMask(mark)|mark))
 	} else {
-		err = h.nfq.SetVerdict(packetID, verdict)
+		err = h.nfq.SetVerdict(queued.id, verdict)
 	}
 	if err != nil && !h.closed.Load() && h.ctx.Err() == nil {
 		h.logger.Trace(E.Cause(err, "set verdict"))
 	}
 }
 
+// Without a bypass flag every packet a remaining NFQUEUE rule sends to an unbound queue is
+// dropped, so the queue is unbound in Close rather than with the caller's context.
 func (h *nfqueueHandler) Start() error {
+	h.ctx, h.cancel = context.WithCancel(context.Background())
+	h.judging = make(map[flowKey]*nfqueueJudgement)
 	config := nfqueue.Config{
 		NfQueue:      h.queue,
 		MaxPacketLen: 0xFFFF,
 		MaxQueueLen:  4096,
 		Copymode:     nfqueue.NfQnlCopyPacket,
 		AfFamily:     unix.AF_UNSPEC,
-		Flags:        nfqueue.NfQaCfgFlagFailOpen | nfqueue.NfQaCfgFlagGSO,
+		Flags:        nfqueue.NfQaCfgFlagGSO,
 	}
 
 	nfq, err := nfqueue.Open(&config)
@@ -88,6 +171,7 @@ func (h *nfqueueHandler) Start() error {
 		return E.Cause(err, "set nfqueue option")
 	}
 
+	h.nfq = nfq
 	err = nfq.RegisterWithErrorFunc(h.ctx, h.handlePacket, func(e error) int {
 		if h.ctx.Err() != nil {
 			return 1
@@ -97,10 +181,9 @@ func (h *nfqueueHandler) Start() error {
 	})
 	if err != nil {
 		nfq.Close()
+		h.nfq = nil
 		return E.Cause(err, "register nfqueue")
 	}
-
-	h.nfq = nfq
 	return nil
 }
 
@@ -258,51 +341,100 @@ func (h *nfqueueHandler) handlePacket(attr nfqueue.Attribute) int {
 		return 0
 	}
 
-	packetID := *attr.PacketID
-	payload := *attr.Payload
-	var packetMark uint32
+	queued := queuedPacket{id: *attr.PacketID}
 	if attr.Mark != nil {
-		packetMark = *attr.Mark
+		queued.mark = *attr.Mark
 	}
 
-	packet, loaded := parsePreMatchPacket(payload)
+	packet, loaded := parsePreMatchPacket(*attr.Payload)
 	if !loaded {
-		h.setVerdict(packetID, packetMark, nfqueue.NfAccept, 0)
+		h.setVerdict(queued, nfqueue.NfAccept, 0)
 		return 0
 	}
+	judgeDestination, hijacked := h.dnsHijackDestination(packet)
+	if !hijacked {
+		if filter := h.addressFilter.Load(); filter != nil && !filter.allow(packet.destination.Addr()) {
+			h.setVerdict(queued, nfqueue.NfRepeat, h.outputMark)
+			return 0
+		}
+	}
 
+	key := flowKey{protocol: packet.protocol, source: packet.source, destination: packet.destination}
+	h.judgingAccess.Lock()
+	judgement, judging := h.judging[key]
+	if judging {
+		judgement.queued = append(judgement.queued, queued)
+		h.judgingAccess.Unlock()
+		return 0
+	}
+	judgement = &nfqueueJudgement{packet: packet, judgeDestination: judgeDestination, queued: []queuedPacket{queued}}
+	h.judging[key] = judgement
+	h.judgingAccess.Unlock()
+	go h.judge(key, judgement)
+	return 0
+}
+
+func (h *nfqueueHandler) dnsHijackDestination(packet preMatchPacket) (netip.AddrPort, bool) {
+	if packet.protocol != uint8(header.TCPProtocolNumber) && packet.protocol != uint8(header.UDPProtocolNumber) || packet.destination.Port() != 53 {
+		return packet.destination, false
+	}
+	sourceAddr := packet.source.Addr().Unmap()
+	dnsServer := h.dnsServer6
+	if sourceAddr.Is4() {
+		dnsServer = h.dnsServer4
+	}
+	if !dnsServer.IsValid() || !isIPTablesDNSHijackSource(sourceAddr, h.tunOptions, h.interfaceFinder) {
+		return packet.destination, false
+	}
+	return netip.AddrPortFrom(dnsServer, 53), true
+}
+
+func (h *nfqueueHandler) judge(key flowKey, judgement *nfqueueJudgement) {
+	packet := judgement.packet
 	verdict := h.handler.JudgeFlow(
 		packet.protocol,
 		packet.source,
-		packet.destination,
+		judgement.judgeDestination,
 		packet.firstPacket,
 	)
-
-	// nf_reinject: NF_REPEAT re-runs the queueing chain from its first rule,
-	// while NF_ACCEPT continues at the next hook, skipping the remaining
-	// rules of the chain.
-	switch verdict.Action {
-	case ActionBypass:
-		h.setVerdict(packetID, packetMark, nfqueue.NfRepeat, h.outputMark)
-	case ActionReject:
-		if packet.protocol == uint8(unix.IPPROTO_TCP) {
-			h.setVerdict(packetID, packetMark, nfqueue.NfRepeat, h.resetMark)
-		} else {
-			h.setVerdict(packetID, packetMark, nfqueue.NfRepeat, h.inputMark)
+	for {
+		h.judgingAccess.Lock()
+		queuedPackets := judgement.queued
+		judgement.queued = nil
+		if len(queuedPackets) == 0 {
+			delete(h.judging, key)
+			h.judgingAccess.Unlock()
+			return
 		}
-	case ActionDrop:
-		h.setVerdict(packetID, packetMark, nfqueue.NfDrop, 0)
-	case ActionFlow, ActionHijackDNS:
-		h.setVerdict(packetID, packetMark, nfqueue.NfRepeat, h.inputMark)
-	default:
-		if packet.protocol == uint8(unix.IPPROTO_TCP) {
-			h.setVerdict(packetID, packetMark, nfqueue.NfAccept, 0)
-		} else {
-			h.setVerdict(packetID, packetMark, nfqueue.NfRepeat, h.inputMark)
+		h.judgingAccess.Unlock()
+		for _, queued := range queuedPackets {
+			h.applyVerdict(queued, packet, verdict)
 		}
 	}
+}
 
-	return 0
+func (h *nfqueueHandler) applyVerdict(queued queuedPacket, packet preMatchPacket, verdict FlowVerdict) {
+	switch verdict.Action {
+	case ActionBypass:
+		h.setVerdict(queued, nfqueue.NfRepeat, h.outputMark)
+	case ActionReject:
+		if packet.protocol == uint8(unix.IPPROTO_TCP) {
+			h.setVerdict(queued, nfqueue.NfRepeat, h.resetMark)
+		} else {
+			h.setVerdict(queued, nfqueue.NfRepeat, h.inputMark)
+		}
+	case ActionDrop:
+		h.setVerdict(queued, nfqueue.NfDrop, 0)
+	case ActionFlow, ActionHijackDNS:
+		h.setVerdict(queued, nfqueue.NfRepeat, h.inputMark)
+	default:
+		if packet.protocol == uint8(unix.IPPROTO_TCP) {
+			acceptVerdict, acceptMark := h.acceptVerdict(packet)
+			h.setVerdict(queued, acceptVerdict, acceptMark)
+		} else {
+			h.setVerdict(queued, nfqueue.NfRepeat, h.inputMark)
+		}
+	}
 }
 
 func (h *nfqueueHandler) Close() error {

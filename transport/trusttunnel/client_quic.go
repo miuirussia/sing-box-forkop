@@ -86,7 +86,7 @@ func (c *Client) connectQUIC(ctx context.Context) (sessionConn, error) {
 	quicConn, err := qtls.Dial(ctx, udpConn, c.tlsConfig, &quic.Config{
 		MaxIncomingStreams: -1,
 		MaxIdleTimeout:     maxClientIdleTimeout,
-	})
+	}, nil)
 	if err != nil {
 		udpConn.Close()
 		return nil, E.Cause(err, "QUIC handshake")

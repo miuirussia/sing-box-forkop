@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
@@ -11,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/observable"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 )
 
 var _ adapter.LifecycleService = (*ReferenceManager)(nil)
@@ -24,6 +26,8 @@ type ReferenceManager struct {
 	staticTransports       []string
 	domainResolvers        map[string]string
 	subscriber             *observable.Subscriber[struct{}]
+	pauseManager           pause.Manager
+	devicePaused           atomic.Bool
 	keepIdle               map[any]bool
 	unreferencedTransports map[string]bool
 }
@@ -50,6 +54,12 @@ func NewReferenceManager(ctx context.Context, logger log.ContextLogger, options 
 			domainResolvers[endpointOptions.Tag] = domainResolverServer(dialerOptionsWrapper.TakeDialerOptions())
 		}
 	}
+	for _, inboundOptions := range options.Inbounds {
+		hysteria2Options, isHysteria2 := inboundOptions.Options.(*option.Hysteria2InboundOptions)
+		if isHysteria2 && hysteria2Options.Realm != nil && hysteria2Options.Realm.STUNDomainResolver != nil {
+			staticTransports = append(staticTransports, hysteria2Options.Realm.STUNDomainResolver.Server)
+		}
+	}
 	var (
 		rules    []option.Rule
 		dnsRules []option.DNSRule
@@ -68,6 +78,7 @@ func NewReferenceManager(ctx context.Context, logger log.ContextLogger, options 
 		staticOutbounds:  staticOutbounds,
 		staticTransports: staticTransports,
 		domainResolvers:  domainResolvers,
+		pauseManager:     service.FromContext[pause.Manager](ctx),
 	}
 }
 
@@ -96,12 +107,30 @@ func (m *ReferenceManager) Start(stage adapter.StartStage, scope *adapter.Scope)
 	if clashMode != nil {
 		clashMode.AddUpdateHook(m.subscriber)
 	}
-	// update reaches sing-mux's CloseIdleConnections, whose lock a URL test dial holds for the
-	// whole dial: the start does not wait for it, and update keeps a single goroutine
+	if m.pauseManager != nil {
+		m.devicePaused.Store(m.pauseManager.IsDevicePaused())
+	}
 	go func() {
 		m.update()
 		m.loop()
 	}()
+	if m.pauseManager != nil {
+		pauseCallback := m.pauseManager.RegisterCallback(func(event int) {
+			switch event {
+			case pause.EventDevicePaused:
+				m.devicePaused.Store(true)
+			case pause.EventDeviceWake:
+				m.devicePaused.Store(false)
+			default:
+				return
+			}
+			m.subscriber.Emit(struct{}{})
+		})
+		scope.Add(func() error {
+			m.pauseManager.UnregisterCallback(pauseCallback)
+			return nil
+		})
+	}
 	return nil
 }
 
@@ -148,7 +177,13 @@ func (m *ReferenceManager) update() {
 			outboundQueue = append(outboundQueue, defaultOutbound.Tag())
 		}
 	}
+	var onDemandEndpoints []adapter.OnDemandEndpoint
 	for _, endpoint := range endpointManager.Endpoints() {
+		onDemandEndpoint, isOnDemandEndpoint := endpoint.(adapter.OnDemandEndpoint)
+		if isOnDemandEndpoint && onDemandEndpoint.OnDemand() {
+			onDemandEndpoints = append(onDemandEndpoints, onDemandEndpoint)
+			continue
+		}
 		outboundQueue = append(outboundQueue, endpoint.Tag())
 	}
 	referrers := []any{httpClientManager}
@@ -222,6 +257,7 @@ func (m *ReferenceManager) update() {
 		}
 	}
 
+	devicePaused := m.devicePaused.Load()
 	keepIdle := make(map[any]bool)
 	for _, outbound := range outboundManager.Outbounds() {
 		keeper, isKeeper := outbound.(adapter.IdleConnectionKeeper)
@@ -236,6 +272,18 @@ func (m *ReferenceManager) update() {
 			typeName: outbound.Type(),
 			tag:      outbound.Tag(),
 			keep:     referencedOutbounds[outbound.Tag()],
+		})
+	}
+	for _, endpoint := range onDemandEndpoints {
+		m.applyKeepIdle(keepIdle, idleTarget{
+			value:        endpoint,
+			keeper:       endpoint,
+			kind:         "endpoint/",
+			action:       "suspending",
+			typeName:     endpoint.Type(),
+			tag:          endpoint.Tag(),
+			keep:         referencedOutbounds[endpoint.Tag()] && !devicePaused,
+			devicePaused: devicePaused,
 		})
 	}
 	unreferencedTransports := make(map[string]bool)
@@ -273,23 +321,32 @@ type idleKeeper interface {
 }
 
 type idleTarget struct {
-	value    any
-	keeper   idleKeeper
-	kind     string
-	action   string
-	typeName string
-	tag      string
-	keep     bool
+	value        any
+	keeper       idleKeeper
+	kind         string
+	action       string
+	typeName     string
+	tag          string
+	keep         bool
+	devicePaused bool
 }
 
 func (m *ReferenceManager) applyKeepIdle(keepIdle map[any]bool, target idleTarget) {
 	keepIdle[target.value] = target.keep
 	previous, tracked := m.keepIdle[target.value]
 	if tracked && previous == target.keep {
+		_, isOnDemandEndpoint := target.value.(adapter.OnDemandEndpoint)
+		if !target.keep && isOnDemandEndpoint {
+			target.keeper.SetKeepIdleConnections(false)
+		}
 		return
 	}
 	if !target.keep {
-		m.logger.Debug(target.kind, target.typeName, "[", target.tag, "] is unreferenced, ", target.action)
+		if target.devicePaused {
+			m.logger.Debug(target.kind, target.typeName, "[", target.tag, "] device paused, ", target.action)
+		} else {
+			m.logger.Debug(target.kind, target.typeName, "[", target.tag, "] is unreferenced, ", target.action)
+		}
 	}
 	target.keeper.SetKeepIdleConnections(target.keep)
 }

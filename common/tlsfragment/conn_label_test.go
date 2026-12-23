@@ -10,6 +10,8 @@ import (
 	"time"
 
 	tf "github.com/sagernet/sing-box/common/tlsfragment"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
 
 	"github.com/stretchr/testify/require"
 )
@@ -41,7 +43,7 @@ func readClientHello(conn net.Conn) []byte {
 func TestFragmentEmptyLabel(t *testing.T) {
 	t.Parallel()
 	for _, serverName := range []string{".example.org", "example..org", "a..b", ".a", "www.example.org"} {
-		for _, mode := range [][2]bool{{false, true}, {true, false}, {true, true}} {
+		for _, mode := range []option.TLSFragment{C.TLSFragmentRecord, C.TLSFragmentSegment} {
 			client, server := net.Pipe()
 			received := make(chan []byte, 1)
 			go func() {
@@ -49,7 +51,9 @@ func TestFragmentEmptyLabel(t *testing.T) {
 				received <- readClientHello(server)
 				server.Close()
 			}()
-			tlsConn := tls.Client(tf.NewConn(client, context.Background(), mode[0], mode[1], time.Millisecond), &tls.Config{
+			fragmentConn, err := tf.NewConn(client, context.Background(), mode, time.Millisecond)
+			require.NoError(t, err)
+			tlsConn := tls.Client(fragmentConn, &tls.Config{
 				ServerName:         serverName,
 				InsecureSkipVerify: true,
 			})
@@ -57,7 +61,7 @@ func TestFragmentEmptyLabel(t *testing.T) {
 			require.Error(t, tlsConn.Handshake(), serverName)
 			client.Close()
 			message := <-received
-			require.Contains(t, string(message), serverName, "%s, split packet %v, split record %v", serverName, mode[0], mode[1])
+			require.Contains(t, string(message), serverName, "%s, method %s", serverName, mode)
 			require.Equal(t, len(message), 4+(int(message[1])<<16|int(message[2])<<8|int(message[3])), serverName)
 		}
 	}
@@ -85,7 +89,7 @@ func TestFragmentNameAtTheEnd(t *testing.T) {
 	t.Parallel()
 	for _, serverName := range []string{"example.org.", "a.", "example.org", "."} {
 		hello := clientHelloWithName(serverName)
-		for _, mode := range [][2]bool{{false, true}, {true, false}, {true, true}} {
+		for _, mode := range []option.TLSFragment{C.TLSFragmentRecord, C.TLSFragmentSegment} {
 			client, server := net.Pipe()
 			received := make(chan []byte, 1)
 			go func() {
@@ -93,7 +97,9 @@ func TestFragmentNameAtTheEnd(t *testing.T) {
 				content, _ := io.ReadAll(server)
 				received <- content
 			}()
-			written, err := tf.NewConn(client, context.Background(), mode[0], mode[1], time.Millisecond).Write(hello)
+			fragmentConn, err := tf.NewConn(client, context.Background(), mode, time.Millisecond)
+			require.NoError(t, err)
+			written, err := fragmentConn.Write(hello)
 			require.NoError(t, err, serverName)
 			require.Equal(t, len(hello), written, serverName)
 			client.Close()
@@ -102,12 +108,12 @@ func TestFragmentNameAtTheEnd(t *testing.T) {
 			for len(content) > 0 {
 				require.GreaterOrEqual(t, len(content), 5, serverName)
 				length := int(binary.BigEndian.Uint16(content[3:5]))
-				require.NotZero(t, length, "%s, split packet %v, split record %v: an empty record", serverName, mode[0], mode[1])
+				require.NotZero(t, length, "%s, method %s: an empty record", serverName, mode)
 				require.GreaterOrEqual(t, len(content), 5+length, serverName)
 				message = append(message, content[5:5+length]...)
 				content = content[5+length:]
 			}
-			require.Equal(t, hello[5:], message, "%s, split packet %v, split record %v", serverName, mode[0], mode[1])
+			require.Equal(t, hello[5:], message, "%s, method %s", serverName, mode)
 		}
 	}
 }

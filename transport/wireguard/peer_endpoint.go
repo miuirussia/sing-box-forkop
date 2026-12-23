@@ -93,7 +93,10 @@ func (e *Endpoint) SetPeerEndpoint(ctx context.Context, destination M.Socksaddr)
 		if previous != nil && previous.IsDomain() {
 			restore += "\nendpoint=" + previous.String()
 		}
-		return errors.Join(E.Cause(err, "update WireGuard peer endpoint"), e.device.IpcSet(restore))
+		restoreErr := e.device.IpcSet(restore)
+		e.refreshDevicePeers(e.device)
+		return errors.Join(E.Cause(err, "update WireGuard peer endpoint"), restoreErr)
 	}
+	e.refreshDevicePeers(e.device)
 	return nil
 }

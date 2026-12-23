@@ -6,11 +6,12 @@ import (
 )
 
 type FlowVerdict struct {
-	Action      FlowAction
-	Port        Port
-	Destination netip.AddrPort
-	UDPTimeout  time.Duration
-	NewTracker  func() FlowTracker
+	Action       FlowAction
+	Port         Port
+	Destination  netip.AddrPort
+	UDPTimeout   time.Duration
+	NewTracker   func() FlowTracker
+	NewInspector func() Inspector
 }
 
 type FlowAction uint8
@@ -35,6 +36,19 @@ type FlowTracker interface {
 type FlowHandle interface {
 	CloseFlow()
 }
+
+type Inspector interface {
+	InspectForward(data []byte) InspectAction
+	InspectReverse(data []byte) InspectAction
+}
+
+type InspectAction uint8
+
+const (
+	InspectAccept InspectAction = iota
+	InspectContinue
+	InspectReject
+)
 
 type FlowCloseReason uint8
 
@@ -63,9 +77,48 @@ type Port interface {
 	WritePackets(packets [][]byte) error
 }
 
-type PortWithSelectorRange interface {
+type RoutedPort interface {
 	Port
-	PortSelectorRange() (start uint16, count uint16)
+	RoutedPort()
+}
+
+type PortWithPathMTU interface {
+	PathMTU(destination netip.Addr) uint32
+}
+
+type SelectorRange struct {
+	Start uint16
+	Count uint16
+}
+
+type PortWithSelectorRange interface {
+	PortSelectorRanges(protocol uint8) []SelectorRange
+	ExpandSelectorRanges(protocol uint8) bool
+}
+
+type PortWithSelectorReservation interface {
+	ReserveSelector(protocol uint8, address netip.AddrPort) bool
+	ReleaseSelector(protocol uint8, address netip.AddrPort)
+}
+
+type PortWithUpstream interface {
+	UpstreamPort() any
+}
+
+func portCapability[T any](port any) (T, bool) {
+	for port != nil {
+		capability, matched := port.(T)
+		if matched {
+			return capability, true
+		}
+		wrapper, isWrapper := port.(PortWithUpstream)
+		if !isWrapper {
+			break
+		}
+		port = wrapper.UpstreamPort()
+	}
+	var zero T
+	return zero, false
 }
 
 type Return interface {

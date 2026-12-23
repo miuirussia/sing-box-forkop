@@ -312,18 +312,14 @@ func exportDefaultRuleSetClause(rule option.DefaultHeadlessRule, path string) ([
 func ruleSetIPSet(rule option.DefaultHeadlessRule) (*netipx.IPSet, bool) {
 	var builder netipx.IPSetBuilder
 	if rule.IPSet != nil {
-		builder.AddSet(rule.IPSet)
+		builder.AddSet(rule.IPSet.IPSet())
 	}
 	for _, value := range rule.IPCIDR {
-		if prefix, err := netip.ParsePrefix(value); err == nil {
-			builder.AddPrefix(prefix.Masked())
-			continue
-		}
-		address, err := netip.ParseAddr(value)
-		if err != nil || address.Zone() != "" {
+		prefix := value.Build(netip.Prefix{})
+		if !prefix.IsValid() || prefix.Addr().Zone() != "" {
 			return nil, false
 		}
-		builder.Add(address)
+		builder.AddPrefix(prefix.Masked())
 	}
 	ipSet, err := builder.IPSet()
 	if err != nil {

@@ -106,12 +106,20 @@ func TestDynamicUDPRejectProducesICMPPortUnreachable(t *testing.T) {
 			router := &Router{outbound: &referenceOutboundManager{outbounds: []adapter.Outbound{out}}}
 			handler := &rejectPacketHandler{router: &dynamicRejectRouter{router: router}}
 			writer := new(rejectWriteback)
-			dispatcher := tun.NewForwardDispatcher(handler, writer, log.NewNOPFactory().NewLogger("test"), time.Second, time.Second)
+			dispatcher := tun.NewForwardDispatcher(handler, writer, log.NewNOPFactory().NewLogger("test"), 1500, tun.UDPNatOptions{Timeout: time.Second}, time.Second)
 			defer dispatcher.Close()
-			if !dispatcher.Dispatch(packet) {
+			judged := make(chan struct{}, 1)
+			stage := dispatcher.NewStage(writer, func() { judged <- struct{}{} })
+			if !stage.Dispatch(packet) {
 				t.Fatal("UDP rejection was not handled")
 			}
-			dispatcher.Flush()
+			select {
+			case <-judged:
+			case <-time.After(time.Second):
+				t.Fatal("flow judgement did not finish")
+			}
+			stage.ResumeJudged(func([]byte, tun.ForwardFrameMeta) { t.Fatal("rejected packet bypassed the dispatcher") })
+			stage.Flush()
 			if len(writer.packets) != 1 {
 				t.Fatalf("ICMP replies=%d", len(writer.packets))
 			}

@@ -103,12 +103,23 @@ func TestVerifyServerName(t *testing.T) {
 	}
 }
 
-func TestVerifyServerNameConflictsWithPublicKeyPin(t *testing.T) {
-	logger, _ := newWarnLogger(t)
-	_, err := NewClient(context.Background(), logger, "example.org", option.OutboundTLSOptions{
-		Enabled:                    true,
-		CertificatePublicKeySHA256: badoption.Listable[[]byte]{make([]byte, 32)},
-		VerifyServerName:           badoption.Listable[string]{"example.org"},
-	})
-	require.ErrorContains(t, err, "verify_server_name is conflict with certificate_public_key_sha256")
+func TestVerifyServerNameConflictsWithPin(t *testing.T) {
+	for _, engine := range []string{"std", "utls"} {
+		for _, pin := range []string{"certificate_sha256", "certificate_public_key_sha256"} {
+			t.Run(engine+"/"+pin, func(t *testing.T) {
+				logger, _ := newWarnLogger(t)
+				options := option.OutboundTLSOptions{Enabled: true, VerifyServerName: badoption.Listable[string]{"example.org"}}
+				if pin == "certificate_sha256" {
+					options.CertificateSHA256 = badoption.Listable[[]byte]{make([]byte, 32)}
+				} else {
+					options.CertificatePublicKeySHA256 = badoption.Listable[[]byte]{make([]byte, 32)}
+				}
+				if engine == "utls" {
+					options.UTLS = &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome"}
+				}
+				_, err := NewClient(context.Background(), logger, "example.org", options)
+				require.ErrorContains(t, err, "verify_server_name is conflict with "+pin)
+			})
+		}
+	}
 }

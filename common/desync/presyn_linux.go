@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sagernet/sing-box/common/sourceaddr"
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
@@ -77,9 +78,12 @@ func preSYNControl(o option.DesyncOptions) (control.Func, error) {
 				if s.SYNData != "" {
 					var source netip.Addr
 					if dst.Addr().Is4() && o.Inet4BindAddress != nil {
-						source = o.Inet4BindAddress.Build(netip.IPv4Unspecified())
+						source, operationErr = synSourceAddress(o.Inet4BindAddress, o.BindInterface)
 					} else if dst.Addr().Is6() && o.Inet6BindAddress != nil {
-						source = o.Inet6BindAddress.Build(netip.IPv6Unspecified())
+						source, operationErr = synSourceAddress(o.Inet6BindAddress, o.BindInterface)
+					}
+					if operationErr != nil {
+						return
 					}
 					var payload []byte
 					payload, operationErr = resolveBlob(nil, s.SYNData, "")
@@ -271,4 +275,11 @@ func connectionTTLObservation(conn net.Conn) (ttlObservation, bool) {
 		}
 	}
 	return ttlObservation{}, false
+}
+
+func synSourceAddress(bind *option.BindAddress, interfaceName string) (netip.Addr, error) {
+	if bind.Prefix.IsValid() {
+		return new(sourceaddr.Table).Lookup(bind.Prefix, interfaceName)
+	}
+	return bind.Addr, nil
 }

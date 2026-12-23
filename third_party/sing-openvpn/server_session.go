@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-openvpn/proto"
-	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -28,6 +27,7 @@ type tlsServerSession struct {
 	// TM_INITIAL session shares with the TM_ACTIVE session it will replace.
 	resourceReservation atomic.Pointer[serverResourceReservation]
 	peerAddress         string
+	outboundQueue       OutboundQueue
 	selectedCipher      string
 	selectedAuth        string
 	authFailed          bool
@@ -42,11 +42,6 @@ type tlsServerSession struct {
 	closeRequestOnce    sync.Once
 	closeRequestErr     error
 
-	renegotiationAccess          sync.Mutex
-	renegotiationBudget          dataRenegotiationBudget
-	renegotiationInterval        time.Duration
-	renegotiationDeadline        time.Time
-	renegotiationInProgress      bool
 	authenticatedUsername        string
 	authenticatedUsernameSet     bool
 	handshakeDeadline            time.Time
@@ -62,69 +57,34 @@ func (s *tlsServer) newSession(packetConnection proto.PacketConnection) *tlsServ
 	sessionContext, cancelSession := context.WithCancel(s.loopContext)
 	handshakeWindow := s.parent.options.Timing.HandWindow
 	session := &tlsServerSession{
-		tlsPeerSession: &tlsPeerSession{
-			packetConnection:        packetConnection,
-			dataTransportHeaderSize: dataTransportHeaderSize(s.parent.protocol),
-			authDeferredWindow:      authDeferredExpireWindow(handshakeWindow, s.parent.options.Timing.RenegotiationInterval),
-			handshakeWindow:         handshakeWindow,
-		},
+		tlsPeerSession:    newTLSPeerSession(s.parent.protocol, handshakeWindow, s.parent.options.Timing.RenegotiationInterval, true),
 		server:            s,
 		sessionContext:    sessionContext,
 		cancelSession:     cancelSession,
 		handshakeDeadline: time.Now().Add(handshakeWindow),
 		finishDone:        make(chan struct{}),
 	}
-	session.roleCallbacks = tlsRoleCallbacks{
-		// Upstream generate_key_expansion orders the client session ID before the server session ID.
-		deriveKeyMaterial: func(peerSession *tlsPeerSession) ([]byte, error) {
-			if peerSupportsIVProtoFlag(peerSession.peerInfo, tlsIVProtoTLSKeyExport) {
-				connectionState := peerSession.tlsConnection.ConnectionState()
-				return connectionState.ExportKeyingMaterial("EXPORTER-OpenVPN-datakeys", nil, tlsPRFKeyMaterialLength)
-			}
-			err := checkTLSKeySourcesComplete(peerSession)
-			if err != nil {
-				return nil, err
-			}
-			remoteSessionID, hasRemoteSessionID := peerSession.sessionManager.RemoteSessionID()
-			if !hasRemoteSessionID {
-				return nil, E.New("missing remote session id for PRF derivation")
-			}
-			return deriveTLSKeyMaterialPRF(
-				peerSession.clientKeySource.PreMaster,
-				peerSession.clientKeySource.Random1,
-				peerSession.serverKeySource.Random1,
-				peerSession.clientKeySource.Random2,
-				peerSession.serverKeySource.Random2,
-				remoteSessionID,
-				peerSession.sessionManager.LocalSessionID(),
-			), nil
-		},
-		renegotiate: func(_ *tlsPeerSession, channel *tlsControlChannel, mustNegotiate time.Time) (dataCodec, error) {
-			return session.runRenegotiation(channel, mustNegotiate)
-		},
-		onRenegotiated: func(_ *tlsPeerSession, keyID uint8) {
-			session.noteRenegotiated(keyID)
-		},
-		onRenegotiationFailed: func(_ *tlsPeerSession, err error) {
-			if E.IsMulti(err, ErrAuthenticationFailed) {
-				_ = session.Close()
-			}
-		},
+	session.packetConnection = packetConnection
+	session.rekey.negotiate = session.runRenegotiation
+	session.rekey.onFailure = func(err error) {
+		if E.IsMulti(err, ErrAuthenticationFailed) {
+			_ = session.Close()
+		}
 	}
 	session.hooks = tlsPeerHooks{
-		outgoingDataPayloads: session.outgoingDataPayloads,
-		outgoingDataBuffers:  session.outgoingDataBuffers,
-		deliverIncomingPayloads: func(payloads [][]byte, codec dataCodec, packetHeaderSize int) {
-			session.deliverIncomingPayloads(payloads, codec, packetHeaderSize)
-		},
-		deliverIncomingBuffers: func(payloads []*buf.Buffer, codec dataCodec, packetHeaderSize int) {
-			session.deliverIncomingBuffers(payloads, codec, packetHeaderSize)
-		},
-		incomingPacketHeadroom: s.parent.options.DataChannel.PacketHeadroom,
+		outgoingDataPayloads:   session.outgoingDataPayloads,
+		outgoingDataBuffers:    session.outgoingDataBuffers,
+		deliverIncomingBuffers: session.deliverIncomingBuffers,
+		incomingPacketHeadroom: s.parent.options.IncomingPacketHeadroom,
 		sessionTerminated: func(_ error) {
 			_ = session.Close()
 		},
 		logDroppedIncomingPacket: s.parent.incomingPacketDropLog.Log,
+	}
+	if _, isUDP := packetConnection.(*udpPeerPacketConnection); isUDP {
+		session.hooks.authenticatedPacket = func() bool {
+			return s.floatAuthenticatedUDPPeer(session)
+		}
 	}
 	return session
 }
@@ -145,7 +105,7 @@ func (s *tlsServerSession) Close() error {
 func (s *tlsServerSession) finish() {
 	s.finishOnce.Do(func() {
 		_ = s.Close()
-		_ = s.tlsPeerSession.Close()
+		_ = s.tlsPeerSession.close(nil)
 		close(s.finishDone)
 	})
 }
@@ -159,7 +119,7 @@ func (s *tlsServerSession) releaseResourceReservation() {
 
 func (s *tlsServerSession) runWithClientReset(clientResetPacket *proto.Packet, protection tlsControlProtection) error {
 	defer s.Close()
-	defer s.releaseTunnelAddress()
+	defer s.releaseDataPlane()
 	s.protection = protection
 	var err error
 	s.sessionManager, err = proto.NewSessionManager()
@@ -167,16 +127,11 @@ func (s *tlsServerSession) runWithClientReset(clientResetPacket *proto.Packet, p
 		return err
 	}
 	s.sessionManager.SetRemoteSessionID(clientResetPacket.LocalSessionID)
-	if _, isUDP := s.packetConnection.(*udpPeerPacketConnection); isUDP {
-		s.setAuthenticatedDataPacketObserver(func() bool {
-			return s.server.floatAuthenticatedUDPPeer(s)
-		})
-	}
 	serverResetPacket, err := s.sessionManager.NewHardResetServerV2Packet([]proto.PacketID{clientResetPacket.ID})
 	if err != nil {
 		return err
 	}
-	err = s.writeHandshakePacket(serverResetPacket)
+	err = s.writeHandshakePacket(serverResetPacket, nil)
 	if err != nil {
 		return err
 	}
@@ -185,16 +140,13 @@ func (s *tlsServerSession) runWithClientReset(clientResetPacket *proto.Packet, p
 
 func (s *tlsServerSession) runWithCookieResponse(cookieResponse *proto.Packet, protection tlsControlProtection, serverSessionID proto.SessionID) error {
 	defer s.Close()
-	defer s.releaseTunnelAddress()
+	defer s.releaseDataPlane()
 	if cookieResponse == nil {
 		return E.New("missing UDP cookie response")
 	}
 	s.protection = protection
 	s.sessionManager = proto.NewSessionManagerWithLocalID(serverSessionID)
 	s.sessionManager.SetRemoteSessionID(cookieResponse.LocalSessionID)
-	s.setAuthenticatedDataPacketObserver(func() bool {
-		return s.server.floatAuthenticatedUDPPeer(s)
-	})
 	return s.runTLSHandshake(cookieResponse)
 }
 
@@ -203,8 +155,8 @@ func (s *tlsServerSession) runTLSHandshake(initialControlPacket *proto.Packet) e
 		s.packetConnection,
 		s.sessionManager,
 		s.protection,
-		s.handleIncomingDataPackets,
-		s.handleIncomingSoftReset,
+		&s.rekey,
+		&tlsControlActivity{},
 	)
 	if initialControlPacket != nil && !controlChannel.processIncomingControlPacket(initialControlPacket) {
 		return net.ErrClosed
@@ -227,7 +179,7 @@ func (s *tlsServerSession) runTLSHandshake(initialControlPacket *proto.Packet) e
 	s.lockInitialCertificateIdentity(tlsConnection)
 	_ = tlsConnection.SetDeadline(time.Time{})
 
-	clientKeyMethodRecord, err := readTLSControlRecord(s.tlsConnection, s.handshakeDeadline)
+	clientKeyMethodRecord, err := readTLSControlRecord(tlsConnection, s.handshakeDeadline)
 	if err != nil {
 		if E.IsTimeout(err) {
 			return ErrHandshakeTimeout
@@ -238,8 +190,6 @@ func (s *tlsServerSession) runTLSHandshake(initialControlPacket *proto.Packet) e
 	if err != nil {
 		return err
 	}
-	s.clientKeySource = clientMessage.KeySource
-	s.peerInfo = clientMessage.PeerInfo
 	verifyUserPassErr := s.verifyUserPass(s.sessionContext, clientMessage)
 	if verifyUserPassErr != nil {
 		s.authFailed = true
@@ -279,7 +229,6 @@ func (s *tlsServerSession) runTLSHandshake(initialControlPacket *proto.Packet) e
 	if err != nil {
 		return err
 	}
-	s.serverKeySource = serverKeySource
 	localOptionsString := buildTLSOptionsStringWithMTU(
 		s.server.parent.options.Transport.Protocol,
 		false,
@@ -298,7 +247,7 @@ func (s *tlsServerSession) runTLSHandshake(initialControlPacket *proto.Packet) e
 	if err != nil {
 		return err
 	}
-	_, err = s.tlsConnection.Write(serverKeyMethodPayload)
+	_, err = tlsConnection.Write(serverKeyMethodPayload)
 	if err != nil {
 		return err
 	}
@@ -308,27 +257,10 @@ func (s *tlsServerSession) runTLSHandshake(initialControlPacket *proto.Packet) e
 	// place of this key-method record makes an OpenVPN client parse the leading
 	// 'A' as key-method flags and abort with "Unknown key_method/flags".
 	if s.authFailed {
-		return s.runControlLoop()
+		return s.runControlLoop(clientMessage.PeerInfo)
 	}
 
-	keyMaterial, err := s.roleCallbacks.deriveKeyMaterial(s.tlsPeerSession)
-	if err != nil {
-		return err
-	}
-	initialCodec, err := newTLSDataCodec(
-		keyMaterial,
-		true,
-		s.selectedCipher,
-		s.selectedAuth,
-		s.server.parent.options.DataChannel.ReplayWindow,
-		s.server.parent.options.DataChannel.ReplayWindowTime,
-	)
-	if err != nil {
-		return err
-	}
-	s.configureRenegotiation(s.sessionManager.CurrentKeyID())
-	s.installInitialDataCodec(initialCodec, s.sessionManager.CurrentKeyID())
-	err = s.server.registerAuthenticatedIdentity(s)
+	initialCodec, err := s.deriveDataCodec(tlsConnection, clientMessage, serverKeySource)
 	if err != nil {
 		return err
 	}
@@ -344,40 +276,47 @@ func (s *tlsServerSession) runTLSHandshake(initialControlPacket *proto.Packet) e
 		readActivityObserver = func() { pinger.markActivity(true, false) }
 		writeActivityObserver = func() { pinger.markActivity(false, true) }
 		pinger.markActivity(true, true)
-		s.controlChannel.setActivityObservers(readActivityObserver, writeActivityObserver)
+		controlChannel.activity.setObservers(readActivityObserver, writeActivityObserver)
 	}
-	s.setDataObservers(
-		s.consumeOutboundRenegotiationBudget,
-		s.consumeInboundRenegotiationCounter,
-		s.consumeInboundRenegotiationUsage,
-		readActivityObserver,
-		nil,
-		writeActivityObserver,
-		nil,
-	)
+	s.observeData(readActivityObserver, writeActivityObserver, nil)
+	s.installInitialDataCodec(initialCodec, s.selectedCipher, s.server.parent.options.Timing.RenegotiationBytes, s.server.parent.options.Timing.RenegotiationPackets)
+	s.server.startOutboundQueue(s)
+	err = s.server.registerAuthenticatedIdentity(s)
+	if err != nil {
+		return err
+	}
 	sessionLoopContext, cancelSessionLoops := context.WithCancel(s.sessionContext)
 	defer cancelSessionLoops()
 	var sessionLoopWaitGroup sync.WaitGroup
-	sessionLoopWaitGroup.Add(1)
-	go func() {
-		defer sessionLoopWaitGroup.Done()
+	sessionLoopWaitGroup.Go(func() {
 		s.runRenegotiationLoop(sessionLoopContext)
-	}()
+	})
 	if pingEnabled {
-		sessionLoopWaitGroup.Add(1)
-		go func() {
-			defer sessionLoopWaitGroup.Done()
+		sessionLoopWaitGroup.Go(func() {
 			pinger.runLoop(sessionLoopContext)
-		}()
+		})
 	}
-	controlLoopErr := s.runControlLoop()
+	controlLoopErr := s.runControlLoop(clientMessage.PeerInfo)
 	cancelSessionLoops()
 	sessionLoopWaitGroup.Wait()
 	return controlLoopErr
 }
 
-// Upstream should_trigger_renegotiation (ssl.c) tracks per-key
-// byte/packet counters and established+renegotiate_seconds.
+func (s *tlsServerSession) deriveDataCodec(connection *tls.Conn, clientMessage tlsKeyMethodMessage, serverKeySource tlsKeyMethodKeySource) (dataCodec, error) {
+	keyMaterial, err := deriveTLSKeyMaterial(
+		connection,
+		peerSupportsIVProtoFlag(clientMessage.PeerInfo, tlsIVProtoTLSKeyExport),
+		clientMessage.KeySource,
+		serverKeySource,
+		s.sessionManager,
+		true,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return newTLSDataCodec(keyMaterial, true, s.selectedCipher, s.selectedAuth, s.server.parent.options.DataChannel.ReplayWindow, s.server.parent.options.DataChannel.ReplayWindowTime)
+}
+
 func (s *tlsServerSession) readClientReset(initialPacket []byte) (*proto.Packet, tlsControlProtection, error) {
 	var rawPacket []byte
 	var err error
@@ -429,9 +368,9 @@ func validateInitialClientReset(packet *proto.Packet) error {
 	return nil
 }
 
-func (s *tlsServerSession) runControlLoop() error {
+func (s *tlsServerSession) runControlLoop(peerInfo string) error {
 	for {
-		controlRecord, err := s.readControlChannelRecord(time.Now().Add(time.Second))
+		controlRecord, err := s.control.readRecord(time.Now().Add(time.Second))
 		if err != nil {
 			if E.IsTimeout(err) {
 				if s.server.loopContext != nil {
@@ -451,26 +390,26 @@ func (s *tlsServerSession) runControlLoop() error {
 		controlMessage := normalizeTLSControlMessage(controlRecord)
 		if strings.EqualFold(controlMessage, pushRequestPayload) || strings.EqualFold(controlMessage, legacyPullRequestPayload) {
 			if s.authFailed {
-				err = s.writeControlChannelPayload(
+				err = s.control.writePayload(
 					tlsControlStringPayload(buildAuthFailedPayload(s.authFailedReason)),
-					time.Now().Add(s.handshakeWindow),
+					time.Now().Add(s.server.parent.options.Timing.HandWindow),
 				)
 				if err != nil {
 					return err
 				}
-				s.primaryControlChannel().waitForReliableDelivery(serverScheduledExitInterval)
+				s.control.currentChannel().waitForReliableDelivery(serverScheduledExitInterval)
 				return ErrAuthenticationFailed
 			}
 			err = s.allocateAndRegisterTunnelAddress()
 			if err != nil {
 				return err
 			}
-			pushPayloads, pushErr := buildServerPushReplyPayloads(s.server.parent.options, s.peerInfo, s.selectedCipher, s.pushAssignment())
+			pushPayloads, pushErr := buildServerPushReplyPayloads(s.server.parent.options, peerInfo, s.selectedCipher, s.pushAssignment())
 			if pushErr != nil {
 				return pushErr
 			}
 			for _, payload := range pushPayloads {
-				err = s.writeControlChannelPayload(tlsControlStringPayload(payload), time.Now().Add(s.handshakeWindow))
+				err = s.control.writePayload(tlsControlStringPayload(payload), time.Now().Add(s.server.parent.options.Timing.HandWindow))
 				if err != nil {
 					return err
 				}

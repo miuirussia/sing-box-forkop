@@ -10,7 +10,7 @@ if [ $# -lt 2 ] || [ $# -gt 3 ]; then
   exit 2
 fi
 directory=$1 tag=$2 repository=${3:-ushan0v/sing-box-forkop}
-if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+$ ]]; then
+if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?-r[0-9]+$ ]]; then
   echo "$0: $tag is not a vX.Y.Z-rN release tag" >&2
   exit 2
 fi

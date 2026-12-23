@@ -13,26 +13,26 @@ func (s *tlsServerSession) allocateAndRegisterTunnelAddress() error {
 	}
 	peerIdentity := s.peerIdentity()
 	if parent.ipPool.HasIPv4() && !s.ifconfigInet4.IsValid() {
-		lease, err := parent.ipPool.AllocateIPv4ForIdentity(stickyIdentity)
+		lease, err := parent.ipPool.AllocateIPv4(s.authenticatedUsername, stickyIdentity)
 		if err != nil {
 			return err
 		}
 		s.ifconfigInet4 = lease.Client
 		s.ifconfigPeer4 = lease.Peer
-		parent.routes.Register(lease.Client, s.peerAddress, s.tlsPeerSession, peerIdentity)
+		parent.routes.Register(lease.Client, s.peerAddress, s.tlsPeerSession, peerIdentity, s.outboundQueue)
 	}
 	if parent.ipPool.HasIPv6() && !s.ifconfigInet6.IsValid() {
-		address, err := parent.ipPool.AllocateIPv6ForIdentity(stickyIdentity)
+		address, err := parent.ipPool.AllocateIPv6(s.authenticatedUsername, stickyIdentity)
 		if err != nil {
 			return err
 		}
 		s.ifconfigInet6 = address
-		parent.routes.Register(address, s.peerAddress, s.tlsPeerSession, peerIdentity)
+		parent.routes.Register(address, s.peerAddress, s.tlsPeerSession, peerIdentity, s.outboundQueue)
 	}
 	return nil
 }
 
-func (s *tlsServerSession) releaseTunnelAddress() {
+func (s *tlsServerSession) releaseDataPlane() {
 	parent := s.server.parent
 	if s.ifconfigInet4.IsValid() {
 		parent.routes.Unregister(s.ifconfigInet4)
@@ -45,6 +45,7 @@ func (s *tlsServerSession) releaseTunnelAddress() {
 		parent.ipPool.Release(s.ifconfigInet6)
 		s.ifconfigInet6 = netip.Addr{}
 	}
+	s.server.closeOutboundQueue(s)
 }
 
 // helper.c expands --server into the pool plus a "topology" push entry, so the

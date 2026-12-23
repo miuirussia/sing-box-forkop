@@ -236,7 +236,6 @@ func (e *Endpoint) Start(postStart bool) error {
 		},
 	}
 	wgDevice := device.NewDevice(e.options.Context, e.returnDevice, bind, logger, e.options.Workers)
-	e.tunDevice.SetDevice(wgDevice)
 	domainPeers := make(map[device.NoisePublicKey]*peerConfig)
 	for peerIndex, peer := range e.peers {
 		if !peer.destination.IsDomain() || connectDomain {
@@ -378,6 +377,7 @@ func (e *Endpoint) Start(postStart bool) error {
 		wgDevice.Close()
 		return E.Cause(err, "setup wireguard")
 	}
+	e.refreshDevicePeers(wgDevice)
 	e.device = wgDevice
 	e.bind = bind
 	e.allowedIPs = wgDevice.AllowedIPs()
@@ -642,4 +642,18 @@ func (c peerConfig) GenerateIpcLines() string {
 		ipcLines.WriteString("\npersistent_keepalive_interval=" + c.keepalive.String())
 	}
 	return ipcLines.String()
+}
+
+func (e *Endpoint) refreshDevicePeers(wgDevice *device.Device) {
+	peers := make([]*device.Peer, 0, len(e.peers))
+	for _, peer := range e.peers {
+		var key device.NoisePublicKey
+		if key.FromHex(peer.publicKeyHex) != nil {
+			continue
+		}
+		if current := wgDevice.LookupPeer(key); current != nil {
+			peers = append(peers, current)
+		}
+	}
+	e.tunDevice.SetDevice(wgDevice, peers)
 }

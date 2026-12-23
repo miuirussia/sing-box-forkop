@@ -5,10 +5,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/badhttp"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -19,10 +21,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
-	sHttp "github.com/sagernet/sing/protocol/http"
-
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c" //nolint:staticcheck
 )
 
 var _ adapter.V2RayServerTransport = (*Server)(nil)
@@ -32,8 +30,6 @@ type Server struct {
 	logger     logger.ContextLogger
 	handler    adapter.V2RayServerTransportHandler
 	httpServer *http.Server
-	h2Server   *http2.Server
-	h2cHandler http.Handler
 	path       string
 }
 
@@ -43,12 +39,10 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 		logger:    logger,
 		handler:   handler,
 		path:      grpcPath(options.ServiceName),
-		h2Server: &http2.Server{
-			IdleTimeout: time.Duration(options.IdleTimeout),
-		},
 	}
 	server.httpServer = &http.Server{
-		Handler: server,
+		Handler:     server,
+		IdleTimeout: time.Duration(options.IdleTimeout),
 		BaseContext: func(net.Listener) context.Context {
 			return ctx
 		},
@@ -56,16 +50,11 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
 			return log.ContextWithNewID(ctx)
 		},
 	}
-	//nolint:staticcheck
-	server.h2cHandler = h2c.NewHandler(server, server.h2Server)
+	badhttp.ConfigureHTTP2(server.httpServer)
 	return server, nil
 }
 
 func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	if request.Method == "PRI" && len(request.Header) == 0 && request.URL.Path == "*" && request.Proto == "HTTP/2.0" {
-		s.h2cHandler.ServeHTTP(writer, request)
-		return
-	}
 	if request.URL.Path != s.path {
 		s.invalidRequest(writer, request, http.StatusNotFound, E.New("bad path: ", request.URL.Path))
 		return
@@ -82,8 +71,11 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("TE", "trailers")
 	writer.WriteHeader(http.StatusOK)
 	done := make(chan struct{})
-	conn := v2rayhttp.NewHTTP2Wrapper(newGunConn(request.Body, writer, writer.(http.Flusher)))
-	s.handler.NewConnectionEx(request.Context(), conn, sHttp.SourceAddress(request), M.Socksaddr{}, N.OnceClose(func(it error) {
+	conn := v2rayhttp.NewHTTP2Wrapper(newGunConn(&v2rayhttp.ServerHTTPConn{
+		HTTP2Conn:  v2rayhttp.NewHTTPConn(request.Body, writer),
+		Controller: http.NewResponseController(writer),
+	}))
+	s.handler.NewConnectionEx(request.Context(), conn, badhttp.SourceAddress(request), M.Socksaddr{}, N.OnceClose(func(it error) {
 		close(done)
 	}))
 	<-done
@@ -103,7 +95,7 @@ func (s *Server) Network() []string {
 
 func (s *Server) Serve(listener net.Listener) error {
 	if s.tlsConfig != nil {
-		if !common.Contains(s.tlsConfig.NextProtos(), http2.NextProtoTLS) {
+		if !slices.Contains(s.tlsConfig.NextProtos(), "h2") {
 			s.tlsConfig.SetNextProtos(append([]string{"h2"}, s.tlsConfig.NextProtos()...))
 		}
 		listener = aTLS.NewListener(listener, s.tlsConfig)

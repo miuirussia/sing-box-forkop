@@ -65,6 +65,7 @@ constant/goos/gengoos.go
 clients
 experimental/libbox
 experimental/boxdd
+experimental/desktop
 cmd/internal
 daemon
 service/api
@@ -346,3 +347,19 @@ common/tlsspoof/desync_other.go
 common/tlsspoof/udp_other.go
 transport/wireguard/device_kernel_stub.go
 transport/wireguard/device_system_other.go
+
+# Platform files and compatibility paths unused by the pinned Linux toolchain.
+common/force_close/force_close_legacy.go
+common/kernelports/pool_darwin.go
+common/kernelports/pool_unix_other.go
+common/kernelports/pool_windows.go
+common/listener/socket_buffer_bsd.go
+common/sourceaddr/address_darwin.go
+common/sourceaddr/address_other.go
+common/sourceaddr/address_windows.go
+common/srs/mmap_stub.go
+common/tlsfragment/wait_send_stub.go
+route/network_environment_macos.go
+route/network_environment_macos_stub.go
+route/rule/rule_set_mmap_ios.go
+transport/http/extended_connect_legacy.go

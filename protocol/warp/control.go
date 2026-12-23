@@ -276,7 +276,7 @@ func (w *Endpoint) ScanWARP(ctx context.Context, options adapter.WARPScanOptions
 		PrivateKey: profile.PrivateKey, MTU: 1280, Workers: 1, DialerOptions: w.options.DialerOptions,
 		Address: badoption.Listable[netip.Prefix]{netip.MustParsePrefix(strings.TrimSpace(profile.Interface.Addresses.V4) + "/32"), netip.MustParsePrefix(strings.TrimSpace(profile.Interface.Addresses.V6) + "/128")},
 		Peers: []option.WireGuardPeer{{Address: candidates[0].Address, Port: candidates[0].Port, PublicKey: strings.TrimSpace(peer.PublicKey),
-			AllowedIPs:                  badoption.Listable[netip.Prefix]{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")},
+			AllowedIPs:                  option.LegacyListable[netip.Prefix]{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")},
 			PersistentKeepaliveInterval: w.options.PersistentKeepaliveInterval}},
 	}
 	scanner, err := wireguard.NewWARPEndpoint(op, w.router, w.logger, w.Tag()+"/autopilot-scan", wgOptions, w.options.Amnezia)

@@ -90,7 +90,7 @@ func TestParseTrustTunnelLinks(t *testing.T) {
 					Enabled:     true,
 					ServerName:  "vpn.example.com",
 					Certificate: trustTunnelCertificate,
-					Fragment:    true,
+					Fragment:    C.TLSFragmentSegment,
 				}},
 			},
 		}},
@@ -200,7 +200,7 @@ func TestGenerateTrustTunnelLinkRefusesWhatItCannotCarry(t *testing.T) {
 		}),
 		"TCP only":    trustTunnelOutbound(func(o *option.TrustTunnelOutboundOptions) { o.Network = "tcp" }),
 		"health":      trustTunnelOutbound(func(o *option.TrustTunnelOutboundOptions) { o.HealthCheck = true }),
-		"QUIC split":  trustTunnelOutbound(func(o *option.TrustTunnelOutboundOptions) { o.QUIC = true; o.TLS.Fragment = true }),
+		"QUIC split":  trustTunnelOutbound(func(o *option.TrustTunnelOutboundOptions) { o.QUIC = true; o.TLS.Fragment = C.TLSFragmentSegment }),
 		"ALPN":        trustTunnelOutbound(func(o *option.TrustTunnelOutboundOptions) { o.TLS.ALPN = badoption.Listable[string]{"h2"} }),
 		"without TLS": trustTunnelOutbound(func(o *option.TrustTunnelOutboundOptions) { o.TLS = nil }),
 	}

@@ -23,43 +23,36 @@ import (
 var allocSetID uint32
 
 func init() {
-	allocSetID = 6
+	allocSetID = 8
 }
 
 func (r *autoRedirect) nftablesCreateAddressSets(
 	nft *nftables.Conn, table *nftables.Table,
-	update bool,
+	addresses routeAddresses, update bool,
 ) error {
-	routeAddressSet := *r.routeAddressSet
-	routeExcludeAddressSet := *r.routeExcludeAddressSet
-	if len(routeAddressSet) == 0 && len(routeExcludeAddressSet) == 0 {
-		return nil
-	}
-
-	if len(routeAddressSet) > 0 {
+	if r.hasRouteAddressConfig() {
 		if r.enableIPv4 {
-			_, err := nftablesCreateIPSet(nft, table, 1, "inet4_route_address_set", nftables.TableFamilyIPv4, routeAddressSet, nil, true, update)
+			_, err := nftablesCreateIPSet(nft, table, 1, "inet4_route_address_set", nftables.TableFamilyIPv4, nil, addresses.include4, true, update)
 			if err != nil {
 				return E.Cause(err, "create ipv4 route address set")
 			}
 		}
 		if r.enableIPv6 {
-			_, err := nftablesCreateIPSet(nft, table, 2, "inet6_route_address_set", nftables.TableFamilyIPv6, routeAddressSet, nil, true, update)
+			_, err := nftablesCreateIPSet(nft, table, 2, "inet6_route_address_set", nftables.TableFamilyIPv6, nil, addresses.include6, true, update)
 			if err != nil {
 				return E.Cause(err, "create ipv6 route address set")
 			}
 		}
 	}
-
-	if len(routeExcludeAddressSet) > 0 {
+	if r.hasRouteExcludeAddressConfig() {
 		if r.enableIPv4 {
-			_, err := nftablesCreateIPSet(nft, table, 3, "inet4_route_exclude_address_set", nftables.TableFamilyIPv4, routeExcludeAddressSet, nil, false, update)
+			_, err := nftablesCreateIPSet(nft, table, 3, "inet4_route_exclude_address_set", nftables.TableFamilyIPv4, nil, addresses.exclude4, false, update)
 			if err != nil {
 				return E.Cause(err, "create ipv4 route exclude address set")
 			}
 		}
 		if r.enableIPv6 {
-			_, err := nftablesCreateIPSet(nft, table, 4, "inet6_route_exclude_address_set", nftables.TableFamilyIPv6, routeExcludeAddressSet, nil, false, update)
+			_, err := nftablesCreateIPSet(nft, table, 4, "inet6_route_exclude_address_set", nftables.TableFamilyIPv6, nil, addresses.exclude6, false, update)
 			if err != nil {
 				return E.Cause(err, "create ipv6 route exclude address set")
 			}
@@ -205,7 +198,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 			})
 		}
 	}
-	if r.nfqueueEnabled && chain.Type == nftables.ChainTypeNAT {
+	if chain.Type == nftables.ChainTypeNAT {
 		nft.AddRule(&nftables.Rule{
 			Table: table,
 			Chain: chain,
@@ -230,7 +223,6 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 			})
 		}
 	}
-
 	if chain.Hooknum == nftables.ChainHookPrerouting {
 		r.nftablesCreateResetReturn(nft, table, chain)
 		nft.AddRule(&nftables.Rule{
@@ -252,6 +244,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 				},
 			},
 		})
+		r.nftablesAddBridgeIngressReturn(nft, table, chain)
 		if len(r.tunOptions.IncludeInterface) > 0 {
 			if len(r.tunOptions.IncludeInterface) > 1 {
 				includeInterface := &nftables.Set{
@@ -696,55 +689,22 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 		})
 	}
 
-	if len(r.tunOptions.Inet4RouteAddress) > 0 {
-		inet4RouteAddress, err := nftablesCreateIPSet(nft, table, 0, "", nftables.TableFamilyIPv4, nil, r.tunOptions.Inet4RouteAddress, false, false)
-		if err != nil {
-			return E.Cause(err, "create ipv4 route address set")
+	if r.hasRouteAddressConfig() {
+		if r.enableIPv4 {
+			nftablesCreateExcludeDestinationIPSet(nft, table, chain, 1, "inet4_route_address_set", nftables.TableFamilyIPv4, true)
 		}
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, inet4RouteAddress.ID, inet4RouteAddress.Name, nftables.TableFamilyIPv4, true)
-	}
-
-	if len(r.tunOptions.Inet6RouteAddress) > 0 {
-		inet6RouteAddress, err := nftablesCreateIPSet(nft, table, 0, "", nftables.TableFamilyIPv6, nil, r.tunOptions.Inet6RouteAddress, false, false)
-		if err != nil {
-			return E.Cause(err, "create ipv6 route address set")
+		if r.enableIPv6 {
+			nftablesCreateExcludeDestinationIPSet(nft, table, chain, 2, "inet6_route_address_set", nftables.TableFamilyIPv6, true)
 		}
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, inet6RouteAddress.ID, inet6RouteAddress.Name, nftables.TableFamilyIPv6, true)
 	}
 
-	if len(r.tunOptions.Inet4RouteExcludeAddress) > 0 {
-		inet4RouteExcludeAddress, err := nftablesCreateIPSet(nft, table, 0, "", nftables.TableFamilyIPv4, nil, r.tunOptions.Inet4RouteExcludeAddress, false, false)
-		if err != nil {
-			return E.Cause(err, "create ipv4 route exclude address set")
+	if r.hasRouteExcludeAddressConfig() {
+		if r.enableIPv4 {
+			nftablesCreateExcludeDestinationIPSet(nft, table, chain, 3, "inet4_route_exclude_address_set", nftables.TableFamilyIPv4, false)
 		}
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, inet4RouteExcludeAddress.ID, inet4RouteExcludeAddress.Name, nftables.TableFamilyIPv4, false)
-	}
-
-	if len(r.tunOptions.Inet6RouteExcludeAddress) > 0 {
-		inet6RouteExcludeAddress, err := nftablesCreateIPSet(nft, table, 0, "", nftables.TableFamilyIPv6, nil, r.tunOptions.Inet6RouteExcludeAddress, false, false)
-		if err != nil {
-			return E.Cause(err, "create ipv6 route exclude address set")
+		if r.enableIPv6 {
+			nftablesCreateExcludeDestinationIPSet(nft, table, chain, 4, "inet6_route_exclude_address_set", nftables.TableFamilyIPv6, false)
 		}
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, inet6RouteExcludeAddress.ID, inet6RouteExcludeAddress.Name, nftables.TableFamilyIPv6, false)
-	}
-
-	routeAddressSet := *r.routeAddressSet
-	routeExcludeAddressSet := *r.routeExcludeAddressSet
-
-	if r.enableIPv4 && len(routeAddressSet) > 0 {
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, 1, "inet4_route_address_set", nftables.TableFamilyIPv4, true)
-	}
-
-	if r.enableIPv6 && len(routeAddressSet) > 0 {
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, 2, "inet6_route_address_set", nftables.TableFamilyIPv6, true)
-	}
-
-	if r.enableIPv4 && len(routeExcludeAddressSet) > 0 {
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, 3, "inet4_route_exclude_address_set", nftables.TableFamilyIPv4, false)
-	}
-
-	if r.enableIPv6 && len(routeExcludeAddressSet) > 0 {
-		nftablesCreateExcludeDestinationIPSet(nft, table, chain, 4, "inet6_route_exclude_address_set", nftables.TableFamilyIPv6, false)
 	}
 
 	if chain.Type == nftables.ChainTypeNAT || r.tunOptions.ExcludeMPTCP {
@@ -767,7 +727,7 @@ func (r *autoRedirect) nftablesCreateExcludeRules(nft *nftables.Conn, table *nft
 				},
 				&expr.Exthdr{
 					DestRegister: 1,
-					Type:         30,
+					Type:         tcpOptionMultipathTCP,
 					Offset:       0,
 					Len:          1,
 					Flags:        unix.NFT_EXTHDR_F_PRESENT,
@@ -1085,9 +1045,9 @@ func (r *autoRedirect) nftablesCreateDNSHijackRulesForFamily(
 	}
 	var matches, verdicts [][]expr.Any
 	if chain.Hooknum == nftables.ChainHookOutput {
-		// It looks like we can't hijack DNS requests sent to loopback.
-		// https://serverfault.com/questions/363899/iptables-dnat-from-loopback
-		// and tproxy is not available in output
+		// The DNAT target still runs for loopback-destined packets, but the
+		// reroute that follows it refuses a loopback source on a non-loopback
+		// device and drops the packet.
 		matches = [][]expr.Any{{
 			&expr.Meta{
 				Key:      expr.MetaKeyOIFNAME,
@@ -1279,12 +1239,8 @@ func (r *autoRedirect) nftablesCreateUnreachable(
 	})
 }
 
-func (r *autoRedirect) nftablesResetEnabled() bool {
-	return !r.preroutingReject && (r.nfqueueEnabled || r.nftablesUnreachableFamily() != nftables.TableFamilyUnspecified)
-}
-
 func (r *autoRedirect) nftablesCreateResetReturn(nft *nftables.Conn, table *nftables.Table, chain *nftables.Chain) {
-	if !r.nftablesResetEnabled() {
+	if r.preroutingReject {
 		return
 	}
 	nft.AddRule(&nftables.Rule{
@@ -1313,9 +1269,7 @@ func (r *autoRedirect) nftablesCreateResetReject(nft *nftables.Conn, table *nfta
 			),
 		})
 	}
-	if r.nfqueueEnabled {
-		r.nftablesCreateTCPReset(nft, table, chain)
-	}
+	r.nftablesCreateTCPReset(nft, table, chain)
 }
 
 func (r *autoRedirect) nftablesCreateTCPReset(nft *nftables.Conn, table *nftables.Table, chain *nftables.Chain) {

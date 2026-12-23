@@ -273,25 +273,19 @@ func (b *Bind) unwrap(packet []byte, ep conn.Endpoint) []byte {
 	return decoded
 }
 func (b *Bind) receiver(fn conn.ReceiveFunc) conn.ReceiveFunc {
-	// Each receive function owns its scratch space; packets may grow on the wire.
-	var scratch [][]byte
-	return func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-		if len(scratch) != len(packets) {
-			scratch = make([][]byte, len(packets))
-			for i := range scratch {
-				scratch[i] = make([]byte, 65535)
-			}
-		}
-		n, err := fn(scratch, sizes, eps)
-		for i := 0; i < n; i++ {
-			if sizes[i] <= 0 || sizes[i] > len(scratch[i]) {
-				sizes[i] = 0
+	return func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
+		n, err := fn(slab, packets)
+		for i := range n {
+			packet := &packets[i]
+			if packet.Offset < 0 || packet.Size <= 0 || packet.Offset > len(slab) || packet.Size > len(slab)-packet.Offset {
+				packet.Size = 0
 				continue
 			}
-			decoded := b.unwrap(scratch[i][:sizes[i]], eps[i])
-			sizes[i] = 0
-			if len(decoded) <= len(packets[i]) {
-				sizes[i] = copy(packets[i], decoded)
+			wire := packet.Bytes(slab)
+			decoded := b.unwrap(wire, packet.Endpoint)
+			packet.Size = 0
+			if len(decoded) <= len(wire) {
+				packet.Size = copy(wire, decoded)
 			}
 		}
 		return n, err

@@ -109,28 +109,22 @@ func (b *kernelModuleBridge) run() {
 	}
 	for _, receive := range b.receive {
 		b.workers.Go(func() {
-			packets := make([][]byte, b.bind.BatchSize())
-			sizes := make([]int, len(packets))
-			sources := make([]conn.Endpoint, len(packets))
-			if _, standard := b.bind.(*conn.StdNetBind); !standard {
-				for i := range packets {
-					packets[i] = make([]byte, 65535)
-				}
-			}
+			slab := make([]byte, 2*65535)
+			packets := make([]conn.ReceivedPacket, b.bind.BatchSize())
 			for {
-				n, err := receive(packets, sizes, sources)
+				n, err := receive(slab, packets)
 				if err != nil {
 					return
 				}
 				for i := range n {
-					if sources[i] == nil || sizes[i] == 0 {
+					if packets[i].Endpoint == nil || packets[i].Size == 0 {
 						continue
 					}
-					path := b.paths[sources[i].DstToString()]
+					path := b.paths[packets[i].Endpoint.DstToString()]
 					if path == nil {
 						continue
 					}
-					if _, err = path.socket.WriteToUDPAddrPort(packets[i][:sizes[i]], path.source); err != nil && !errors.Is(err, net.ErrClosed) {
+					if _, err = path.socket.WriteToUDPAddrPort(packets[i].Bytes(slab), path.source); err != nil && !errors.Is(err, net.ErrClosed) {
 						b.endpoint.options.Logger.Debug("receive forkop-relay bridge UDP: ", err)
 					}
 				}

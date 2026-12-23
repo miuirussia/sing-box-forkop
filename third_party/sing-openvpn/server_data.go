@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/netip"
 
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 )
 
@@ -104,21 +105,27 @@ func (s *Server) WriteDataPackets(peerAddress string, packets [][]byte) error {
 	if err != nil {
 		return err
 	}
-	return s.writeDataPackets(peerAddress, packets)
+	var queue OutboundQueue
+	if s.static != nil {
+		queue, err = s.static.peerOutboundQueue(peerAddress)
+	} else {
+		queue, err = s.tls.peerOutboundQueue(peerAddress)
+	}
+	if err != nil {
+		return err
+	}
+	queue.WriteBuffers(s.newOutgoingDataBuffers(packets))
+	return nil
 }
 
-func (s *Server) writeDataPackets(peerAddress string, packets [][]byte) error {
-	if s.static != nil {
-		return s.static.WriteDataPackets(peerAddress, packets)
-	}
-	return s.tls.WriteDataPackets(peerAddress, packets)
-}
-
-func (s *Server) writeDataPacketBuffers(peerAddress string, packetBuffers []*buf.Buffer) error {
-	if s.static != nil {
-		return s.static.WriteDataPacketBuffers(peerAddress, packetBuffers)
-	}
-	return s.tls.WriteDataPacketBuffers(peerAddress, packetBuffers)
+func (s *Server) newOutgoingDataBuffers(packets [][]byte) []*buf.Buffer {
+	frontHeadroom, rearHeadroom := s.options.DataPacketHeadroom()
+	return common.Map(packets, func(packet []byte) *buf.Buffer {
+		packetBuffer := buf.NewSize(frontHeadroom + len(packet) + rearHeadroom)
+		packetBuffer.Resize(frontHeadroom, 0)
+		common.Must1(packetBuffer.Write(packet))
+		return packetBuffer
+	})
 }
 
 func (s *Server) WriteDataPacketByDestination(packet []byte) error {
@@ -133,58 +140,7 @@ func (s *Server) WriteDataPacketByDestination(packet []byte) error {
 }
 
 func (s *Server) WriteDataPacketsByDestination(packets [][]byte) ([]*RouteMissError, error) {
-	if len(packets) == 0 {
-		return nil, nil
-	}
-	err := s.requireRunning()
-	if err != nil {
-		return nil, err
-	}
-	var routeMisses []*RouteMissError
-	routeLookups := s.routes.LookupPackets(packets)
-	var currentRoute peerRoute
-	currentPackets := make([][]byte, 0, len(packets))
-	flushCurrentBatch := func() error {
-		if len(currentPackets) == 0 {
-			return nil
-		}
-		var writeErr error
-		if currentRoute.session != nil {
-			writeErr = currentRoute.session.WriteDataPackets(currentPackets)
-		} else {
-			writeErr = s.writeDataPackets(currentRoute.peerAddress, currentPackets)
-		}
-		currentPackets = currentPackets[:0]
-		return writeErr
-	}
-	for i, packet := range packets {
-		route := routeLookups[i].route
-		if !routeLookups[i].found {
-			err = flushCurrentBatch()
-			if err != nil {
-				return routeMisses, err
-			}
-			packetRouteErr := newRouteMissError(routeLookups[i].destination, packet)
-			routeMiss, isRouteMiss := packetRouteErr.(*RouteMissError)
-			if !isRouteMiss {
-				return routeMisses, packetRouteErr
-			}
-			routeMisses = append(routeMisses, routeMiss)
-			continue
-		}
-		if len(currentPackets) > 0 && route != currentRoute {
-			err = flushCurrentBatch()
-			if err != nil {
-				return routeMisses, err
-			}
-		}
-		if len(currentPackets) == 0 {
-			currentRoute = route
-		}
-		currentPackets = append(currentPackets, packet)
-	}
-	err = flushCurrentBatch()
-	return routeMisses, err
+	return s.WriteDataPacketBuffersByDestination(s.newOutgoingDataBuffers(packets))
 }
 
 func (s *Server) WriteDataPacketBuffersByDestination(packetBuffers []*buf.Buffer) ([]*RouteMissError, error) {
@@ -196,95 +152,38 @@ func (s *Server) WriteDataPacketBuffersByDestination(packetBuffers []*buf.Buffer
 		buf.ReleaseMulti(packetBuffers)
 		return nil, err
 	}
-	packets := make([][]byte, len(packetBuffers))
+	routeLookups := s.routes.LookupPackets(common.Map(packetBuffers, (*buf.Buffer).Bytes))
+	var (
+		routeMisses  []*RouteMissError
+		invalidErr   error
+		currentQueue OutboundQueue
+	)
+	currentBatch := make([]*buf.Buffer, 0, len(packetBuffers))
 	for i, packetBuffer := range packetBuffers {
-		packets[i] = packetBuffer.Bytes()
-	}
-	var routeMisses []*RouteMissError
-	routeLookups := s.routes.LookupPackets(packets)
-	var currentRoute peerRoute
-	currentPacketBuffers := make([]*buf.Buffer, 0, len(packetBuffers))
-	flushCurrentBatch := func() error {
-		if len(currentPacketBuffers) == 0 {
-			return nil
-		}
-		var writeErr error
-		if currentRoute.session != nil {
-			writeErr = currentRoute.session.WriteDataPacketBuffers(currentPacketBuffers)
-		} else {
-			writeErr = s.writeDataPacketBuffers(currentRoute.peerAddress, currentPacketBuffers)
-		}
-		currentPacketBuffers = nil
-		return writeErr
-	}
-	for i, packetBuffer := range packetBuffers {
-		route := routeLookups[i].route
-		if !routeLookups[i].found {
-			err = flushCurrentBatch()
-			if err != nil {
-				packetBuffer.Release()
-				buf.ReleaseMulti(packetBuffers[i+1:])
-				return routeMisses, err
+		routeLookup := routeLookups[i]
+		if !routeLookup.found {
+			if routeLookup.destination.IsValid() {
+				routeMisses = append(routeMisses, &RouteMissError{
+					Destination: routeLookup.destination,
+					Packet:      bytes.Clone(packetBuffer.Bytes()),
+				})
+			} else {
+				invalidErr = ErrInvalidIPPacket
 			}
-			packetRouteErr := newRouteMissError(routeLookups[i].destination, packetBuffer.Bytes())
 			packetBuffer.Release()
-			routeMiss, isRouteMiss := packetRouteErr.(*RouteMissError)
-			if !isRouteMiss {
-				buf.ReleaseMulti(packetBuffers[i+1:])
-				return routeMisses, packetRouteErr
-			}
-			routeMisses = append(routeMisses, routeMiss)
 			continue
 		}
-		if len(currentPacketBuffers) > 0 && route != currentRoute {
-			err = flushCurrentBatch()
-			if err != nil {
-				packetBuffer.Release()
-				buf.ReleaseMulti(packetBuffers[i+1:])
-				return routeMisses, err
-			}
+		if len(currentBatch) > 0 && routeLookup.route.queue != currentQueue {
+			currentQueue.WriteBuffers(currentBatch)
+			currentBatch = currentBatch[:0]
 		}
-		if len(currentPacketBuffers) == 0 {
-			currentRoute = route
-		}
-		currentPacketBuffers = append(currentPacketBuffers, packetBuffer)
+		currentQueue = routeLookup.route.queue
+		currentBatch = append(currentBatch, packetBuffer)
 	}
-	err = flushCurrentBatch()
-	return routeMisses, err
-}
-
-func newRouteMissError(destination netip.Addr, packet []byte) error {
-	if !destination.IsValid() {
-		return ErrInvalidIPPacket
+	if len(currentBatch) > 0 {
+		currentQueue.WriteBuffers(currentBatch)
 	}
-	return &RouteMissError{
-		Destination: destination,
-		Packet:      bytes.Clone(packet),
-	}
-}
-
-func (s *Server) pushIncomingDataPackets(packets []ServerDataPacket) {
-	if len(packets) == 0 {
-		return
-	}
-	packetBuffers := make([]ServerDataBuffer, 0, len(packets))
-	for _, packet := range packets {
-		if packet.PeerAddress == "" || len(packet.Payload) == 0 {
-			continue
-		}
-		packetBuffers = append(packetBuffers, ServerDataBuffer{
-			PeerAddress: packet.PeerAddress,
-			Buffer:      newDataPacketBuffer(s.options.DataChannel.PacketHeadroom, packet.Payload),
-		})
-	}
-	dropped := s.incomingDataPackets.PushBatch(packetBuffers, func(packetBuffer ServerDataBuffer) {
-		if packetBuffer.Buffer != nil {
-			packetBuffer.Buffer.Release()
-		}
-	})
-	if dropped > 0 {
-		s.droppedIncomingDataPackets.Add(dropped)
-	}
+	return routeMisses, invalidErr
 }
 
 func (s *Server) pushIncomingDataBuffers(packetBuffers []ServerDataBuffer) {
@@ -309,7 +208,7 @@ func (s *Server) prepareServerDataPlane() error {
 	if err != nil {
 		return err
 	}
-	if !pool.HasIPv4() && !pool.HasIPv6() {
+	if !pool.HasIPv4() && !pool.HasIPv6() && len(s.options.Tunnel.UserAddressPools) == 0 {
 		return nil
 	}
 	if pool.HasIPv4() {
@@ -329,6 +228,10 @@ func (s *Server) prepareServerDataPlane() error {
 				return err
 			}
 		}
+	}
+	err = pool.configureAddressRanges(s.options.Tunnel.UserAddressPools)
+	if err != nil {
+		return err
 	}
 	s.ipPool = pool
 	return nil
@@ -359,7 +262,9 @@ func (s *tlsServerSession) outgoingDataPayloads(payloads [][]byte, codec dataCod
 	)
 	outgoingPayloads := make([][][]byte, len(payloads))
 	for i, payload := range payloads {
-		outgoingPayloads[i] = [][]byte{append([]byte{}, clamp.Apply(payload)...)}
+		packet := bytes.Clone(payload)
+		clamp.ApplyInPlace(packet)
+		outgoingPayloads[i] = [][]byte{packet}
 	}
 	return outgoingPayloads
 }
@@ -410,31 +315,6 @@ func (s *tlsServerSession) acceptIncomingSources(payloads [][]byte) []bool {
 		}
 	}
 	return accepted
-}
-
-func (s *tlsServerSession) deliverIncomingPayloads(payloads [][]byte, codec dataCodec, packetHeaderSize int) {
-	parent := s.server.parent
-	dataChannelOptions := parent.options.DataChannel
-	clamp := calculateMSSClamp(
-		dataChannelOptions.MSSFix,
-		dataChannelOptions.MSSFixMode,
-		nil,
-		codec,
-		packetHeaderSize,
-		openVPNOuterTransportOverhead(parent.protocol, s.packetConnection.RemoteAddr()),
-	)
-	packets := make([]ServerDataPacket, 0, len(payloads))
-	accepted := s.acceptIncomingSources(payloads)
-	for i, payload := range payloads {
-		if !accepted[i] {
-			continue
-		}
-		packets = append(packets, ServerDataPacket{
-			PeerAddress: s.peerAddress,
-			Payload:     clamp.Apply(payload),
-		})
-	}
-	parent.pushIncomingDataPackets(packets)
 }
 
 func (s *tlsServerSession) deliverIncomingBuffers(payloadBuffers []*buf.Buffer, codec dataCodec, packetHeaderSize int) {

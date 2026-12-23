@@ -10,6 +10,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/json/badoption"
 
 	"golang.org/x/net/idna"
 )
@@ -56,10 +57,22 @@ func ToOptions(reader io.Reader) ([]option.HeadlessRule, error) {
 		})
 	}
 	if len(prefixes) > 0 {
+		parsed := make([]*badoption.Prefixable, 0, len(prefixes))
+		for _, value := range prefixes {
+			prefix, err := netip.ParsePrefix(value)
+			if err != nil {
+				address, err := netip.ParseAddr(value)
+				if err != nil {
+					return nil, err
+				}
+				prefix = netip.PrefixFrom(address, address.BitLen())
+			}
+			parsed = append(parsed, new(badoption.Prefixable(prefix)))
+		}
 		rules = append(rules, option.HeadlessRule{
 			Type: C.RuleTypeDefault,
 			DefaultOptions: option.DefaultHeadlessRule{
-				IPCIDR: prefixes,
+				IPCIDR: parsed,
 			},
 		})
 	}

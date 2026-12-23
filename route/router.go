@@ -4,7 +4,7 @@ import (
 	"context"
 	"os"
 	"runtime"
-	"slices"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,60 +29,66 @@ import (
 var _ adapter.Router = (*Router)(nil)
 
 type Router struct {
-	ctx                          context.Context
-	logger                       log.ContextLogger
-	inbound                      adapter.InboundManager
-	outbound                     adapter.OutboundManager
-	dns                          adapter.DNSRouter
-	dnsTransport                 adapter.DNSTransportManager
-	connection                   adapter.ConnectionManager
-	network                      adapter.NetworkManager
-	defaultOutbound              adapter.Outbound
-	httpClientManager            adapter.HTTPClientManager
-	rules                        []adapter.Rule
-	ruleOptions                  []option.Rule
-	final                        string
-	needFindProcess              bool
-	needFindNeighbor             bool
-	leaseFiles                   []string
-	ruleSets                     []adapter.RuleSet
-	ruleSetMap                   map[string]adapter.RuleSet
-	ruleSetUpdater               *R.RuleSetUpdater
-	processSearcher              process.Searcher
-	processCache                 *freelru.Cache[processCacheKey, processCacheEntry]
-	neighborResolver             adapter.NeighborResolver
-	pauseManager                 pause.Manager
-	trackers                     []adapter.ConnectionTracker
-	platformInterface            adapter.PlatformInterface
-	started                      chan struct{}
-	ruleSetNeedFindProcess       atomic.Bool
-	ruleSetNeedFindProcessAccess sync.Mutex
-	hasUpdatableRuleSet          bool
-	snifferPanics                snifferPanicLog
+	defaultOutbound               adapter.Outbound
+	ruleOptions                   []option.Rule
+	final                         string
+	started                       chan struct{}
+	snifferPanics                 snifferPanicLog
+	ctx                           context.Context
+	logger                        log.ContextLogger
+	inbound                       adapter.InboundManager
+	outbound                      adapter.OutboundManager
+	dns                           adapter.DNSRouter
+	dnsTransport                  adapter.DNSTransportManager
+	connection                    adapter.ConnectionManager
+	network                       adapter.NetworkManager
+	httpClientManager             adapter.HTTPClientManager
+	rules                         []adapter.Rule
+	staticFindProcessLevel        process.FindLevel
+	ruleSetFindProcessLevel       atomic.Uint32
+	ruleSetFindProcessLevelAccess sync.Mutex
+	hasUpdatableRuleSet           bool
+	needFindNeighbor              bool
+	leaseFiles                    []string
+	ruleSets                      []adapter.RuleSet
+	ruleSetMap                    map[string]adapter.RuleSet
+	ruleSetUpdater                *R.RuleSetUpdater
+	processSearcher               process.Searcher
+	processCache                  *freelru.Cache[processCacheKey, processCacheEntry]
+	neighborResolver              adapter.NeighborResolver
+	pauseManager                  pause.Manager
+	trackers                      []adapter.ConnectionTracker
+	platformInterface             adapter.PlatformInterface
 }
 
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions) *Router {
 	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
+	var findProcessLevel process.FindLevel
+	if options.FindProcess || hasRule(options.Rules, isProcessPathRule) || hasDNSRule(dnsOptions.Rules, isProcessPathDNSRule) {
+		findProcessLevel = process.FindLevelPath
+	} else if hasRule(options.Rules, isProcessOwnerRule) || hasDNSRule(dnsOptions.Rules, isProcessOwnerDNSRule) || C.IsAndroid && platformInterface != nil {
+		findProcessLevel = process.FindLevelOwner
+	}
 	return &Router{
-		ctx:               ctx,
-		logger:            logFactory.NewLogger("router"),
-		inbound:           service.FromContext[adapter.InboundManager](ctx),
-		outbound:          service.FromContext[adapter.OutboundManager](ctx),
-		dns:               service.FromContext[adapter.DNSRouter](ctx),
-		dnsTransport:      service.FromContext[adapter.DNSTransportManager](ctx),
-		connection:        service.FromContext[adapter.ConnectionManager](ctx),
-		network:           service.FromContext[adapter.NetworkManager](ctx),
-		httpClientManager: service.FromContext[adapter.HTTPClientManager](ctx),
-		rules:             make([]adapter.Rule, 0, len(options.Rules)),
-		ruleOptions:       options.Rules,
-		final:             options.Final,
-		ruleSetMap:        make(map[string]adapter.RuleSet),
-		needFindProcess:   hasRule(options.Rules, isProcessRule) || hasDNSRule(dnsOptions.Rules, isProcessDNSRule) || options.FindProcess || C.IsAndroid && platformInterface != nil,
-		needFindNeighbor:  hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
-		leaseFiles:        options.DHCPLeaseFiles,
-		pauseManager:      service.FromContext[pause.Manager](ctx),
-		platformInterface: service.FromContext[adapter.PlatformInterface](ctx),
-		started:           make(chan struct{}),
+		ruleOptions:            options.Rules,
+		final:                  options.Final,
+		started:                make(chan struct{}),
+		ctx:                    ctx,
+		logger:                 logFactory.NewLogger("router"),
+		inbound:                service.FromContext[adapter.InboundManager](ctx),
+		outbound:               service.FromContext[adapter.OutboundManager](ctx),
+		dns:                    service.FromContext[adapter.DNSRouter](ctx),
+		dnsTransport:           service.FromContext[adapter.DNSTransportManager](ctx),
+		connection:             service.FromContext[adapter.ConnectionManager](ctx),
+		network:                service.FromContext[adapter.NetworkManager](ctx),
+		httpClientManager:      service.FromContext[adapter.HTTPClientManager](ctx),
+		rules:                  make([]adapter.Rule, 0, len(options.Rules)),
+		ruleSetMap:             make(map[string]adapter.RuleSet),
+		staticFindProcessLevel: findProcessLevel,
+		needFindNeighbor:       hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
+		leaseFiles:             options.DHCPLeaseFiles,
+		pauseManager:           service.FromContext[pause.Manager](ctx),
+		platformInterface:      platformInterface,
 	}
 }
 
@@ -196,12 +202,19 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 					return nil
 				})
 			}
-			ruleSetStartGroup.Concurrency(5)
+			if C.IsIos {
+				ruleSetStartGroup.Concurrency(1)
+			} else {
+				ruleSetStartGroup.Concurrency(5)
+			}
 			ruleSetStartGroup.FastFail()
 			err := ruleSetStartGroup.Run(r.ctx)
 			monitor.Finish()
 			if err != nil {
 				return err
+			}
+			if C.IsIos {
+				debug.FreeOSMemory()
 			}
 		}
 		if startContext != nil {
@@ -214,10 +227,10 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		r.network.Initialize(r.ruleSets)
 		for _, ruleSet := range r.ruleSets {
 			ruleSet.RegisterCallback(func(adapter.RuleSet) {
-				r.updateRuleSetNeedFindProcess()
+				r.updateRuleSetFindProcessLevel()
 			})
 		}
-		r.updateRuleSetNeedFindProcess()
+		r.updateRuleSetFindProcessLevel()
 		if r.NeedFindProcess() || r.hasUpdatableRuleSet {
 			if r.platformInterface != nil && r.platformInterface.UsePlatformConnectionOwnerFinder() {
 				r.processSearcher = newPlatformSearcher(r.platformInterface)
@@ -307,15 +320,28 @@ func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {
 }
 
 func (r *Router) NeedFindProcess() bool {
-	return r.needFindProcess || r.ruleSetNeedFindProcess.Load()
+	return r.findProcessLevel() != process.FindLevelNone
 }
 
-func (r *Router) updateRuleSetNeedFindProcess() {
-	r.ruleSetNeedFindProcessAccess.Lock()
-	defer r.ruleSetNeedFindProcessAccess.Unlock()
-	r.ruleSetNeedFindProcess.Store(slices.ContainsFunc(r.ruleSets, func(ruleSet adapter.RuleSet) bool {
-		return ruleSet.Metadata().ContainsProcessRule
-	}))
+func (r *Router) findProcessLevel() process.FindLevel {
+	return max(r.staticFindProcessLevel, process.FindLevel(r.ruleSetFindProcessLevel.Load()))
+}
+
+func (r *Router) updateRuleSetFindProcessLevel() {
+	r.ruleSetFindProcessLevelAccess.Lock()
+	defer r.ruleSetFindProcessLevelAccess.Unlock()
+	level := process.FindLevelNone
+	for _, ruleSet := range r.ruleSets {
+		metadata := ruleSet.Metadata()
+		if metadata.ContainsProcessPathRule {
+			level = process.FindLevelPath
+			break
+		}
+		if metadata.ContainsProcessOwnerRule {
+			level = process.FindLevelOwner
+		}
+	}
+	r.ruleSetFindProcessLevel.Store(uint32(level))
 }
 
 func (r *Router) NeedFindNeighbor() bool {

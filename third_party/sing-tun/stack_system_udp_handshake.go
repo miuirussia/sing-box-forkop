@@ -47,10 +47,12 @@ func (w *systemUDPHandshake) HandshakeFailure(err error) error {
 	switch header.IPVersion(packet) {
 	case header.IPv4Version:
 		ip := header.IPv4(packet)
-		reply, ok = buildRejectICMPv4(ip, header.ICMPv4PortUnreachable, ip.DestinationAddr(), w.writeback.ReturnHeadroom())
+		reply = buildICMPv4Error(ip, ICMPErrorPortUnreachable, ip.DestinationAddr(), 0, w.writeback.ReturnHeadroom())
+		ok = true
 	case header.IPv6Version:
 		ip := header.IPv6(packet)
-		reply, ok = buildRejectICMPv6(ip, header.ICMPv6PortUnreachable, ip.DestinationAddr(), w.writeback.ReturnHeadroom())
+		reply = buildICMPv6Error(ip, ICMPErrorPortUnreachable, ip.DestinationAddr(), 0, w.writeback.ReturnHeadroom())
+		ok = true
 	}
 	if !ok {
 		return nil

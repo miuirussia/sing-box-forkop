@@ -49,3 +49,23 @@ func writeAndWaitAck(ctx context.Context, conn *net.TCPConn, payload []byte, fal
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func (c *Conn) waitForSend() error {
+	for {
+		pending, err := control.Conn0(c.tcpConn, func(fd uintptr) (bool, error) {
+			info, err := unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
+			if err != nil {
+				return false, err
+			}
+			return info.Notsent_bytes != 0, nil
+		})
+		if err != nil || !pending {
+			return err
+		}
+		select {
+		case <-c.ctx.Done():
+			return c.ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+}

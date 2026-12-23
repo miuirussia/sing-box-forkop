@@ -17,7 +17,8 @@ type Client struct {
 	lifecycle      clientLifecycle
 	dataPlane      clientDataPlane
 	authentication clientAuthenticationSession
-	tunnel         clientTunnelState
+	tunnel         atomic.Pointer[clientTunnel]
+	dispatcher     clientTunnelConfigurationDispatcher
 }
 
 type clientLifecycle struct {
@@ -25,7 +26,6 @@ type clientLifecycle struct {
 	closeOnce        sync.Once
 	started          bool
 	closed           bool
-	suspended        atomic.Bool
 	resumed          chan struct{}
 	stateChanged     chan struct{}
 	terminalError    error
@@ -37,19 +37,12 @@ type clientLifecycle struct {
 	closeErr         error
 }
 
-type clientAuthenticationSession struct {
-	access                      sync.Mutex
-	updated                     chan struct{}
-	pendingChallenge            *pendingChallengeState
-	staged                      stagedCredentials
-	sentChallengeResponse       bool
-	previousAuthenticationError string
-	closed                      bool
-}
-
 func NewClient(options ClientOptions) (*Client, error) {
 	if options.Context == nil {
 		options.Context = context.Background()
+	}
+	if options.IncomingPacketHeadroom == nil {
+		options.IncomingPacketHeadroom = func() int { return 0 }
 	}
 	remotes, err := resolveClientRemotes(&options)
 	if err != nil {
@@ -133,6 +126,8 @@ func NewClient(options ClientOptions) (*Client, error) {
 			stateChanged: make(chan struct{}),
 		},
 		dataPlane: clientDataPlane{
+			options:                options.DataChannel,
+			incomingPacketHeadroom: options.IncomingPacketHeadroom,
 			allowCompressionPolicy: allowCompressionPolicyValue,
 			compression:            compressionSettingsValue,
 			incomingDataPackets:    newDataPacketQueueWithCapacity[*buf.Buffer](dataPacketQueueCapacity),
@@ -140,23 +135,16 @@ func NewClient(options ClientOptions) (*Client, error) {
 		authentication: clientAuthenticationSession{
 			updated: make(chan struct{}),
 		},
-		tunnel: clientTunnelState{
-			configuration: buildInitialTunnelConfiguration(options),
-			dispatcher: clientTunnelConfigurationDispatcher{
-				wake: make(chan struct{}, 1),
-			},
-		},
 	}
-	client.dataPlane.framing.Store(newDataChannelFraming(compressionSettingsValue, options.DataChannel.Fragment, allowCompressionPolicyValue))
-	client.dataPlane.incomingPacketDropLog.logger = options.Logger
-	client.dataPlane.incomingPacketDropLog.ctx = options.Context
-	client.dataPlane.outgoingPacketDropLog.logger = options.Logger
-	client.dataPlane.outgoingPacketDropLog.ctx = options.Context
 	// Read here too: sing-box check builds a client and never starts it.
 	err = client.checkSessionMaterial()
 	if err != nil {
 		return nil, err
 	}
+	if options.OnTunnelConfiguration != nil {
+		client.dispatcher.ready = sync.NewCond(&sync.Mutex{})
+	}
+	client.tunnel.Store(&clientTunnel{configuration: buildInitialTunnelConfiguration(options)})
 	return client, nil
 }
 
@@ -180,7 +168,9 @@ func (c *Client) Start() error {
 	c.lifecycle.supervisorDone = make(chan struct{})
 	c.lifecycle.started = true
 	c.lifecycle.access.Unlock()
-	c.startTunnelConfigurationDispatcher()
+	if c.options.OnTunnelConfiguration != nil {
+		go c.dispatcher.run(c.options.OnTunnelConfiguration, c.failSessionForTunnelConfiguration)
+	}
 	go c.runSupervisor(supervisorContext)
 	return nil
 }
@@ -216,11 +206,10 @@ func (c *Client) WaitReady(ctx context.Context) error {
 
 func (c *Client) Suspend() {
 	c.lifecycle.access.Lock()
-	if c.lifecycle.suspended.Load() || c.lifecycle.closed {
+	if c.lifecycle.resumed != nil || c.lifecycle.closed {
 		c.lifecycle.access.Unlock()
 		return
 	}
-	c.lifecycle.suspended.Store(true)
 	c.lifecycle.resumed = make(chan struct{})
 	session := c.lifecycle.currentSession
 	c.lifecycle.access.Unlock()
@@ -230,16 +219,11 @@ func (c *Client) Suspend() {
 }
 
 func (c *Client) Resume() {
-	if !c.lifecycle.suspended.Load() {
-		return
-	}
 	c.lifecycle.access.Lock()
-	if !c.lifecycle.suspended.Load() {
-		c.lifecycle.access.Unlock()
-		return
+	if c.lifecycle.resumed != nil {
+		close(c.lifecycle.resumed)
+		c.lifecycle.resumed = nil
 	}
-	c.lifecycle.suspended.Store(false)
-	close(c.lifecycle.resumed)
 	c.lifecycle.access.Unlock()
 }
 
@@ -266,21 +250,14 @@ func (c *Client) Close() error {
 		currentSession = c.lifecycle.currentSession
 		c.lifecycle.currentSession = nil
 		c.lifecycle.access.Unlock()
-		c.authentication.access.Lock()
-		c.authentication.pendingChallenge = nil
-		c.authentication.closed = true
-		c.signalChallengeUpdatedLocked()
-		c.authentication.access.Unlock()
-		c.stopTunnelConfigurationDispatcher()
+		c.authentication.close()
+		c.dispatcher.stop()
 		if currentSession != nil {
 			c.lifecycle.closeErr = currentSession.Close()
 		}
 		if supervisorDone != nil {
 			<-supervisorDone
 		}
-		c.dataPlane.incomingDataPackets.Drain(func(packetBuffer *buf.Buffer) {
-			packetBuffer.Release()
-		})
 	})
 	return c.lifecycle.closeErr
 }

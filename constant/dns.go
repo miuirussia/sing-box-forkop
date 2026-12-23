@@ -29,6 +29,8 @@ const (
 	DNSTypeMDNS        = "mdns"
 	DNSTypeTailscale   = "tailscale"
 	DNSTypeFallback    = "fallback"
+	DNSTypeIKEv2       = "ikev2"
+	DNSTypeSSTP        = "sstp"
 	DNSTypeOpenConnect = "openconnect"
 	DNSTypeOpenVPN     = "openvpn"
 )

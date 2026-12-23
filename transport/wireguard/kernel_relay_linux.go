@@ -296,17 +296,10 @@ func (r *kernelUDPRelay) rebindPeer(destination *M.Socksaddr) error {
 }
 
 func (r *kernelUDPRelay) receivePackets(receive conn.ReceiveFunc) {
-	batchSize := r.bind.BatchSize()
-	packets := make([][]byte, batchSize)
-	sizes := make([]int, batchSize)
-	sources := make([]conn.Endpoint, batchSize)
-	if _, isStandardBind := r.bind.(*conn.StdNetBind); !isStandardBind {
-		for i := range packets {
-			packets[i] = make([]byte, 65535)
-		}
-	}
+	slab := make([]byte, 2*65535)
+	packets := make([]conn.ReceivedPacket, r.bind.BatchSize())
 	for {
-		count, err := receive(packets, sizes, sources)
+		count, err := receive(slab, packets)
 		if err != nil {
 			if !errors.Is(err, net.ErrClosed) {
 				r.endpoint.options.Logger.Debug("receive relay UDP: ", err)
@@ -314,17 +307,17 @@ func (r *kernelUDPRelay) receivePackets(receive conn.ReceiveFunc) {
 			return
 		}
 		for i := range count {
-			if sizes[i] == 0 || sources[i] == nil {
+			if packets[i].Size == 0 || packets[i].Endpoint == nil {
 				continue
 			}
-			peer := r.peers[sources[i].DstToString()]
+			peer := r.peers[packets[i].Endpoint.DstToString()]
 			if peer == nil {
 				continue
 			}
 			if r.detour != nil {
 				peer.handshakePending.Store(false)
 			}
-			_, err = peer.local.WriteToUDPAddrPort(packets[i][:sizes[i]], r.kernelAddress)
+			_, err = peer.local.WriteToUDPAddrPort(packets[i].Bytes(slab), r.kernelAddress)
 			if err != nil && !errors.Is(err, net.ErrClosed) {
 				r.endpoint.options.Logger.Debug("write relay loopback UDP: ", err)
 			}

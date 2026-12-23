@@ -42,9 +42,15 @@ fi
 # A package carries the release a build is or follows, X.Y.Z-rN for X.Y.Z-rN+K
 # too: neither opkg nor apk can order a build between two releases.
 PACKAGE_VERSION=${VERSION%%+*}
-if ! [[ "$PACKAGE_VERSION" =~ ^[0-9]+(\.[0-9]+)*(-r[0-9]+)?$ ]]; then
-  echo "$0: version $VERSION is not X.Y.Z-rN or X.Y.Z-rN+K" >&2
+if ! [[ "$PACKAGE_VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-(alpha|beta|rc)\.([0-9]+))?(-r[0-9]+)?$ ]]; then
+  echo "$0: invalid package version $VERSION" >&2
   exit 2
+fi
+IPK_VERSION=$PACKAGE_VERSION
+APK_VERSION=$PACKAGE_VERSION
+if [ -n "${BASH_REMATCH[2]}" ]; then
+  IPK_VERSION="${BASH_REMATCH[1]}~${BASH_REMATCH[3]}.${BASH_REMATCH[4]}${BASH_REMATCH[5]}"
+  APK_VERSION="${BASH_REMATCH[1]}_${BASH_REMATCH[3]}${BASH_REMATCH[4]}${BASH_REMATCH[5]}"
 fi
 : "${SOURCE_DATE_EPOCH:=$(git -C "$PROJECT" log -1 --format=%ct)}"
 
@@ -93,7 +99,7 @@ build_ipk() {
   installed_size=$(du -sb "$ROOT" | cut -f1)
   cat > "$control/control" <<EOF
 Package: $PACKAGE
-Version: $PACKAGE_VERSION
+Version: $IPK_VERSION
 Depends: $(comma_list "${DEPENDS[@]}")
 Provides: sing-box
 Conflicts: $(comma_list "${CONFLICTS[@]}")
@@ -136,7 +142,7 @@ build_apk() {
   pin_mtimes "$ROOT"
   apk --root "$apk_root" mkpkg \
     --info "name:$PACKAGE" \
-    --info "version:$PACKAGE_VERSION" \
+    --info "version:$APK_VERSION" \
     --info "description:$DESCRIPTION" \
     --info "arch:$ARCHITECTURE" \
     --info "license:$LICENSE" \
@@ -144,7 +150,7 @@ build_apk() {
     --info "url:$URL" \
     --info "maintainer:$MAINTAINER" \
     --info "depends:${DEPENDS[*]}" \
-    --info "provides:sing-box=$PACKAGE_VERSION" \
+    --info "provides:sing-box=$APK_VERSION" \
     --info "replaces:${CONFLICTS[*]}" \
     --info "provider-priority:100" \
     --script "post-install:$PROJECT/release/config/openwrt.postinst" \

@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	ovpn "github.com/sagernet/sing-openvpn"
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -89,6 +90,9 @@ func startServerWithClient(t *testing.T, username string) (*ServerEndpoint, *use
 			}
 			return nil
 		}
+	}
+	serverOptions.NewOutboundQueue = func(write func([]*buf.Buffer)) ovpn.OutboundQueue {
+		return &userTestOutboundQueue{write: write}
 	}
 	server, err := ovpn.NewServer(serverOptions)
 	if err != nil {
@@ -177,3 +181,8 @@ func TestServerRoutesClientTrafficAsItsUser(t *testing.T) {
 		})
 	}
 }
+
+type userTestOutboundQueue struct{ write func([]*buf.Buffer) }
+
+func (q *userTestOutboundQueue) WriteBuffers(buffers []*buf.Buffer) { q.write(buffers) }
+func (q *userTestOutboundQueue) Close() error                       { return nil }

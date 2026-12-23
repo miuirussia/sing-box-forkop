@@ -51,9 +51,9 @@ func (d *fragmentSystemDevice) Write(b []byte) (int, error) {
 	}
 }
 
-func (*fragmentSystemDevice) Name() (string, error)                { return "fragment-test", nil }
-func (*fragmentSystemDevice) Start() error                         { return nil }
-func (*fragmentSystemDevice) UpdateRouteOptions(tun.Options) error { return nil }
+func (*fragmentSystemDevice) Name() (string, error)           { return "fragment-test", nil }
+func (*fragmentSystemDevice) Start() error                    { return nil }
+func (*fragmentSystemDevice) UpdateOptions(tun.Options) error { return nil }
 func (d *fragmentSystemDevice) Close() error {
 	d.once.Do(func() { close(d.done) })
 	return nil

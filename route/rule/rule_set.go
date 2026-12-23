@@ -32,7 +32,7 @@ func extractIPSetFromRule(rawRule adapter.HeadlessRule) []*netipx.IPSet {
 		return common.FlatMap(rule.destinationIPCIDRItems, func(rawItem RuleItem) []*netipx.IPSet {
 			switch item := rawItem.(type) {
 			case *IPCIDRItem:
-				return []*netipx.IPSet{item.ipSet}
+				return []*netipx.IPSet{item.ipSet.IPSet()}
 			default:
 				return nil
 			}
@@ -60,8 +60,12 @@ func HasHeadlessRule(rules []option.HeadlessRule, cond func(rule option.DefaultH
 	return false
 }
 
-func isProcessHeadlessRule(rule option.DefaultHeadlessRule) bool {
-	return len(rule.ProcessName) > 0 || len(rule.ProcessPath) > 0 || len(rule.ProcessPathRegex) > 0 || len(rule.PackageName) > 0 || len(rule.PackageNameRegex) > 0
+func isProcessOwnerHeadlessRule(rule option.DefaultHeadlessRule) bool {
+	return len(rule.PackageName) > 0 || len(rule.PackageNameRegex) > 0
+}
+
+func isProcessPathHeadlessRule(rule option.DefaultHeadlessRule) bool {
+	return len(rule.ProcessName) > 0 || len(rule.ProcessPath) > 0 || len(rule.ProcessPathRegex) > 0
 }
 
 func isWIFIHeadlessRule(rule option.DefaultHeadlessRule) bool {
@@ -87,7 +91,8 @@ func isNonIPCIDRHeadlessRule(rule option.DefaultHeadlessRule) bool {
 
 func buildRuleSetMetadata(headlessRules []option.HeadlessRule) adapter.RuleSetMetadata {
 	return adapter.RuleSetMetadata{
-		ContainsProcessRule:      HasHeadlessRule(headlessRules, isProcessHeadlessRule),
+		ContainsProcessOwnerRule: HasHeadlessRule(headlessRules, isProcessOwnerHeadlessRule),
+		ContainsProcessPathRule:  HasHeadlessRule(headlessRules, isProcessPathHeadlessRule),
 		ContainsWIFIRule:         HasHeadlessRule(headlessRules, isWIFIHeadlessRule),
 		ContainsIPCIDRRule:       HasHeadlessRule(headlessRules, isIPCIDRHeadlessRule),
 		ContainsDNSQueryTypeRule: HasHeadlessRule(headlessRules, isDNSQueryTypeHeadlessRule),

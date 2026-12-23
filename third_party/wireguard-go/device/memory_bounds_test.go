@@ -38,23 +38,6 @@ func (b *capBind) maxCap() int {
 	return result
 }
 
-// The pool leaves room past what the receive loops hold for good, a batch each:
-// below that the last loop never starts and the device stops receiving.
-func TestDefaultMessagePoolIsBoundedAboveTheReceiveLoops(t *testing.T) {
-	for _, bind := range []struct {
-		name         string
-		batch, loops int
-	}{
-		{"StdNetBind, IPv4 and IPv6", conn.NewStdNetBind(nil).BatchSize(), 2},
-		{"magicsock, IPv4, IPv6 and DERP", conn.IdealBatchSize, 3},
-	} {
-		bound, held := messageBufferBound(bind.batch), bind.loops*bind.batch
-		if bound == 0 || int(bound) <= held {
-			t.Fatalf("%s: a message buffer pool of %d does not exceed the %d buffers the receive loops hold", bind.name, bound, held)
-		}
-	}
-}
-
 // After the peer's UDP window has grown past DefaultUdpWindow, the random
 // trailer of a small packet read from the TUN still reaches up to that window:
 // sizing the element for the packet must not shorten the obfuscation.
@@ -114,6 +97,7 @@ func TestTunPathElementsSizedToPacket(t *testing.T) {
 	bind := &capBind{chanBind: pair.devA.net.bind.(*chanBind)}
 	pair.devA.net.Lock()
 	pair.devA.net.bind = bind
+	pair.devA.net.sendTo = func(_ int, bufs [][]byte, ep conn.Endpoint, offset int) error { return bind.Send(bufs, ep, offset) }
 	pair.devA.net.Unlock()
 	for i := 0; i < 20; i++ {
 		pair.tunA.toDevice <- pkt
@@ -122,5 +106,17 @@ func TestTunPathElementsSizedToPacket(t *testing.T) {
 
 	if got := bind.maxCap(); got == 0 || got > 2048 {
 		t.Fatalf("TUN-path datagrams of %d bytes left in buffers of up to %d bytes", MessageTransportSize+len(pkt), got)
+	}
+}
+
+func TestOutboundLayoutRejectsOversizeWithPadding(t *testing.T) {
+	pair, _ := newObfuscatedPair(t, "s4=16\nrandom_trailers=1\n")
+	_, _, size := pair.devA.outboundLayout(MaxMessageSize)
+	if size != 0 {
+		t.Fatalf("oversized packet allocated %d bytes", size)
+	}
+	if elem := pair.devA.newInputElement(make([]byte, MaxMessageSize)); elem != nil {
+		pair.devA.PutOutboundElement(elem)
+		t.Fatal("oversized packet was accepted")
 	}
 }

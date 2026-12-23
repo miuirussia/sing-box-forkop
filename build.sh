@@ -24,7 +24,7 @@ REQUIRED_TAGS=(with_clash_api with_utls badlinkname tfogo_checklinkname0)
 OPTIONAL_TAGS=(
   with_gvisor with_quic with_wireguard with_openvpn with_trusttunnel
   with_vmess with_snell with_ssh with_shadowtls with_tor with_anytls
-  with_tailscale with_naive with_openconnect with_mieru
+  with_tailscale with_naive with_openconnect with_mieru with_ikev2 with_sstp
 )
 BASE_TAGS=(
   with_gvisor with_quic with_wireguard with_openvpn with_trusttunnel
@@ -280,7 +280,7 @@ version_from_git() {
     return
   fi
   release=$(git -C "$PROJECT" describe --tags --abbrev=0 --match 'v*-r[0-9]*' 2>/dev/null || true)
-  base=$(git -C "$PROJECT" describe --tags --abbrev=0 --match 'v[0-9]*' --exclude 'v*-*' 2>/dev/null || true)
+  base=$(git -C "$PROJECT" describe --tags --abbrev=0 --match 'v[0-9]*' --exclude 'v*-r[0-9]*' 2>/dev/null || true)
   if [ -n "$release" ] && { [ -z "$base" ] || [ "${release%-r*}" = "$base" ]; }; then
     count=$(git -C "$PROJECT" rev-list --count "$release..HEAD")
     printf '%s+%s\n' "${release#v}" "$count"

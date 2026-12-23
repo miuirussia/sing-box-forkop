@@ -6,6 +6,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/phobos"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service/pause"
 	"io"
 	"net"
 	"net/netip"
@@ -14,16 +20,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/sagernet/gvisor/pkg/tcpip"
-	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
-	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv4"
-	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-box/transport/phobos"
-	"github.com/sagernet/sing/common/logger"
-	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/service/pause"
 )
 
 // This test uses the unmodified upstream executable and real WireGuard crypto.
@@ -115,8 +111,8 @@ func TestPhobosInterop(t *testing.T) {
 				}
 				client := startTestEndpoint(t, EndpointOptions{Context: ctx, Logger: logger.NOP(), Dialer: clientDialer, MTU: 1280, Address: []netip.Prefix{netip.MustParsePrefix("10.77.0.2/32")}, PrivateKey: clientPrivate, Phobos: o, Peers: []PeerOptions{{Endpoint: M.ParseSocksaddrHostPort(host, obfuscatorPort), PublicKey: serverPublic, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.77.0.1/32")}}}}, partial == 16)
 				s := server.tunDevice.(*stackDevice).stack
-				addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 77, 0, 1}), Port: 12345}
-				listener, err := gonet.ListenTCP(s, addr, ipv4.ProtocolNumber)
+				addr := netip.MustParseAddrPort("10.77.0.1:12345")
+				listener, err := s.ListenTCP(addr)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -145,7 +141,7 @@ func TestPhobosInterop(t *testing.T) {
 				if _, err = io.ReadFull(tcpConn, got); err != nil || !bytes.Equal(got, payload) {
 					t.Fatalf("TCP echo: %v", err)
 				}
-				udpServer, err := gonet.DialUDP(s, &addr, nil, ipv4.ProtocolNumber)
+				udpServer, err := s.ListenUDP(addr)
 				if err != nil {
 					t.Fatal(err)
 				}

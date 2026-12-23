@@ -66,6 +66,7 @@ func TestScopedTCPRecoveryStopsWithUnrelatedDeadUDP(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		member.(*proxyHTTP.Outbound).Adapter = outboundAdapter.NewAdapterWithDialerOptions("http", member.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: external.Tag()}, N.NetworkTCP)
 		var udpAttempts atomic.Int32
 		dead := &udpProbeTestOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("dead-udp", false), beforeUDP: func(context.Context, M.Socksaddr) error {
 			udpAttempts.Add(1)
@@ -363,6 +364,7 @@ func TestScopedRecoveryCoalescesFullCheckWithoutBroadeningRetries(t *testing.T) 
 				manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
 				member := newFallbackHealthTestOutbound("affected-tcp", true)
 				member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: "External"}, N.NetworkTCP)
+
 				var udpAttempts atomic.Int32
 				dead := &udpProbeTestOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("dead-udp", false), beforeUDP: func(context.Context, M.Socksaddr) error {
 					udpAttempts.Add(1)

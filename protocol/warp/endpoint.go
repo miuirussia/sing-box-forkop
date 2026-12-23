@@ -161,7 +161,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 					Address:   peerAddress,
 					Port:      peerPort,
 					PublicKey: strings.TrimSpace(peer.PublicKey),
-					AllowedIPs: badoption.Listable[netip.Prefix]{
+					AllowedIPs: option.LegacyListable[netip.Prefix]{
 						netip.MustParsePrefix("0.0.0.0/0"),
 						netip.MustParsePrefix("::/0"),
 					},

@@ -2,6 +2,7 @@ package geodata
 
 import (
 	"bytes"
+	"net/netip"
 	"slices"
 	"testing"
 
@@ -78,11 +79,11 @@ func TestExportGeoIP(t *testing.T) {
 	ipv4 := append(message(1, []byte{192, 0, 2, 7}), uintField(2, 24)...)
 	ipv6 := append(message(1, []byte{0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), uintField(2, 32)...)
 	rule := exportRule(t, "geoip", geoEntry("test", ipv4, ipv6), "test")
-	if len(rule.IPCIDR) != 2 || rule.IPCIDR[0] != "192.0.2.0/24" || rule.IPCIDR[1] != "2001:db8::/32" {
+	if len(rule.IPCIDR) != 2 || rule.IPCIDR[0].Build(netip.Prefix{}).String() != "192.0.2.0/24" || rule.IPCIDR[1].Build(netip.Prefix{}).String() != "2001:db8::/32" {
 		t.Fatalf("invalid IP ranges: %v", rule.IPCIDR)
 	}
 	zero := exportRule(t, "geoip", geoEntry("all", message(1, []byte{0, 0, 0, 0})), "all")
-	if len(zero.IPCIDR) != 1 || zero.IPCIDR[0] != "0.0.0.0/0" {
+	if len(zero.IPCIDR) != 1 || zero.IPCIDR[0].Build(netip.Prefix{}).String() != "0.0.0.0/0" {
 		t.Fatalf("lost /0: %v", zero.IPCIDR)
 	}
 }

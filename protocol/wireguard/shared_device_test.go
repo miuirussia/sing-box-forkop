@@ -50,7 +50,7 @@ func sampleDeviceConfiguration() deviceConfiguration {
 				Address:    "203.0.113.1",
 				Port:       51820,
 				PublicKey:  "server-key",
-				AllowedIPs: badoption.Listable[netip.Prefix]{netip.MustParsePrefix("0.0.0.0/0")},
+				AllowedIPs: option.LegacyListable[netip.Prefix]{netip.MustParsePrefix("0.0.0.0/0")},
 			}},
 		},
 		Amnezia: &wireguard.AmneziaOptions{JC: 5, S4: 12},
