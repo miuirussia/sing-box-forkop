@@ -44,6 +44,7 @@ var _ adapter.LifecycleService = (*Server)(nil)
 
 type Server struct {
 	warpScanAccess sync.Mutex
+	warpJunk       warpJunkJobs
 	ctx            context.Context
 	cancel         context.CancelFunc
 	network        adapter.NetworkManager
@@ -270,6 +271,7 @@ func (s *Server) close() error {
 	if s.autodetect != nil {
 		s.autodetect.close()
 	}
+	s.warpJunk.close()
 	return common.Close(
 		common.PtrOrNil(s.httpServer),
 	)

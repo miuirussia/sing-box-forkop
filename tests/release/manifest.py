@@ -61,6 +61,11 @@ class PrereleaseVersions(unittest.TestCase):
             with tarfile.open(fileobj=io.BytesIO(data)) as archive:
                 recorded = archive.extractfile("./usr/share/sing-box-forkop/version").read().decode()
                 self.assertEqual(recorded, version + "\n")
+                for notice in ("LICENSE", "LICENSE.payloadGen"):
+                    with self.subTest(notice=notice):
+                        shipped = archive.extractfile(
+                            f"./usr/share/licenses/sing-box/warpsignature/{notice}").read()
+                        self.assertEqual(shipped, (ROOT / "common/warpsignature" / notice).read_bytes())
             if shutil.which("apk"):
                 subprocess.run(command + ["--format", "apk"], check=True,
                                env={**os.environ, "SOURCE_DATE_EPOCH": "1700000000"})

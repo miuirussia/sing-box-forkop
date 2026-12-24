@@ -257,39 +257,15 @@ func (w *Endpoint) ScanWARP(ctx context.Context, options adapter.WARPScanOptions
 	if err != nil {
 		return adapter.WARPScanResult{}, err
 	}
-	if w.scanConfig == nil {
-		// A separate account prevents the scan from moving the active peer's session.
-		scanner := &Endpoint{ctx: op, options: option.WARPEndpointOptions{Profile: option.CloudflareProfile{Detour: w.options.Profile.Detour}}}
-		w.scanConfig, err = scanner.createConfig()
-		if err != nil {
-			return adapter.WARPScanResult{}, errors.New("cannot register the separate WARP scanner profile")
-		}
-		if err = validateConfig(w.scanConfig); err != nil {
-			w.scanConfig = nil
-			return adapter.WARPScanResult{}, errors.New("invalid WARP scanner profile")
-		}
+	if err := w.prepareScannerProfile(op); err != nil {
+		return adapter.WARPScanResult{}, err
 	}
 	candidates := scanCandidates(options.Candidates, current)
-	profile := w.scanConfig
-	peer := profile.Peers[0]
-	wgOptions := option.WireGuardCommonOptions{
-		PrivateKey: profile.PrivateKey, MTU: 1280, Workers: 1, DialerOptions: w.options.DialerOptions,
-		Address: badoption.Listable[netip.Prefix]{netip.MustParsePrefix(strings.TrimSpace(profile.Interface.Addresses.V4) + "/32"), netip.MustParsePrefix(strings.TrimSpace(profile.Interface.Addresses.V6) + "/128")},
-		Peers: []option.WireGuardPeer{{Address: candidates[0].Address, Port: candidates[0].Port, PublicKey: strings.TrimSpace(peer.PublicKey),
-			AllowedIPs:                  option.LegacyListable[netip.Prefix]{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")},
-			PersistentKeepaliveInterval: w.options.PersistentKeepaliveInterval}},
-	}
-	scanner, err := wireguard.NewWARPEndpoint(op, w.router, w.logger, w.Tag()+"/autopilot-scan", wgOptions, w.options.Amnezia)
+	scanner, scope, err := w.newScanner(op, candidates[0], w.options.Amnezia)
 	if err != nil {
-		return adapter.WARPScanResult{}, errors.New("cannot create WARP scanner")
+		return adapter.WARPScanResult{}, err
 	}
-	scope := adapter.NewScope(op, w.logger)
 	defer scope.Close()
-	for _, stage := range []adapter.StartStage{adapter.StartStateInitialize, adapter.StartStateStart, adapter.StartStatePostStart} {
-		if err = scope.Start("WARP scanner", scanner, stage); err != nil {
-			return adapter.WARPScanResult{}, errors.New("cannot start WARP scanner")
-		}
-	}
 	updater := scanner.(interface {
 		SetPeerEndpoint(context.Context, M.Socksaddr) error
 	})
@@ -330,4 +306,63 @@ func accepts(result adapter.WARPCheckResult, options adapter.WARPScanOptions) bo
 		}
 	}
 	return false
+}
+
+// Called with scanAccess held, so the two scanners share a separate account.
+func (w *Endpoint) prepareScannerProfile(ctx context.Context) error {
+	if w.scanConfig == nil {
+		// A separate account prevents the scan from moving the active peer's session.
+		scanner := &Endpoint{
+			ctx: ctx,
+			options: option.WARPEndpointOptions{
+				Profile: option.CloudflareProfile{Detour: w.options.Profile.Detour},
+			},
+		}
+		config, err := scanner.createConfig()
+		if err != nil {
+			return errors.New("cannot register the separate WARP scanner profile")
+		}
+		if err = validateConfig(config); err != nil {
+			return errors.New("invalid WARP scanner profile")
+		}
+		w.scanConfig = config
+	}
+	return nil
+}
+
+func (w *Endpoint) newScanner(
+	ctx context.Context,
+	candidate adapter.WARPEndpointState,
+	amnezia *option.OneSidedAmnezia,
+) (adapter.Endpoint, *adapter.Scope, error) {
+	profile := w.scanConfig
+	peer := profile.Peers[0]
+	wgOptions := option.WireGuardCommonOptions{
+		PrivateKey: profile.PrivateKey, MTU: 1280, Workers: 1, DialerOptions: w.options.DialerOptions,
+		Address: badoption.Listable[netip.Prefix]{
+			netip.MustParsePrefix(strings.TrimSpace(profile.Interface.Addresses.V4) + "/32"),
+			netip.MustParsePrefix(strings.TrimSpace(profile.Interface.Addresses.V6) + "/128"),
+		},
+		Peers: []option.WireGuardPeer{{
+			Address: candidate.Address, Port: candidate.Port, PublicKey: strings.TrimSpace(peer.PublicKey),
+			AllowedIPs: option.LegacyListable[netip.Prefix]{
+				netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0"),
+			},
+			PersistentKeepaliveInterval: w.options.PersistentKeepaliveInterval,
+		}},
+	}
+	scanner, err := wireguard.NewWARPEndpoint(
+		ctx, w.router, w.logger, w.Tag()+"/scanner", wgOptions, amnezia,
+	)
+	if err != nil {
+		return nil, nil, errors.New("cannot create WARP scanner")
+	}
+	scope := adapter.NewScope(ctx, w.logger)
+	for _, stage := range []adapter.StartStage{adapter.StartStateInitialize, adapter.StartStateStart, adapter.StartStatePostStart} {
+		if err = scope.Start("WARP scanner", scanner, stage); err != nil {
+			scope.Close()
+			return nil, nil, errors.New("cannot start WARP scanner")
+		}
+	}
+	return scanner, scope, nil
 }

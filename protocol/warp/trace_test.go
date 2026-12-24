@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"math/big"
@@ -32,6 +33,16 @@ func (s *warpTraceCertificateStore) Pool() *x509.CertPool { return s.pool }
 type warpTraceDialer struct {
 	target string
 	calls  atomic.Int32
+}
+
+type junkTraceEndpoint struct {
+	adapter.Endpoint
+	dialer *warpTraceDialer
+}
+
+func (*junkTraceEndpoint) SetPeerEndpoint(context.Context, M.Socksaddr) error { return nil }
+func (e *junkTraceEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return e.dialer.DialContext(ctx, network, destination)
 }
 
 func (d *warpTraceDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -67,10 +78,13 @@ func TestWARPCheckUsesVerifiedTLSAndBoundedTrace(t *testing.T) {
 	}
 	var body atomic.Value
 	body.Store("ip=198.51.100.1\nloc=FI\ncolo=HEL\nwarp=on\n")
+	var status atomic.Int32
+	status.Store(http.StatusOK)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/cdn-cgi/trace" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
+		w.WriteHeader(int(status.Load()))
 		io.WriteString(w, body.Load().(string))
 	}))
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
@@ -105,5 +119,42 @@ func TestWARPCheckUsesVerifiedTLSAndBoundedTrace(t *testing.T) {
 	}
 	if dialer.calls.Load() != 4 {
 		t.Fatal("check did not use the specified outbound")
+	}
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"HTTP error", http.StatusServiceUnavailable, strings.Repeat("remote secret", 1000), "Cloudflare trace returned an error"},
+		{"oversized trace", http.StatusOK, strings.Repeat("x", 4097), "Invalid Cloudflare trace response"},
+		{"unconfirmed trace", http.StatusOK, "ip=198.51.100.1\nloc=FI\ncolo=HEL\nwarp=off\n", "Cloudflare trace did not confirm WARP"},
+	} {
+		t.Run("junk diagnostics/"+test.name, func(t *testing.T) {
+			status.Store(int32(test.status))
+			body.Store(test.body)
+			attempt := adapter.WARPJunkAttempt{Total: 2, Incomplete: true}
+			probe := junkProbe{scanner: &junkTraceEndpoint{dialer: dialer}, sample: junkSample(1)[:2]}
+			var progress []adapter.WARPJunkAttempt
+			if err := probe.run(ctx, &attempt, func(a adapter.WARPJunkAttempt) { progress = append(progress, a) }); err != nil {
+				t.Fatal(err)
+			}
+			if len(progress) != 2 || attempt.Incomplete || attempt.Scanned != 2 || attempt.Working != 0 {
+				t.Fatalf("failed probes must complete without aborting: %+v", attempt)
+			}
+			for _, current := range progress {
+				encoded, err := json.Marshal(current)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var decoded map[string]any
+				if err := json.Unmarshal(encoded, &decoded); err != nil {
+					t.Fatal(err)
+				}
+				if decoded["last_error"] != test.want {
+					t.Fatalf("missing bounded diagnostic in progress/completed result: %s", encoded)
+				}
+			}
+		})
 	}
 }

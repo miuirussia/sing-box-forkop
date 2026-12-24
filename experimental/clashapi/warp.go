@@ -32,6 +32,7 @@ func warpRouter(server *Server) http.Handler {
 				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), warpControllerKey{}, controller)))
 			})
 		})
+		warpJunkRoutes(r, server)
 		r.Get("/", func(w http.ResponseWriter, r *http.Request) {
 			state, err := r.Context().Value(warpControllerKey{}).(adapter.WARPController).WARPEndpoint()
 			warpReply(w, r, state, err)

@@ -75,6 +75,8 @@ install -Dm755 "$PROJECT/release/config/openwrt.init" "$ROOT/etc/init.d/sing-box
 install -Dm644 "$PROJECT/release/config/openwrt.keep" "$ROOT/lib/upgrade/keep.d/sing-box"
 install -Dm644 "$PROJECT/LICENSE" "$ROOT/usr/share/licenses/sing-box/LICENSE"
 install -Dm644 "$PROJECT/common/desync/ZAPRET_LICENSE" "$ROOT/usr/share/licenses/sing-box/ZAPRET_LICENSE"
+install -Dm644 "$PROJECT/common/warpsignature/LICENSE" "$ROOT/usr/share/licenses/sing-box/warpsignature/LICENSE"
+install -Dm644 "$PROJECT/common/warpsignature/LICENSE.payloadGen" "$ROOT/usr/share/licenses/sing-box/warpsignature/LICENSE.payloadGen"
 
 comma_list() {
   local joined
