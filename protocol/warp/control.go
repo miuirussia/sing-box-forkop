@@ -164,17 +164,33 @@ func checkWARP(ctx context.Context, dialer N.Dialer) adapter.WARPCheckResult {
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return adapter.WARPCheckResult{Error: "WARP connectivity check failed"}
+		return adapter.WARPCheckResult{Error: warpCheckError(err)}
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		return adapter.WARPCheckResult{Error: "Cloudflare trace returned an error"}
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 4097))
-	if err != nil || len(body) > 4096 {
+	if err != nil {
+		return adapter.WARPCheckResult{Error: warpCheckError(err)}
+	}
+	if len(body) > 4096 {
 		return adapter.WARPCheckResult{Error: "Invalid Cloudflare trace response"}
 	}
 	return parseTrace(string(body), time.Since(started).Milliseconds())
+}
+
+// Fixed diagnostics preserve the cause without exposing peer-controlled text.
+func warpCheckError(err error) string {
+	var networkError net.Error
+	if errors.As(err, &networkError) && networkError.Timeout() {
+		return "WARP connectivity check timed out"
+	}
+	var certificateError *tls.CertificateVerificationError
+	if errors.As(err, &certificateError) {
+		return "WARP TLS certificate verification failed"
+	}
+	return "WARP connectivity check failed"
 }
 
 func parseTrace(body string, latency int64) adapter.WARPCheckResult {

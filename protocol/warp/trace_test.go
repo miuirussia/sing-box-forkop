@@ -38,9 +38,15 @@ type warpTraceDialer struct {
 type junkTraceEndpoint struct {
 	adapter.Endpoint
 	dialer *warpTraceDialer
+	onPeer func()
 }
 
-func (*junkTraceEndpoint) SetPeerEndpoint(context.Context, M.Socksaddr) error { return nil }
+func (e *junkTraceEndpoint) SetPeerEndpoint(context.Context, M.Socksaddr) error {
+	if e.onPeer != nil {
+		e.onPeer()
+	}
+	return nil
+}
 func (e *junkTraceEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	return e.dialer.DialContext(ctx, network, destination)
 }
@@ -80,11 +86,19 @@ func TestWARPCheckUsesVerifiedTLSAndBoundedTrace(t *testing.T) {
 	body.Store("ip=198.51.100.1\nloc=FI\ncolo=HEL\nwarp=on\n")
 	var status atomic.Int32
 	status.Store(http.StatusOK)
+	var stall atomic.Bool
+	var stalled atomic.Bool
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/cdn-cgi/trace" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		w.WriteHeader(int(status.Load()))
+		if stall.Load() {
+			w.(http.Flusher).Flush()
+			stalled.Store(true)
+			<-r.Context().Done()
+			return
+		}
 		io.WriteString(w, body.Load().(string))
 	}))
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
@@ -106,8 +120,8 @@ func TestWARPCheckUsesVerifiedTLSAndBoundedTrace(t *testing.T) {
 	// An untrusted server must not count as a working WARP endpoint.
 	untrusted, cancelUntrusted := context.WithTimeout(context.Background(), time.Second)
 	defer cancelUntrusted()
-	if checkWARP(untrusted, dialer).OK {
-		t.Fatal("untrusted TLS certificate accepted")
+	if result := checkWARP(untrusted, dialer); result.OK || result.Error != "WARP TLS certificate verification failed" {
+		t.Fatalf("untrusted TLS certificate diagnostic: %+v", result)
 	}
 	body.Store(strings.Repeat("x", 4097))
 	if checkWARP(ctx, dialer).OK {
@@ -119,6 +133,11 @@ func TestWARPCheckUsesVerifiedTLSAndBoundedTrace(t *testing.T) {
 	}
 	if dialer.calls.Load() != 4 {
 		t.Fatal("check did not use the specified outbound")
+	}
+	expired, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancelExpired()
+	if result := checkWARP(expired, dialer); result.OK || result.Error != "WARP connectivity check timed out" {
+		t.Fatalf("expired check diagnostic: %+v", result)
 	}
 	for _, test := range []struct {
 		name   string
@@ -157,4 +176,40 @@ func TestWARPCheckUsesVerifiedTLSAndBoundedTrace(t *testing.T) {
 			}
 		})
 	}
+	t.Run("partial success retains only the last failed check", func(t *testing.T) {
+		body.Store("ip=198.51.100.1\nloc=FI\ncolo=HEL\nwarp=on\n")
+		status.Store(http.StatusOK)
+		peer := 0
+		endpoint := &junkTraceEndpoint{dialer: dialer, onPeer: func() {
+			peer++
+			if peer == 1 {
+				status.Store(http.StatusServiceUnavailable)
+			} else {
+				status.Store(http.StatusOK)
+			}
+		}}
+		attempt := adapter.WARPJunkAttempt{Total: 3, Incomplete: true}
+		var progress []adapter.WARPJunkAttempt
+		probe := junkProbe{scanner: endpoint, sample: junkSample(1)[:3]}
+		if err := probe.run(ctx, &attempt, func(a adapter.WARPJunkAttempt) { progress = append(progress, a) }); err != nil {
+			t.Fatal(err)
+		}
+		if len(progress) != 3 || progress[0].LastError != "" || progress[1].Working != 1 ||
+			attempt.Working != 2 || attempt.Scanned != 3 || attempt.Pct != 66 || !attempt.Usable() ||
+			attempt.LastError != "Cloudflare trace returned an error" {
+			t.Fatalf("partial success: %+v, progress: %+v", attempt, progress)
+		}
+	})
+	t.Run("timeout reading trace body", func(t *testing.T) {
+		stall.Store(true)
+		defer stall.Store(false)
+		deadline, cancelDeadline := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancelDeadline()
+		if result := checkWARP(deadline, dialer); result.OK || result.Error != "WARP connectivity check timed out" {
+			t.Fatalf("stalled body diagnostic: %+v", result)
+		}
+		if !stalled.Load() {
+			t.Fatal("check timed out before reading the trace body")
+		}
+	})
 }
