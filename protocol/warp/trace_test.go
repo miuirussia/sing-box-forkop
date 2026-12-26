@@ -88,9 +88,19 @@ func TestWARPCheckUsesVerifiedTLSAndBoundedTrace(t *testing.T) {
 	status.Store(http.StatusOK)
 	var stall atomic.Bool
 	var stalled atomic.Bool
+	var delay atomic.Int64
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/cdn-cgi/trace" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		if d := time.Duration(delay.Load()); d != 0 {
+			timer := time.NewTimer(d)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		w.WriteHeader(int(status.Load()))
 		if stall.Load() {
@@ -153,7 +163,7 @@ func TestWARPCheckUsesVerifiedTLSAndBoundedTrace(t *testing.T) {
 			status.Store(int32(test.status))
 			body.Store(test.body)
 			attempt := adapter.WARPJunkAttempt{Total: 2, Incomplete: true}
-			probe := junkProbe{scanner: &junkTraceEndpoint{dialer: dialer}, sample: junkSample(1)[:2]}
+			probe := junkProbe{scanners: []adapter.Endpoint{&junkTraceEndpoint{dialer: dialer}}, sample: junkSample(1)[:2]}
 			var progress []adapter.WARPJunkAttempt
 			if err := probe.run(ctx, &attempt, func(a adapter.WARPJunkAttempt) { progress = append(progress, a) }); err != nil {
 				t.Fatal(err)
@@ -190,7 +200,7 @@ func TestWARPCheckUsesVerifiedTLSAndBoundedTrace(t *testing.T) {
 		}}
 		attempt := adapter.WARPJunkAttempt{Total: 3, Incomplete: true}
 		var progress []adapter.WARPJunkAttempt
-		probe := junkProbe{scanner: endpoint, sample: junkSample(1)[:3]}
+		probe := junkProbe{scanners: []adapter.Endpoint{endpoint}, sample: junkSample(1)[:3]}
 		if err := probe.run(ctx, &attempt, func(a adapter.WARPJunkAttempt) { progress = append(progress, a) }); err != nil {
 			t.Fatal(err)
 		}
@@ -210,6 +220,21 @@ func TestWARPCheckUsesVerifiedTLSAndBoundedTrace(t *testing.T) {
 		}
 		if !stalled.Load() {
 			t.Fatal("check timed out before reading the trace body")
+		}
+	})
+	t.Run("junk search allows a slow HTTPS response after connecting", func(t *testing.T) {
+		body.Store("ip=198.51.100.1\nloc=FI\ncolo=HEL\nwarp=on\n")
+		status.Store(http.StatusOK)
+		delay.Store(int64(3500 * time.Millisecond))
+		defer delay.Store(0)
+		ctx := service.ContextWith[adapter.CertificateStore](t.Context(), &warpTraceCertificateStore{pool: pool})
+		attempt := adapter.WARPJunkAttempt{Total: 1, Incomplete: true}
+		probe := junkProbe{scanners: []adapter.Endpoint{&junkTraceEndpoint{dialer: dialer}}, sample: junkSample(1)[:1]}
+		if err := probe.run(ctx, &attempt, func(adapter.WARPJunkAttempt) {}); err != nil {
+			t.Fatal(err)
+		}
+		if !attempt.Usable() || attempt.Working != 1 || attempt.Latency < 3500 {
+			t.Fatalf("rejected a working endpoint because HTTPS took more than three seconds: %+v", attempt)
 		}
 	})
 }

@@ -327,23 +327,31 @@ func accepts(result adapter.WARPCheckResult, options adapter.WARPScanOptions) bo
 // Called with scanAccess held, so the two scanners share a separate account.
 func (w *Endpoint) prepareScannerProfile(ctx context.Context) error {
 	if w.scanConfig == nil {
-		// A separate account prevents the scan from moving the active peer's session.
-		scanner := &Endpoint{
-			ctx: ctx,
-			options: option.WARPEndpointOptions{
-				Profile: option.CloudflareProfile{Detour: w.options.Profile.Detour},
-			},
-		}
-		config, err := scanner.createConfig()
+		config, err := w.registerScannerProfile(ctx)
 		if err != nil {
-			return errors.New("cannot register the separate WARP scanner profile")
-		}
-		if err = validateConfig(config); err != nil {
-			return errors.New("invalid WARP scanner profile")
+			return err
 		}
 		w.scanConfig = config
 	}
 	return nil
+}
+
+func (w *Endpoint) registerScannerProfile(ctx context.Context) (*Config, error) {
+	// A separate account prevents the scan from moving the active peer's session.
+	scanner := &Endpoint{
+		ctx: ctx,
+		options: option.WARPEndpointOptions{
+			Profile: option.CloudflareProfile{Detour: w.options.Profile.Detour},
+		},
+	}
+	config, err := scanner.createConfig()
+	if err != nil {
+		return nil, errors.New("cannot register the separate WARP scanner profile")
+	}
+	if err = validateConfig(config); err != nil {
+		return nil, errors.New("invalid WARP scanner profile")
+	}
+	return config, nil
 }
 
 func (w *Endpoint) newScanner(
@@ -351,7 +359,16 @@ func (w *Endpoint) newScanner(
 	candidate adapter.WARPEndpointState,
 	amnezia *option.OneSidedAmnezia,
 ) (adapter.Endpoint, *adapter.Scope, error) {
-	profile := w.scanConfig
+	return w.newScannerWithProfile(ctx, candidate, amnezia, w.scanConfig, w.Tag()+"/scanner")
+}
+
+func (w *Endpoint) newScannerWithProfile(
+	ctx context.Context,
+	candidate adapter.WARPEndpointState,
+	amnezia *option.OneSidedAmnezia,
+	profile *Config,
+	tag string,
+) (adapter.Endpoint, *adapter.Scope, error) {
 	peer := profile.Peers[0]
 	wgOptions := option.WireGuardCommonOptions{
 		PrivateKey: profile.PrivateKey, MTU: 1280, Workers: 1, DialerOptions: w.options.DialerOptions,
@@ -368,7 +385,7 @@ func (w *Endpoint) newScanner(
 		}},
 	}
 	scanner, err := wireguard.NewWARPEndpoint(
-		ctx, w.router, w.logger, w.Tag()+"/scanner", wgOptions, amnezia,
+		ctx, w.router, w.logger, tag, wgOptions, amnezia,
 	)
 	if err != nil {
 		return nil, nil, errors.New("cannot create WARP scanner")
