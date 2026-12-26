@@ -14,11 +14,15 @@ type GeneratedWARPProfile struct {
 }
 
 func GenerateWARPProfile(ctx context.Context) (GeneratedWARPProfile, error) {
+	return generateWARPProfile(ctx, NewCloudflareApi())
+}
+
+func generateWARPProfile(ctx context.Context, api *CloudflareApi) (GeneratedWARPProfile, error) {
 	privateKey, err := wgtypes.GeneratePrivateKey()
 	if err != nil {
 		return GeneratedWARPProfile{}, err
 	}
-	profile, err := NewCloudflareApi().CreateProfile(ctx, privateKey.PublicKey().String())
+	profile, err := api.CreateProfile(ctx, privateKey.PublicKey().String())
 	if err != nil {
 		return GeneratedWARPProfile{}, err
 	}

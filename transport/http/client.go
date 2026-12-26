@@ -34,6 +34,7 @@ type tlsDialer interface {
 }
 
 type ClientOptions struct {
+	TunnelProtocol             string
 	Dialer                     N.Dialer
 	HTTP1Dialer                N.Dialer
 	RawDialer                  N.Dialer

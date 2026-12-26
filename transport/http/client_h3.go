@@ -29,6 +29,7 @@ func init() {
 }
 
 type http3ClientImpl struct {
+	cloudflareWARP   bool
 	dialer           N.Dialer
 	tlsConfig        aTLS.Config
 	server           M.Socksaddr
@@ -47,6 +48,7 @@ type http3ClientImpl struct {
 }
 
 type http3Conn struct {
+	warpSettings sync.Once
 	*http3.ClientConn
 	streams  int
 	rotateAt time.Time
@@ -73,7 +75,13 @@ func newHTTP3Client(options ClientOptions, authorization string, closeIdle *atom
 		}
 		headers.Del("Host")
 	}
+	transport := &http3.Transport{EnableDatagrams: true, DisableCompression: true}
+	cloudflareWARP := options.TunnelProtocol == "cf-connect-ip"
+	if cloudflareWARP {
+		transport.AdditionalSettings = map[uint64]uint64{0x276: 1}
+	}
 	return &http3ClientImpl{
+		cloudflareWARP:   cloudflareWARP,
 		dialer:           dialer,
 		tlsConfig:        options.TLSConfig,
 		server:           options.Server,
@@ -83,7 +91,7 @@ func newHTTP3Client(options ClientOptions, authorization string, closeIdle *atom
 		quicConfig:       quicConfig,
 		allowFallback:    !options.DisableVersionFallback,
 		rotationInterval: options.ConnectionRotationInterval,
-		transport:        &http3.Transport{EnableDatagrams: true, DisableCompression: true},
+		transport:        transport,
 		closeIdle:        closeIdle,
 	}, nil
 }
@@ -122,7 +130,7 @@ func (c *http3ClientImpl) dialConn(ctx context.Context, offer *dialOffer) (*http
 	var quicConn *quic.Conn
 	rawConn, err := c.dialer.DialContext(adapter.ContextForMultiplexSession(ctx), N.NetworkUDP, c.server)
 	if err == nil {
-		quicConn, err = qtls.DialEarly(ctx, rawConn, c.tlsConfig, c.quicConfig, nil)
+		quicConn, err = c.dialQUIC(ctx, rawConn)
 		if err != nil {
 			rawConn.Close()
 		} else {
@@ -155,6 +163,24 @@ func (c *http3ClientImpl) dialConn(ctx context.Context, offer *dialOffer) (*http
 		c.conn.rotateAt = time.Now().Add(c.rotationInterval)
 	}
 	return c.conn, nil
+}
+
+func (c *http3ClientImpl) dialQUIC(ctx context.Context, rawConn net.Conn) (*quic.Conn, error) {
+	if !c.cloudflareWARP {
+		return qtls.DialEarly(ctx, rawConn, c.tlsConfig, c.quicConfig, nil)
+	}
+	tlsConfig, err := c.tlsConfig.STDConfig()
+	if err != nil {
+		return nil, err
+	}
+	// WARP expects the long connection IDs used by the official client.
+	transport := &quic.Transport{Conn: quic.WrapConnected(rawConn), ConnectionIDLength: 20}
+	transport.SetSingleUse(true)
+	conn, err := transport.DialEarly(ctx, rawConn.RemoteAddr(), tlsConfig, c.quicConfig)
+	if err != nil {
+		_ = transport.Close()
+	}
+	return conn, err
 }
 
 func (c *http3ClientImpl) retire() {
@@ -194,7 +220,11 @@ func (c *http3ClientImpl) openRequestStream(ctx context.Context, extendedConnect
 		if extendedConnect {
 			select {
 			case <-conn.ReceivedSettings():
-				if !conn.Settings().EnableExtendedConnect {
+				if c.cloudflareWARP {
+					// WARP supports cf-connect-ip without advertising setting 0x8.
+					// Set this before sending headers: quic-go checks it again there.
+					conn.warpSettings.Do(func() { conn.Settings().EnableExtendedConnect = true })
+				} else if !conn.Settings().EnableExtendedConnect {
 					err = errHTTP3ExtendedConnectUnsupported
 				}
 			case <-conn.Context().Done():

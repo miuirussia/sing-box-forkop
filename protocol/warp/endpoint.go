@@ -57,6 +57,8 @@ type Endpoint struct {
 	startHandler func(scope *adapter.Scope)
 	cancel       context.CancelFunc
 
+	masqueProfile *option.CloudflareProfile
+
 	// await closes once the first attempt to bring the endpoint up ends, done
 	// once the attempts, retries included, stop.
 	await     chan struct{}
@@ -65,6 +67,22 @@ type Endpoint struct {
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.WARPEndpointOptions) (adapter.Endpoint, error) {
+	if options.MASQUE != nil {
+		if options.Kernel || options.Amnezia != nil || options.PersistentKeepaliveInterval != nil || options.ListenPort != 0 {
+			return nil, E.New("WARP MASQUE cannot use WireGuard kernel, obfuscation, listen_port or keepalive options")
+		}
+		if options.MASQUE.Version != 0 && options.MASQUE.Version != 2 && options.MASQUE.Version != 3 {
+			return nil, E.New("WARP MASQUE version must be 2 or 3")
+		}
+		if options.MASQUE.Version != 2 && !masqueHTTP3Available() {
+			return nil, E.New("WARP MASQUE HTTP/3 requires with_quic")
+		}
+		if options.Profile.PrivateKey != "" {
+			if _, err := cloudflare.ParseMASQUEPrivateKey(options.Profile.PrivateKey); err != nil {
+				return nil, err
+			}
+		}
+	}
 	profileFields := 0
 	for _, value := range []string{options.Profile.ID, options.Profile.AuthToken, options.Profile.PrivateKey} {
 		if value != "" {
@@ -98,13 +116,16 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		var config *Config
 		var err error
 		cacheKey := warpCacheKey(tag, options.Profile)
+		if options.MASQUE != nil {
+			cacheKey += ":masque"
+		}
 		if !options.Profile.Recreate && cacheFile != nil && cacheFile.StoreWARPConfig() {
 			savedProfile := cacheFile.LoadWARPConfig(cacheKey)
 			if savedProfile != nil {
 				if unmarshalErr := json.Unmarshal(savedProfile.Content, &config); unmarshalErr != nil {
 					logger.WarnContext(ctx, "discarding unreadable cached WARP profile: ", unmarshalErr)
 					config = nil
-				} else if validationErr := validateConfig(config); validationErr != nil {
+				} else if validationErr := endpoint.validateConfig(config); validationErr != nil {
 					logger.WarnContext(ctx, "discarding invalid cached WARP profile: ", validationErr)
 					config = nil
 				} else if options.Profile.PrivateKey != "" && config.PrivateKey != options.Profile.PrivateKey {
@@ -132,6 +153,24 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 					logger.ErrorContext(ctx, E.Cause(err, "save WARP profile cache"))
 				}
 			}
+		}
+		if options.MASQUE != nil {
+			inner, createErr := endpoint.newMASQUEEndpoint(config)
+			if createErr != nil {
+				logger.ErrorContext(ctx, createErr)
+				return
+			}
+			for _, stage := range []adapter.StartStage{adapter.StartStateInitialize, adapter.StartStateStart, adapter.StartStatePostStart} {
+				if err = scope.Start("endpoint/masque["+tag+"]", inner, stage); err != nil {
+					_ = scope.Close()
+					logger.ErrorContext(ctx, err)
+					return
+				}
+			}
+			endpoint.access.Lock()
+			endpoint.endpoint = inner
+			endpoint.access.Unlock()
+			return
 		}
 		peer := config.Peers[0]
 		peerAddress := warpPeerAddress(peer.Endpoint.Host)
@@ -198,7 +237,7 @@ func (w *Endpoint) fetchConfig(logger log.ContextLogger, fetch func() (*Config, 
 	for {
 		config, err := fetch()
 		if err == nil {
-			err = validateConfig(config)
+			err = w.validateConfig(config)
 			if err != nil {
 				err = E.Cause(err, "invalid WARP profile")
 			}
@@ -311,7 +350,11 @@ func (w *Endpoint) DetourNetworks(detour, _ string) []string {
 	w.access.RUnlock()
 	networks := []string{}
 	if detour != "" && detour == w.options.Detour {
-		networks = append(networks, N.NetworkUDP)
+		network := N.NetworkUDP
+		if w.options.MASQUE != nil && w.options.MASQUE.Version == 2 {
+			network = N.NetworkTCP
+		}
+		networks = append(networks, network)
 	}
 	if !ready && detour != "" && detour == w.options.Profile.Detour {
 		networks = append(networks, N.NetworkTCP)
@@ -364,6 +407,9 @@ func (w *Endpoint) createConfig() (*Config, error) {
 		opts = append(opts, cloudflare.WithDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return detour.DialContext(ctx, network, M.ParseSocksaddr(addr))
 		}))
+	}
+	if w.options.MASQUE != nil {
+		return w.createMASQUEConfig(cloudflare.NewCloudflareApi(opts...))
 	}
 	var privateKey wgtypes.Key
 	var err error

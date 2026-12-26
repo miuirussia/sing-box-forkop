@@ -14,6 +14,7 @@ import (
 )
 
 var generateWARPProfileJSON bool
+var generateWARPProfileProtocol string
 
 var commandGenerateWARPProfile = &cobra.Command{
 	Use:   "warp-profile",
@@ -30,11 +31,26 @@ var commandGenerateWARPProfile = &cobra.Command{
 
 func init() {
 	commandGenerateWARPProfile.Flags().BoolVar(&generateWARPProfileJSON, "json", false, "output JSON")
+	commandGenerateWARPProfile.Flags().StringVar(
+		&generateWARPProfileProtocol,
+		"protocol",
+		"wireguard",
+		"tunnel protocol (wireguard or masque)",
+	)
 	commandGenerate.AddCommand(commandGenerateWARPProfile)
 }
 
 func generateWARPProfile(ctx context.Context, jsonOutput bool) error {
-	generated, err := cloudflare.GenerateWARPProfile(ctx)
+	var generated cloudflare.GeneratedWARPProfile
+	var err error
+	switch generateWARPProfileProtocol {
+	case "", "wireguard":
+		generated, err = cloudflare.GenerateWARPProfile(ctx)
+	case "masque":
+		generated, err = cloudflare.NewCloudflareApi().GenerateMASQUEProfile(ctx)
+	default:
+		return fmt.Errorf("unknown WARP protocol: %s", generateWARPProfileProtocol)
+	}
 	if err != nil {
 		return err
 	}

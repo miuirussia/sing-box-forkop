@@ -30,6 +30,9 @@ var (
 )
 
 func (w *Endpoint) WARPEndpoint() (adapter.WARPEndpointState, error) {
+	if w.options.MASQUE != nil {
+		return adapter.WARPEndpointState{}, errors.New("WireGuard endpoint control is unavailable for WARP MASQUE")
+	}
 	w.access.RLock()
 	defer w.access.RUnlock()
 	if w.closed {
@@ -101,6 +104,9 @@ func (w *Endpoint) SetWARPEndpoint(ctx context.Context, next, expected adapter.W
 }
 
 func (w *Endpoint) operation(ctx context.Context) (context.Context, func(), error) {
+	if w.options.MASQUE != nil {
+		return nil, nil, errors.New("WireGuard endpoint control is unavailable for WARP MASQUE")
+	}
 	w.access.Lock()
 	defer w.access.Unlock()
 	if w.closed || w.ctx.Err() != nil {

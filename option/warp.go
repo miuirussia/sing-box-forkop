@@ -3,6 +3,7 @@ package option
 import "github.com/sagernet/sing/common/json/badoption"
 
 type WARPEndpointOptions struct {
+	MASQUE                      *WARPMASQUEOptions `json:"masque,omitempty"`
 	System                      bool               `json:"system,omitempty"`
 	Kernel                      bool               `json:"kernel,omitempty"`
 	Name                        string             `json:"name,omitempty"`
@@ -15,4 +16,8 @@ type WARPEndpointOptions struct {
 	Address                     string             `json:"address,omitempty"`
 	Port                        uint16             `json:"port,omitempty"`
 	DialerOptions
+}
+
+type WARPMASQUEOptions struct {
+	Version int `json:"version,omitempty"`
 }
