@@ -21,11 +21,12 @@ usage() {
   exit 2
 }
 
-BINARY="" ARCHITECTURE="" VERSION="" VARIANT="" FORMAT=all OUTPUT="$PROJECT/dist"
+BINARY="" WARPSCOUT="" ARCHITECTURE="" VERSION="" VARIANT="" FORMAT=all OUTPUT="$PROJECT/dist"
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || usage
   case "$1" in
     --binary) BINARY="$2" ;;
+    --warpscout) WARPSCOUT="$2" ;;
     --arch) ARCHITECTURE="$2" ;;
     --version) VERSION="$2" ;;
     --variant) VARIANT="$2" ;;
@@ -39,6 +40,10 @@ if [ ! -f "$BINARY" ] || [ -z "$ARCHITECTURE" ] || [ -z "$VERSION" ] || [ -z "$V
   usage
 fi
 [[ "$FORMAT" =~ ^(all|ipk|apk)$ ]] || usage
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?-r[0-9]+(\+[0-9]+)?$ ]]; then
+  echo "$0: version must use X.Y.Z[-beta.N]-rN[+K], with a numeric build suffix: $VERSION" >&2
+  exit 2
+fi
 # A package carries the release a build is or follows, X.Y.Z-rN for X.Y.Z-rN+K
 # too: neither opkg nor apk can order a build between two releases.
 PACKAGE_VERSION=${VERSION%%+*}
@@ -65,6 +70,9 @@ trap 'rm -rf "$WORK"' EXIT
 ROOT="$WORK/root"
 
 install -Dm755 "$BINARY" "$ROOT/usr/bin/sing-box"
+if [ -n "$WARPSCOUT" ]; then
+  install -Dm755 "$WARPSCOUT" "$ROOT/usr/libexec/sing-box-forkop/warpscout"
+fi
 install -Dm644 /dev/null "$ROOT/usr/share/sing-box-forkop/version"
 printf '%s\n' "$VERSION" > "$ROOT/usr/share/sing-box-forkop/version"
 install -Dm644 /dev/null "$ROOT/usr/share/sing-box-forkop/variant"
@@ -77,6 +85,8 @@ install -Dm644 "$PROJECT/LICENSE" "$ROOT/usr/share/licenses/sing-box/LICENSE"
 install -Dm644 "$PROJECT/common/desync/ZAPRET_LICENSE" "$ROOT/usr/share/licenses/sing-box/ZAPRET_LICENSE"
 install -Dm644 "$PROJECT/common/warpsignature/LICENSE" "$ROOT/usr/share/licenses/sing-box/warpsignature/LICENSE"
 install -Dm644 "$PROJECT/common/warpsignature/LICENSE.payloadGen" "$ROOT/usr/share/licenses/sing-box/warpsignature/LICENSE.payloadGen"
+install -Dm644 "$PROJECT/common/warpscout/LICENSE" "$ROOT/usr/share/licenses/sing-box/warpscout/LICENSE"
+install -Dm644 "$PROJECT/common/warpscout/engine/vendor/LICENCE" "$ROOT/usr/share/licenses/sing-box/warpscout/LICENCE.monocypher"
 
 comma_list() {
   local joined

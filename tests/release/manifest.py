@@ -29,6 +29,24 @@ class ManifestCompatibility(unittest.TestCase):
 
 
 class PrereleaseVersions(unittest.TestCase):
+    def test_reject_foreign_versions_before_build_or_package(self):
+        for version in ("1.15.0-beta.4-r7+warpscout", "1.15.0", "1.15.0-r7+", "1.15.0-r7+1+2"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                binary = Path(directory) / "sing-box"
+                binary.write_text("#!/bin/sh\nexit 0\n")
+                commands = (
+                    ["bash", str(ROOT / "build.sh"), "--binary-only", "--version", version,
+                     "--output", directory, "arm64"],
+                    ["bash", str(ROOT / "release/forkop/package.sh"), "--binary", str(binary),
+                     "--version", version, "--arch", "aarch64_cortex-a53", "--variant", "base",
+                     "--format", "ipk", "--output", directory],
+                )
+                for command in commands:
+                    result = subprocess.run(command, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("numeric build suffix", result.stderr)
+                self.assertEqual(list(Path(directory).iterdir()), [binary])
+
     def test_beta_release_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
@@ -45,9 +63,12 @@ class PrereleaseVersions(unittest.TestCase):
             output = Path(directory)
             binary = output / "sing-box"
             binary.write_text("#!/bin/sh\nexit 0\n")
+            scanner = output / "warpscout"
+            scanner.write_text("#!/bin/sh\nexit 0\n")
             version = "1.15.0-beta.4-r0+12"
             command = ["bash", str(ROOT / "release/forkop/package.sh"),
                        "--binary", str(binary), "--arch", "aarch64_cortex-a53",
+                       "--warpscout", str(scanner),
                        "--version", version, "--variant", "base", "--output", directory]
             subprocess.run(command + ["--format", "ipk"], check=True,
                            env={**os.environ, "SOURCE_DATE_EPOCH": "1700000000"})
@@ -61,6 +82,13 @@ class PrereleaseVersions(unittest.TestCase):
             with tarfile.open(fileobj=io.BytesIO(data)) as archive:
                 recorded = archive.extractfile("./usr/share/sing-box-forkop/version").read().decode()
                 self.assertEqual(recorded, version + "\n")
+                self.assertEqual(archive.extractfile(
+                    "./usr/libexec/sing-box-forkop/warpscout").read(), scanner.read_bytes())
+                for source, target in (("LICENSE", "LICENSE"),
+                                       ("engine/vendor/LICENCE", "LICENCE.monocypher")):
+                    self.assertEqual(archive.extractfile(
+                        f"./usr/share/licenses/sing-box/warpscout/{target}").read(),
+                        (ROOT / "common/warpscout" / source).read_bytes())
                 for notice in ("LICENSE", "LICENSE.payloadGen"):
                     with self.subTest(notice=notice):
                         shipped = archive.extractfile(

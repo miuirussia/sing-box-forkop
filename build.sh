@@ -377,7 +377,8 @@ build_binary() {
 }
 
 build_target() {
-  local target="$1" build_tags="${TARGET_TAGS[$1]}" label binary architecture architectures
+  local target="$1" build_tags="${TARGET_TAGS[$1]}" label binary architecture architectures scanner
+  local -a scanner_args=()
   label=$(variant_label "$build_tags" "$target")
   binary="$OUTPUT/build/$target/$label/sing-box"
   architectures=$(target_architectures "$target")
@@ -388,11 +389,16 @@ build_target() {
   echo "==> Building $target $label ($VERSION)"
   echo "    tags: $build_tags"
   build_binary "$target" "$build_tags" "$binary"
+  if [[ ",$build_tags," == *,with_wireguard,* ]]; then
+    scanner="$(dirname "$binary")/warpscout"
+    bash "$PROJECT/release/forkop/build-warpscout.sh" "$target" "$scanner"
+    scanner_args=(--warpscout "$scanner")
+  fi
   echo "    binary: $binary ($(stat -c %s "$binary") bytes)"
   [ "$BINARY_ONLY" = 0 ] || return 0
   for architecture in $architectures; do
     bash "$PROJECT/release/forkop/package.sh" \
-      --binary "$binary" --arch "$architecture" --version "$VERSION" \
+      --binary "$binary" ${scanner_args[@]+"${scanner_args[@]}"} --arch "$architecture" --version "$VERSION" \
       --variant "$label" --format "$PACKAGE_FORMAT" --output "$OUTPUT"
   done
 }
@@ -482,7 +488,8 @@ if [ "$ACTION" = print-tags ]; then
   exit 0
 fi
 [ -n "$VERSION" ] || VERSION=$(version_from_git)
-[[ "$VERSION" =~ ^[0-9][0-9A-Za-z._+~-]*$ ]] || die "invalid version '$VERSION'"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?-r[0-9]+(\+[0-9]+)?$ ]] || \
+  die "version must use X.Y.Z[-beta.N]-rN[+K], with a numeric build suffix: '$VERSION'"
 OUTPUT=$(mkdir -p "$OUTPUT" && cd "$OUTPUT" && pwd)
 
 require_tools

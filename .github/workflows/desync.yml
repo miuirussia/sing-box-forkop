@@ -8,6 +8,8 @@ on:
       - 'third_party/netlink/**'
       - 'transport/wireguard/**'
       - 'protocol/warp/**'
+      - 'common/warpscout/**'
+      - 'release/forkop/*warpscout*'
       - 'go.mod'
       - 'go.sum'
       - 'common/qtls/**'
@@ -37,6 +39,8 @@ on:
       - 'third_party/netlink/**'
       - 'transport/wireguard/**'
       - 'protocol/warp/**'
+      - 'common/warpscout/**'
+      - 'release/forkop/*warpscout*'
       - 'go.mod'
       - 'go.sum'
       - 'common/qtls/**'
@@ -74,6 +78,10 @@ jobs:
           go-version-file: release/forkop/GO_VERSION
       - name: Check release compatibility metadata
         run: python3 tests/release/manifest.py
+      - name: Check WARP parameter search engine and lifecycle
+        run: |
+          bash release/forkop/test-warpscout.sh
+          go test -race -tags with_wireguard,with_gvisor,with_clash_api,badlinkname,with_utls,tfogo_checklinkname0 -ldflags=-checklinkname=0 ./common/warpscout ./protocol/warp ./experimental/clashapi ./adapter
       - name: Install network tools
         run: sudo apt-get update && sudo apt-get install -y iproute2 nftables tcpdump openssl kmod
       - name: Check generic netlink header bounds

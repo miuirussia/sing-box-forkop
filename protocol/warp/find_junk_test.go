@@ -3,18 +3,15 @@ package warp
 import (
 	"context"
 	"errors"
-	"net"
 	"net/netip"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"testing/synctest"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/cloudflare"
+	"github.com/sagernet/sing-box/common/warpscout"
 	"github.com/sagernet/sing-box/common/warpsignature"
 	"github.com/sagernet/sing-box/option"
-	M "github.com/sagernet/sing/common/metadata"
 )
 
 func TestJunkSampleCoversEverySubnetWithoutDuplicates(t *testing.T) {
@@ -30,11 +27,11 @@ func TestJunkSampleCoversEverySubnetWithoutDuplicates(t *testing.T) {
 			seen[candidate] = true
 			counts[netip.PrefixFrom(address, 24).Masked()]++
 		}
-		if len(counts) != len(junkPrefixes) || len(sample) != len(junkPrefixes)*perSubnet {
+		if len(counts) != len(junkPrefixes) || len(sample) > len(junkPrefixes)*perSubnet {
 			t.Fatalf("incomplete sample: %v", counts)
 		}
 		for _, count := range counts {
-			if count != perSubnet {
+			if count < 1 || count > perSubnet {
 				t.Fatalf("unbalanced sample: %v", counts)
 			}
 		}
@@ -138,221 +135,93 @@ func TestJunkDomainsAndInvalidSearchNeverUseTheNetwork(t *testing.T) {
 	}
 }
 
-func TestJunkProfilesAreReusedAndRegistrationFailureKeepsExistingAccounts(t *testing.T) {
-	primary := &Config{PrivateKey: "primary"}
-	profiles := []*Config{primary}
-	registrations := 0
-	register := func(context.Context) (*Config, error) {
-		registrations++
-		return &Config{PrivateKey: string(rune('a' + registrations))}, nil
-	}
-	for range 2 {
-		var err error
-		profiles, err = prepareJunkProfiles(t.Context(), profiles, register)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if registrations != 3 || len(profiles) != 4 || profiles[0] != primary {
-		t.Fatalf("profiles were re-registered or the primary was replaced: %d registrations, %d profiles", registrations, len(profiles))
-	}
-	seen := map[string]bool{}
-	for _, profile := range profiles {
-		if seen[profile.PrivateKey] {
-			t.Fatal("workers share an account")
-		}
-		seen[profile.PrivateKey] = true
-	}
-	profiles, err := prepareJunkProfiles(t.Context(), profiles[:2], func(context.Context) (*Config, error) {
-		return nil, errors.New("registration unavailable")
-	})
-	if err != nil || len(profiles) != 2 || profiles[0] != primary {
-		t.Fatalf("optional registration failure discarded usable profiles: %d, %v", len(profiles), err)
-	}
-}
-
-func TestJunkProfileRegistrationIsBoundedAndCancellable(t *testing.T) {
+func TestJunkScanUsesAWGManagerPolicy(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		timeout   time.Duration
-		wantError error
+		name                                   string
+		outer                                  bool
+		concurrency, pps, durability, deadline int
 	}{
-		{name: "registration timeout", timeout: time.Minute},
-		{name: "job cancellation", timeout: time.Second, wantError: context.DeadlineExceeded},
+		{"direct", false, 24, 120, 3, 25000},
+		{"outer WARP", true, 1, 20, 2, 140000},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), test.timeout)
-				defer cancel()
-				primary := &Config{PrivateKey: "primary"}
-				started := time.Now()
-				profiles, err := prepareJunkProfiles(ctx, []*Config{primary}, func(ctx context.Context) (*Config, error) {
-					<-ctx.Done()
-					return nil, ctx.Err()
-				})
-				if !errors.Is(err, test.wantError) || len(profiles) != 1 || profiles[0] != primary || time.Since(started) != min(8*time.Second, test.timeout) {
-					t.Fatalf("registration exceeded its budget or dropped a profile: %v, elapsed=%s", err, time.Since(started))
-				}
-			})
+			profile := &Config{PrivateKey: "separate scanner account", Peers: []cloudflare.Peer{{PublicKey: "server"}}}
+			profile.Interface.Addresses.V4 = "172.16.0.2"
+			attempt := adapter.WARPJunkAttempt{Parameters: option.OneSidedAmnezia{JC: 10, JMin: 20, JMax: 60, I1: "<b 0x0102><r 2>"}}
+			p, err := junkScanParameters(profile, &attempt, 30, test.outer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.Concurrency != test.concurrency || p.PPS != test.pps || p.TimeoutMS != 1500 || p.DeadlineMS != test.deadline || p.DurabilityPings != test.durability || p.DurabilityIntervalMS != 120 {
+				t.Fatalf("different scan policy: %+v", p)
+			}
+			if p.PrivateKey != profile.PrivateKey || p.PeerPublicKey != "server" || p.Reserved != [3]int{} || p.MaxHits != 30 || p.MaxCandidates != 30 || p.PingIP != "1.1.1.1" || !p.ProbeTrace || !p.RequireTrace || p.TraceIP != "104.16.132.229" || p.TraceHost != "cp.cloudflare.com" {
+				t.Fatalf("different probes: %+v", p)
+			}
+			if p.AWG.JC != 10 || p.AWG.JMin != 20 || p.AWG.JMax != 60 || len(p.AWG.I[0]) != 8 || !strings.HasPrefix(p.AWG.I[0], "0102") {
+				t.Fatalf("different signature: %+v", p.AWG)
+			}
 		})
 	}
 }
 
-type junkFailedEndpoint struct {
-	adapter.Endpoint
-	peers  []M.Socksaddr
-	onDial func()
-}
-
-func (e *junkFailedEndpoint) SetPeerEndpoint(_ context.Context, address M.Socksaddr) error {
-	e.peers = append(e.peers, address)
-	return nil
-}
-
-func (e *junkFailedEndpoint) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
-	if e.onDial != nil {
-		e.onDial()
-	}
-	return nil, net.ErrClosed
-}
-
-func TestJunkProbesReportFailuresAndNeverCompleteCancelledAttempts(t *testing.T) {
-	sample := junkSample(1)
-	endpoint := &junkFailedEndpoint{}
-	progress := []adapter.WARPJunkAttempt{}
-	attempt := adapter.WARPJunkAttempt{Total: len(sample), Incomplete: true}
-	probe := junkProbe{scanners: []adapter.Endpoint{endpoint}, sample: sample}
-	if err := probe.run(context.Background(), &attempt, func(a adapter.WARPJunkAttempt) {
-		progress = append(progress, a)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(progress) != len(sample) || attempt.Incomplete || attempt.Working != 0 || attempt.Usable() {
-		t.Fatalf("failed probes: %+v", attempt)
-	}
-	if len(endpoint.peers) != len(sample)-1 || endpoint.peers[0].AddrString() != sample[1].Address {
-		t.Fatal("probes did not visit the specified sample")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	endpoint.onDial = cancel
-	attempt = adapter.WARPJunkAttempt{Total: len(sample), Incomplete: true}
-	err := probe.run(ctx, &attempt, func(adapter.WARPJunkAttempt) { t.Fatal("reported a cancelled probe") })
-	if !errors.Is(err, context.Canceled) || attempt.Scanned != 0 || !attempt.Incomplete {
-		t.Fatalf("cancellation: %+v, %v", attempt, err)
+func TestJunkScanFitsNestedSignatureAndKeepsAppliedBytes(t *testing.T) {
+	profile := &Config{Peers: []cloudflare.Peer{{}}}
+	attempt := adapter.WARPJunkAttempt{Parameters: option.OneSidedAmnezia{I1: "<r 1300>"}}
+	p, err := junkScanParameters(profile, &attempt, 15, true)
+	if err != nil || len(p.AWG.I[0]) != 2400 || attempt.Parameters.I1 != "<b 0x"+p.AWG.I[0]+">" {
+		t.Fatalf("nested scanner and applied signature differ: %v", err)
 	}
 }
 
-type junkBlockingEndpoint struct {
-	adapter.Endpoint
-	peers []M.Socksaddr
-	dial  func(context.Context) error
-}
-
-func (e *junkBlockingEndpoint) SetPeerEndpoint(_ context.Context, address M.Socksaddr) error {
-	e.peers = append(e.peers, address)
-	return nil
-}
-
-func (e *junkBlockingEndpoint) DialContext(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
-	return nil, e.dial(ctx)
-}
-
-func TestJunkProbesUseIndependentWorkersAndSerializeProgress(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		sample := junkSample(2)
-		var active, peak atomic.Int32
-		var scanners []adapter.Endpoint
-		for range 4 {
-			scanners = append(scanners, &junkBlockingEndpoint{dial: func(context.Context) error {
-				n := active.Add(1)
-				for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+func TestJunkAttemptCountsOnlyCompleteEngineRuns(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		done       bool
+		scanned    int
+		aborted    bool
+		wantUsable bool
+	}{
+		{"complete", true, 3, false, true},
+		{"missing done", false, 0, false, false},
+		{"partial done", true, 2, false, false},
+		{"aborted", true, 3, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			attempt := adapter.WARPJunkAttempt{Total: 3, Incomplete: true}
+			reports := 0
+			err := runJunkAttempt(t.Context(), warpscout.Parameters{}, &attempt, func(adapter.WARPJunkAttempt) { reports++ }, func(_ context.Context, _ warpscout.Parameters, report func(warpscout.Event)) error {
+				report(warpscout.Event{Type: "start", Total: 3})
+				report(warpscout.Event{Type: "hit", PingMS: 20})
+				report(warpscout.Event{Type: "reject", Reason: "no_trace"})
+				report(warpscout.Event{Type: "hit", PingMS: 40})
+				report(warpscout.Event{Type: "progress", Done: 2})
+				if test.done {
+					report(warpscout.Event{Type: "done", Scanned: test.scanned, Aborted: test.aborted})
 				}
-				time.Sleep(100 * time.Millisecond)
-				active.Add(-1)
-				return net.ErrClosed
-			}})
-		}
-		attempt := adapter.WARPJunkAttempt{Total: len(sample), Incomplete: true}
-		var progress []adapter.WARPJunkAttempt
-		started := time.Now()
-		if err := (junkProbe{scanners: scanners, sample: sample}).run(t.Context(), &attempt, func(a adapter.WARPJunkAttempt) {
-			progress = append(progress, a)
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if peak.Load() != 4 || active.Load() != 0 || time.Since(started) != 800*time.Millisecond {
-			t.Fatalf("workers did not overlap and join: peak=%d active=%d elapsed=%s", peak.Load(), active.Load(), time.Since(started))
-		}
-		if len(progress) != len(sample) || attempt.Scanned != len(sample) || attempt.Incomplete {
-			t.Fatalf("lost progress: %+v (%d reports)", attempt, len(progress))
-		}
-		for i, a := range progress {
-			if a.Scanned != i+1 {
-				t.Fatal("progress was not serialized")
-			}
-		}
-		for worker, scanner := range scanners {
-			peers := scanner.(*junkBlockingEndpoint).peers
-			for i, peer := range peers {
-				want := sample[worker+(i+1)*len(scanners)]
-				if peer != M.ParseSocksaddrHostPort(want.Address, want.Port) {
-					t.Fatal("workers changed each other's peers")
-				}
-			}
-		}
-	})
-}
-
-func TestJunkProbeCancellationJoinsEveryWorker(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		var active atomic.Int32
-		var scanners []adapter.Endpoint
-		for range 4 {
-			scanners = append(scanners, &junkBlockingEndpoint{dial: func(ctx context.Context) error {
-				active.Add(1)
-				defer active.Add(-1)
-				<-ctx.Done()
-				return ctx.Err()
-			}})
-		}
-		sample := junkSample(1)
-		attempt := adapter.WARPJunkAttempt{Total: len(sample), Incomplete: true}
-		done := make(chan error, 1)
-		go func() {
-			done <- (junkProbe{scanners: scanners, sample: sample}).run(ctx, &attempt, func(adapter.WARPJunkAttempt) {
-				t.Error("reported an incomplete cancelled check")
+				return nil
 			})
-		}()
-		synctest.Wait()
-		if active.Load() != 4 {
-			t.Fatalf("expected four active checks, got %d", active.Load())
-		}
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
-		}
-		// net/http cancels its dial goroutines asynchronously after returning.
-		synctest.Wait()
-		if active.Load() != 0 || !attempt.Incomplete || attempt.Scanned != 0 {
-			t.Fatalf("cancellation leaked workers or completed an attempt: %+v, active=%d", attempt, active.Load())
-		}
-	})
+			if err != nil || reports != 2 || attempt.Working != 2 || attempt.Latency != 30 || attempt.Pct != 66 || attempt.Usable() != test.wantUsable || !attempt.Finished || attempt.LastError != "Cloudflare trace did not confirm WARP" {
+				t.Fatalf("invalid result: %+v, %v (%d reports)", attempt, err, reports)
+			}
+		})
+	}
 }
 
-func TestJunkProbesBoundUnreachableDialTime(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		scanner := &junkBlockingEndpoint{dial: func(ctx context.Context) error {
-			<-ctx.Done()
-			return net.ErrClosed
-		}}
-		attempt := adapter.WARPJunkAttempt{Total: 1, Incomplete: true}
-		started := time.Now()
-		err := (junkProbe{scanners: []adapter.Endpoint{scanner}, sample: junkSample(1)[:1]}).run(t.Context(), &attempt, func(adapter.WARPJunkAttempt) {})
-		if err != nil || time.Since(started) != 3*time.Second || attempt.LastError != "WARP connectivity check timed out" || attempt.Incomplete {
-			t.Fatalf("unbounded failed dial: %+v, %v, elapsed=%s", attempt, err, time.Since(started))
-		}
-	})
+func TestJunkAttemptCancellationKeepsIncompleteResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	attempt := adapter.WARPJunkAttempt{Total: 1, Incomplete: true}
+	err := runJunkAttempt(ctx, warpscout.Parameters{}, &attempt, func(adapter.WARPJunkAttempt) { t.Fatal("cancelled attempt reported") }, func(context.Context, warpscout.Parameters, func(warpscout.Event)) error { cancel(); return nil })
+	if !errors.Is(err, context.Canceled) || attempt.Finished || !attempt.Incomplete {
+		t.Fatalf("cancelled attempt completed: %+v, %v", attempt, err)
+	}
+}
+
+func TestJunkDeadlineScalesWithScanWaves(t *testing.T) {
+	profile := &Config{Peers: []cloudflare.Peer{{}}}
+	p, err := junkScanParameters(profile, &adapter.WARPJunkAttempt{}, 75, false)
+	if err != nil || p.DeadlineMS != 34000 {
+		t.Fatalf("large sample has a different budget: %d, %v", p.DeadlineMS, err)
+	}
 }

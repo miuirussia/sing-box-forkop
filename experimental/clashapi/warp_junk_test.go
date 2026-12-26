@@ -132,3 +132,22 @@ func TestWARPJunkCloseJoinsAndRejectsFutureJobs(t *testing.T) {
 		t.Fatalf("closed manager accepted a job: %v", err)
 	}
 }
+
+func TestWARPJunkKeepsFinishedPartialAttemptsOutOfBest(t *testing.T) {
+	endpoint := &junkTestWARP{controlTestWARP: &controlTestWARP{}}
+	endpoint.run = func(_ context.Context, _ adapter.WARPJunkOptions, report func(adapter.WARPJunkAttempt)) error {
+		report(adapter.WARPJunkAttempt{Attempt: 1, Total: 30, Scanned: 15, Working: 15, Incomplete: true, Finished: true})
+		return nil
+	}
+	var jobs warpJunkJobs
+	_, err := jobs.start(warpJunkRequest{ctx: t.Context(), tag: "warp", controller: endpoint, release: func() {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs.group.Wait()
+	defer jobs.close()
+	status := jobs.snapshot("warp")
+	if status.Running || len(status.Attempts) != 1 || !status.Attempts[0].Incomplete || status.Best != nil || status.Error != "No working WARP parameter sets found" {
+		t.Fatalf("partial engine scan was lost or selected as best: %+v", status)
+	}
+}

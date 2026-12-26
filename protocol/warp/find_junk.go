@@ -2,28 +2,35 @@ package warp
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/dialer"
+	"github.com/sagernet/sing-box/common/warpscout"
 	"github.com/sagernet/sing-box/common/warpsignature"
 	"github.com/sagernet/sing-box/option"
-	M "github.com/sagernet/sing/common/metadata"
-	"golang.org/x/sync/errgroup"
+	"github.com/sagernet/sing/service"
 )
 
 const (
-	junkCountMin     = 8
-	junkCountMax     = 12
-	junkConcurrency  = 4
-	junkDialTimeout  = 3 * time.Second
-	junkCheckTimeout = 8 * time.Second
+	junkCountMin = 8
+	junkCountMax = 12
 )
+
+var junkPorts = [...]uint16{
+	2408, 500, 1701, 4500, 854, 859, 864, 878, 880, 890, 891, 894, 903, 908, 928,
+	934, 939, 942, 943, 945, 946, 955, 968, 987, 988, 1002, 1010, 1014, 1018, 1070,
+	1074, 1180, 1387, 1843, 2371, 2506, 3138, 3476, 3581, 3854, 4177, 4198, 4233,
+	5279, 5956, 7103, 7152, 7156, 7281, 7559, 8319, 8742, 8854, 8886,
+}
 
 var junkPrefixes = [...]string{
 	"162.159.192.", "162.159.193.", "162.159.195.",
@@ -33,14 +40,20 @@ var junkPrefixes = [...]string{
 }
 
 func junkSample(perSubnet int) []adapter.WARPEndpointState {
-	ports := [...]uint16{2408, 500, 1701, 4500}
+	primaryPorts := [...]uint16{2408, 500, 1701, 4500}
 	sample := make([]adapter.WARPEndpointState, 0, len(junkPrefixes)*perSubnet)
+	seen := make(map[adapter.WARPEndpointState]bool)
 	for _, prefix := range junkPrefixes {
-		// A permutation guarantees distinct addresses within each subnet.
-		for i, host := range rand.Perm(254)[:perSubnet] {
-			sample = append(sample, adapter.WARPEndpointState{
-				Address: prefix + strconv.Itoa(host+1), Port: ports[(rand.IntN(len(ports))+i)%len(ports)],
-			})
+		for i := 0; i < perSubnet; i++ {
+			port := primaryPorts[rand.IntN(len(primaryPorts))]
+			if i > 0 {
+				port = junkPorts[rand.IntN(len(junkPorts))]
+			}
+			candidate := adapter.WARPEndpointState{Address: prefix + strconv.Itoa(1+rand.IntN(254)), Port: port}
+			if !seen[candidate] {
+				seen[candidate] = true
+				sample = append(sample, candidate)
+			}
 		}
 	}
 	return sample
@@ -111,30 +124,9 @@ func junkCounts() []int {
 	return counts
 }
 
-func prepareJunkProfiles(ctx context.Context, profiles []*Config, register func(context.Context) (*Config, error)) ([]*Config, error) {
-	for len(profiles) < junkConcurrency {
-		registration, cancel := context.WithTimeout(ctx, 8*time.Second)
-		profile, err := register(registration)
-		cancel()
-		if ctx.Err() != nil {
-			return profiles, ctx.Err()
-		}
-		if err != nil {
-			// An unavailable extra account reduces concurrency, not correctness.
-			break
-		}
-		profiles = append(profiles, profile)
-	}
-	return profiles, nil
-}
-
-// Every worker owns a separate account and peer. Reusing these profiles across
-// attempts avoids registration overhead and remote session collisions.
-func (w *Endpoint) FindWARPJunk(
-	ctx context.Context,
-	options adapter.WARPJunkOptions,
-	report func(adapter.WARPJunkAttempt),
-) error {
+// The engine and policy are the awg-manager develop algorithm. The core only
+// supplies a separate account, the tunnel's network path and progress for LuCI.
+func (w *Endpoint) FindWARPJunk(ctx context.Context, options adapter.WARPJunkOptions, report func(adapter.WARPJunkAttempt)) error {
 	if err := options.Validate(); err != nil {
 		return err
 	}
@@ -151,20 +143,26 @@ func (w *Endpoint) FindWARPJunk(
 		return err
 	}
 	defer done()
+	if info, err := os.Stat(warpscout.EnginePath); err != nil || info.Mode()&0111 == 0 {
+		return errors.New("WARP scanner is unavailable; reinstall sing-box-forkop")
+	}
 	if err := w.prepareScannerProfile(op); err != nil {
 		return err
 	}
-	if len(w.junkConfigs) == 0 {
-		w.junkConfigs = append(w.junkConfigs, w.scanConfig)
-	}
-	w.junkConfigs, err = prepareJunkProfiles(op, w.junkConfigs, w.registerScannerProfile)
+	network, err := dialer.New(op, w.options.DialerOptions, false)
 	if err != nil {
-		return err
+		return errors.New("cannot construct WARP scanner route")
 	}
-	if len(w.junkConfigs) < junkConcurrency {
-		w.logger.WarnContext(op, "WARP parameter search: using ", len(w.junkConfigs), " scanner profiles")
+	outer := junkOuterWARP(op, w.options.Detour)
+	perSubnet := options.PerSubnet
+	if outer && perSubnet > 1 {
+		perSubnet = 1
 	}
-	sample := junkSample(options.PerSubnet)
+	sample := junkSample(perSubnet)
+	endpoints := make([]string, len(sample))
+	for i, peer := range sample {
+		endpoints[i] = net.JoinHostPort(peer.Address, strconv.Itoa(int(peer.Port)))
+	}
 	counts := junkCounts()
 	for n := 1; n <= options.MaxAttempts; n++ {
 		if err := op.Err(); err != nil {
@@ -178,117 +176,146 @@ func (w *Endpoint) FindWARPJunk(
 		if err != nil {
 			return err
 		}
-		attempt.Attempt, attempt.Total, attempt.Incomplete = n, len(sample), true
-		report(attempt)
-		if err := w.probeJunk(op, sample, &attempt, report); err != nil {
+		parameters, err := junkScanParameters(w.scanConfig, &attempt, len(sample), outer)
+		if err != nil {
 			return err
 		}
-		if attempt.Pct >= options.ThresholdPct {
+		attempt.Attempt, attempt.Total, attempt.Incomplete = n, len(sample), true
+		report(attempt)
+		relay, err := warpscout.NewRelay(op, network, endpoints)
+		if err != nil {
+			return errors.New("cannot open WARP scanner route")
+		}
+		parameters.Endpoints = relay.Addresses()
+		err = runJunkAttempt(op, parameters, &attempt, report, func(ctx context.Context, p warpscout.Parameters, report func(warpscout.Event)) error {
+			return warpscout.Run(ctx, warpscout.EnginePath, p, report)
+		})
+		relay.Close()
+		if err != nil {
+			return err
+		}
+		if attempt.Usable() && attempt.Pct >= options.ThresholdPct {
 			return nil
 		}
 	}
 	return nil
 }
 
-func (w *Endpoint) probeJunk(ctx context.Context, sample []adapter.WARPEndpointState, attempt *adapter.WARPJunkAttempt, report func(adapter.WARPJunkAttempt)) error {
-	scope := adapter.NewScope(ctx, w.logger)
-	parameters := attempt.Parameters
-	// Scanner-only retry policy: allow multiple handshake sends within the dial
-	// budget without changing the timings returned for the user's tunnel.
-	parameters.RekeyTimeout = &option.Range[uint32]{From: 1, To: 1}
-	scanners := make([]adapter.Endpoint, 0, len(w.junkConfigs))
-	for i, profile := range w.junkConfigs {
-		scanner, scannerScope, err := w.newScannerWithProfile(ctx, sample[i], &parameters, profile, fmt.Sprintf("%s/scanner/%d", w.Tag(), i))
-		if err != nil {
-			return errors.Join(err, scope.Close())
+func junkOuterWARP(ctx context.Context, tag string) bool {
+	manager := service.FromContext[adapter.OutboundManager](ctx)
+	if manager == nil {
+		return false
+	}
+	seen := make(map[string]bool)
+	var visit func(adapter.Outbound) bool
+	visit = func(outbound adapter.Outbound) bool {
+		if outbound == nil || seen[outbound.Tag()] {
+			return false
 		}
-		scope.Add(scannerScope.Close)
-		scanners = append(scanners, scanner)
-	}
-	err := (junkProbe{scanners: scanners, sample: sample}).run(ctx, attempt, report)
-	return errors.Join(err, scope.Close())
-}
-
-type junkProbe struct {
-	scanners []adapter.Endpoint
-	sample   []adapter.WARPEndpointState
-}
-
-type junkDialer struct {
-	adapter.Endpoint
-}
-
-func (d junkDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	dial, cancel := context.WithTimeout(ctx, junkDialTimeout)
-	defer cancel()
-	conn, err := d.Endpoint.DialContext(dial, network, destination)
-	if err != nil && dial.Err() != nil {
-		// Some userspace stacks wrap cancellation as a generic socket error.
-		return nil, dial.Err()
-	}
-	return conn, err
-}
-
-func (p junkProbe) run(
-	ctx context.Context,
-	attempt *adapter.WARPJunkAttempt,
-	report func(adapter.WARPJunkAttempt),
-) error {
-	group, work := errgroup.WithContext(ctx)
-	results := make(chan adapter.WARPCheckResult)
-	for worker, scanner := range p.scanners {
-		group.Go(func() error {
-			updater := scanner.(interface {
-				SetPeerEndpoint(context.Context, M.Socksaddr) error
-			})
-			for i := worker; i < len(p.sample); i += len(p.scanners) {
-				if err := work.Err(); err != nil {
-					return err
-				}
-				candidate := p.sample[i]
-				if i != worker {
-					if err := updater.SetPeerEndpoint(work, M.ParseSocksaddrHostPort(candidate.Address, candidate.Port)); err != nil {
-						return fmt.Errorf("change WARP scanner peer: %w", err)
-					}
-				}
-				probe, cancel := context.WithTimeout(work, junkCheckTimeout)
-				result := checkWARP(probe, junkDialer{scanner})
-				cancel()
-				select {
-				case results <- result:
-				case <-work.Done():
-					return work.Err()
-				}
+		seen[outbound.Tag()] = true
+		if outbound.Type() == "warp" {
+			return true
+		}
+		if group, ok := outbound.(interface{ Selected(string) adapter.Outbound }); ok {
+			return visit(group.Selected("udp"))
+		}
+		for _, dependency := range outbound.Dependencies() {
+			next, _ := manager.Outbound(dependency)
+			if visit(next) {
+				return true
 			}
-			return nil
-		})
-	}
-	var probeErr error
-	go func() {
-		probeErr = group.Wait()
-		close(results)
-	}()
-	var latency int64
-	for result := range results {
-		if ctx.Err() != nil {
-			continue
 		}
-		attempt.Scanned++
-		if result.OK {
+		return false
+	}
+	outbound, _ := manager.Outbound(tag)
+	return visit(outbound)
+}
+
+func junkScanParameters(profile *Config, attempt *adapter.WARPJunkAttempt, total int, outer bool) (warpscout.Parameters, error) {
+	parameters := warpscout.Parameters{
+		PrivateKey: profile.PrivateKey, PeerPublicKey: strings.TrimSpace(profile.Peers[0].PublicKey),
+		TunnelIP:      strings.TrimSpace(profile.Interface.Addresses.V4),
+		MaxCandidates: total, MaxHits: total, Concurrency: 24, PPS: 120, TimeoutMS: 1500,
+		DeadlineMS: max(25000, ((total+23)/24)*6000+10000),
+		PingIP:     "1.1.1.1", ProbeTrace: true, TraceIP: "104.16.132.229", TraceHost: "cp.cloudflare.com", RequireTrace: true,
+		DurabilityPings: 3, DurabilityIntervalMS: 120, EmitRejects: true,
+	}
+	if outer {
+		parameters.Concurrency = 1
+		parameters.PPS = 20
+		parameters.DurabilityPings = 2
+		parameters.DeadlineMS = total*4500 + 5000
+	}
+	parameters.AWG.JC, parameters.AWG.JMin, parameters.AWG.JMax = attempt.Parameters.JC, attempt.Parameters.JMin, attempt.Parameters.JMax
+	for i, spec := range []*string{&attempt.Parameters.I1, &attempt.Parameters.I2, &attempt.Parameters.I3, &attempt.Parameters.I4, &attempt.Parameters.I5} {
+		raw, err := warpscout.CPSToRaw(*spec)
+		if err != nil {
+			return parameters, fmt.Errorf("invalid WARP scanner signature I%d", i+1)
+		}
+		if outer && len(raw) > 1200 {
+			raw = raw[:1200]
+			*spec = "<b 0x" + hex.EncodeToString(raw) + ">"
+		}
+		parameters.AWG.I[i] = hex.EncodeToString(raw)
+	}
+	return parameters, nil
+}
+
+type junkRunner func(context.Context, warpscout.Parameters, func(warpscout.Event)) error
+
+func runJunkAttempt(ctx context.Context, parameters warpscout.Parameters, attempt *adapter.WARPJunkAttempt, report func(adapter.WARPJunkAttempt), run junkRunner) error {
+	started := time.Now()
+	var pingSum int64
+	var pingCount int64
+	var sawDone bool
+	err := run(ctx, parameters, func(event warpscout.Event) {
+		switch event.Type {
+		case "start":
+			attempt.Total = max(attempt.Total, event.Total)
+		case "hit":
 			attempt.Working++
-			latency += result.Latency
-			attempt.Latency = latency / int64(attempt.Working)
-		} else {
-			// checkWARP returns fixed messages, never remote bodies or secrets.
-			// Keep only the last failure so progress and results stay bounded.
-			attempt.LastError = result.Error
+			if event.PingMS > 0 {
+				pingSum += event.PingMS
+				pingCount++
+				attempt.Latency = pingSum / pingCount
+			}
+		case "reject":
+			attempt.LastError = junkRejectError(event.Reason)
+		case "progress":
+			attempt.Scanned = event.Done
+			attempt.Pct = attempt.Working * 100 / max(1, attempt.Total)
+			report(*attempt)
+		case "done":
+			sawDone = true
+			attempt.Scanned = event.Scanned
+			attempt.Incomplete = event.Aborted || attempt.Total <= 0 || event.Scanned < attempt.Total
 		}
-		attempt.Pct = attempt.Working * 100 / attempt.Total
-		attempt.Incomplete = attempt.Scanned != attempt.Total
-		report(*attempt)
+	})
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	if err := ctx.Err(); err != nil {
+	if err != nil {
 		return err
 	}
-	return probeErr
+	attempt.Working = min(attempt.Working, attempt.Total)
+	attempt.Pct = attempt.Working * 100 / max(1, attempt.Total)
+	attempt.Incomplete = attempt.Incomplete || !sawDone
+	attempt.DurationMS = max(0, time.Since(started).Milliseconds())
+	attempt.Finished = true
+	if attempt.Scanned > attempt.Working && attempt.LastError == "" {
+		attempt.LastError = "WARP connectivity check timed out"
+	}
+	report(*attempt)
+	return nil
+}
+
+func junkRejectError(reason string) string {
+	switch reason {
+	case "no_ping", "durability":
+		return "WARP connectivity check failed"
+	case "no_trace":
+		return "Cloudflare trace did not confirm WARP"
+	default:
+		return "WARP connectivity check failed"
+	}
 }

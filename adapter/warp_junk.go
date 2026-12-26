@@ -47,6 +47,8 @@ type WARPJunkAttempt struct {
 	Latency    int64                  `json:"latency,omitempty"`
 	LastError  string                 `json:"last_error,omitempty"`
 	Incomplete bool                   `json:"incomplete,omitempty"`
+	DurationMS int64                  `json:"duration_ms,omitempty"`
+	Finished   bool                   `json:"-"`
 }
 
 func (a WARPJunkAttempt) Usable() bool {
@@ -63,7 +65,10 @@ func (a WARPJunkAttempt) BetterThan(b *WARPJunkAttempt) bool {
 	if a.Working != b.Working {
 		return a.Working > b.Working
 	}
-	return a.Latency < b.Latency
+	if a.Pct != b.Pct {
+		return a.Pct > b.Pct
+	}
+	return a.Latency > 0 && (b.Latency == 0 || a.Latency < b.Latency)
 }
 
 type WARPJunkStatus struct {

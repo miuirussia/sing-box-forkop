@@ -49,7 +49,6 @@ type Endpoint struct {
 	router       adapter.Router
 	scanAccess   sync.Mutex
 	scanConfig   *Config
-	junkConfigs  []*Config
 	operations   sync.WaitGroup
 	closed       bool
 	access       sync.RWMutex

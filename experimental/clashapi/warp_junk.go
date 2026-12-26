@@ -72,7 +72,7 @@ func (j *warpJunkJobs) start(request warpJunkRequest) (adapter.WARPJunkStatus, e
 			j.access.Lock()
 			defer j.access.Unlock()
 			j.status.Current = &attempt
-			if attempt.Incomplete {
+			if attempt.Incomplete && !attempt.Finished {
 				return
 			}
 			j.status.Attempts = append(j.status.Attempts, attempt)
