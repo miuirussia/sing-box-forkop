@@ -6,11 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
 
+	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/common/geodata"
+	"github.com/sagernet/sing-box/include"
+	"github.com/sagernet/sing-box/option"
+	singJSON "github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
 
 	"github.com/spf13/cobra"
 )
@@ -112,12 +118,18 @@ func newGeodataCommand() *cobra.Command {
 	export.MarkFlagsMutuallyExclusive("tag", "tags-file")
 	_ = export.MarkFlagRequired("output")
 	command.AddCommand(list, export)
-	var address, destination string
+	var address, destination, dnsConfig string
 	var routingMark uint32
 	fetch := &cobra.Command{Use: "fetch", Short: "Download a DAT directly with bounded memory and size", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			// Network failures are operational errors, not command usage errors.
+			cmd.SilenceUsage = true
+			cmd.SilenceErrors = true
 			ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Minute)
 			defer cancel()
+			if dnsConfig != "" {
+				return fetchGeodataWithDNS(ctx, address, destination, dnsConfig, routingMark)
+			}
 			return writeGeodataFile(destination, func(w io.Writer) error {
 				return geodata.Fetch(
 					ctx,
@@ -132,6 +144,7 @@ func newGeodataCommand() *cobra.Command {
 	fetch.Flags().StringVar(&address, "url", "", "HTTP(S) URL")
 	fetch.Flags().StringVar(&destination, "output", "", "Destination file")
 	fetch.Flags().Uint32Var(&routingMark, "routing-mark", 0, "Routing mark for download and DNS sockets")
+	fetch.Flags().StringVar(&dnsConfig, "dns-config", "", "Standalone DNS configuration for direct downloads")
 	_ = fetch.MarkFlagRequired("url")
 	_ = fetch.MarkFlagRequired("output")
 	command.AddCommand(fetch)
@@ -152,6 +165,46 @@ func newGeodataCommand() *cobra.Command {
 	_ = tags.MarkFlagRequired("index")
 	command.AddCommand(tags)
 	return command
+}
+
+func fetchGeodataWithDNS(
+	ctx context.Context,
+	address, destination, dnsConfig string,
+	routingMark uint32,
+) error {
+	data, err := os.ReadFile(dnsConfig)
+	if err != nil {
+		return err
+	}
+	boxCtx := include.Context(ctx)
+	var dns option.DNSOptions
+	if err = singJSON.UnmarshalContext(boxCtx, data, &dns); err != nil {
+		return fmt.Errorf("read download DNS configuration: %w", err)
+	}
+	if len(dns.Servers) == 0 || dns.Final == "" {
+		return fmt.Errorf("download DNS configuration requires servers and a final resolver")
+	}
+	instance, err := box.New(box.Options{Context: boxCtx, Options: option.Options{
+		Log: &option.LogOptions{Disabled: true},
+		DNS: &dns,
+		Route: &option.RouteOptions{
+			DefaultMark:           option.FwMark(routingMark),
+			DefaultDomainResolver: &option.DomainResolveOptions{Server: dns.Final},
+		},
+	}})
+	if err != nil {
+		return err
+	}
+	defer instance.Close()
+	if err = instance.Start(); err != nil {
+		return err
+	}
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		return instance.Outbound().Default().DialContext(ctx, network, M.ParseSocksaddr(address))
+	}
+	return writeGeodataFile(destination, func(w io.Writer) error {
+		return geodata.FetchWithDialer(ctx, address, dial, w)
+	})
 }
 
 func readGeodataTags(path string) ([]string, error) {

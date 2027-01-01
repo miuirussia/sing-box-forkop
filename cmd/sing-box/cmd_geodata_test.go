@@ -2,17 +2,126 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	mdns "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/common/srs"
 )
+
+func TestGeodataFetchUsesBootstrapDNS(t *testing.T) {
+	var systemQueries atomic.Int64
+	previousResolver := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		systemQueries.Add(1)
+		return nil, errors.New("system DNS is unavailable")
+	}}
+	t.Cleanup(func() { net.DefaultResolver = previousResolver })
+	var bootstrapQueries atomic.Int64
+	serveDNS := func(network string, failed bool) string {
+		t.Helper()
+		server := &mdns.Server{Net: network, Handler: mdns.HandlerFunc(func(w mdns.ResponseWriter, r *mdns.Msg) {
+			bootstrapQueries.Add(1)
+			response := new(mdns.Msg)
+			response.SetReply(r)
+			if failed {
+				response.Rcode = mdns.RcodeServerFailure
+			} else if len(r.Question) > 0 && r.Question[0].Qtype == mdns.TypeA {
+				response.Answer = []mdns.RR{&mdns.A{Hdr: mdns.RR_Header{
+					Name: r.Question[0].Name, Rrtype: mdns.TypeA, Class: mdns.ClassINET, Ttl: 60,
+				}, A: net.IPv4(127, 0, 0, 1)}}
+			}
+			_ = w.WriteMsg(response)
+		})}
+		var address string
+		var err error
+		if network == "udp" {
+			server.PacketConn, err = net.ListenPacket("udp", "127.0.0.1:0")
+			if err == nil {
+				address = server.PacketConn.LocalAddr().String()
+			}
+		} else {
+			server.Listener, err = net.Listen("tcp", "127.0.0.1:0")
+			if err == nil {
+				address = server.Listener.Addr().String()
+			}
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := make(chan struct{})
+		server.NotifyStartedFunc = func() { close(started) }
+		go func() { _ = server.ActivateAndServe() }()
+		<-started
+		t.Cleanup(func() { _ = server.Shutdown() })
+		return address
+	}
+	udpAddress := serveDNS("udp", false)
+	failedAddress := serveDNS("udp", true)
+	tcpAddress := serveDNS("tcp", false)
+	var redirect string
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, redirect, http.StatusFound)
+			return
+		}
+		if r.Host != strings.TrimPrefix(redirect, "http://") {
+			t.Errorf("download host = %q", r.Host)
+		}
+		_, _ = w.Write([]byte("valid-dat"))
+	}))
+	t.Cleanup(httpServer.Close)
+	_, port, _ := net.SplitHostPort(httpServer.Listener.Addr().String())
+	redirect = "http://redirect.invalid:" + port
+	serverConfig := func(address, network, tag string) string {
+		host, port, _ := net.SplitHostPort(address)
+		return fmt.Sprintf(`{"type":%q,"tag":%q,"server":%q,"server_port":%s}`, network, tag, host, port)
+	}
+	tests := []struct {
+		name string
+		dns  string
+	}{
+		{name: "UDP", dns: `{"servers":[` + serverConfig(udpAddress, "udp", "bootstrap") + `],"final":"bootstrap"}`},
+		{name: "TCP failover", dns: `{"servers":[` + serverConfig(failedAddress, "udp", "failed") + `,` +
+			serverConfig(tcpAddress, "tcp", "working") +
+			`,{"type":"fallback","tag":"bootstrap","servers":["failed","working"],"strategy":"sequential"}],"final":"bootstrap"}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dnsPath := filepath.Join(dir, "dns.json")
+			if err := os.WriteFile(dnsPath, []byte(test.dns), 0600); err != nil {
+				t.Fatal(err)
+			}
+			output := filepath.Join(dir, "source.dat")
+			command := newGeodataCommand()
+			command.SetArgs([]string{
+				"fetch", "--url", "http://source.invalid:" + port + "/redirect",
+				"--output", output, "--dns-config", dnsPath,
+			})
+			if err := command.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(output)
+			if err != nil || string(data) != "valid-dat" {
+				t.Fatalf("download = %q, error = %v", data, err)
+			}
+		})
+	}
+	if bootstrapQueries.Load() == 0 || systemQueries.Load() != 0 {
+		t.Fatalf("DNS queries: bootstrap=%d, system=%d", bootstrapQueries.Load(), systemQueries.Load())
+	}
+}
 
 func TestGeodataFetchAtomic(t *testing.T) {
 	t.Parallel()
@@ -29,12 +138,17 @@ func TestGeodataFetchAtomic(t *testing.T) {
 		name string
 		mark string
 		path string
+		dns  string
 		ok   bool
 	}{
 		{name: "unmarked", mark: "0", path: "/ok", ok: true},
 		{name: "truncated", mark: "0", path: "/truncated"},
 		{name: "negative mark", mark: "-1", path: "/ok"},
 		{name: "overflow mark", mark: "0x100000000", path: "/ok"},
+		{name: "invalid DNS configuration", mark: "0", path: "/ok", dns: `{"servers":`},
+		{name: "empty DNS configuration", mark: "0", path: "/ok", dns: `{}`},
+		{name: "configured DNS with truncated response", mark: "0", path: "/truncated",
+			dns: `{"servers":[{"type":"hosts","tag":"bootstrap"}],"final":"bootstrap"}`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -43,14 +157,26 @@ func TestGeodataFetchAtomic(t *testing.T) {
 				t.Fatal(err)
 			}
 			command := newGeodataCommand()
-			command.SetArgs([]string{
+			args := []string{
 				"fetch", "--url", server.URL + test.path,
 				"--output", output, "--routing-mark", test.mark,
-			})
+			}
+			if test.dns != "" {
+				dnsPath := filepath.Join(t.TempDir(), "dns.json")
+				if err := os.WriteFile(dnsPath, []byte(test.dns), 0600); err != nil {
+					t.Fatal(err)
+				}
+				args = append(args, "--dns-config", dnsPath)
+			}
+			command.SetArgs(args)
 			command.SetErr(&bytes.Buffer{})
-			command.SetOut(&bytes.Buffer{})
+			var cliOutput bytes.Buffer
+			command.SetOut(&cliOutput)
 			if err := command.Execute(); (err == nil) != test.ok {
 				t.Fatalf("fetch error = %v, want success %v", err, test.ok)
+			}
+			if test.dns != "" && strings.Contains(cliOutput.String(), "Usage:") {
+				t.Fatal("an operational download failure printed CLI usage")
 			}
 			data, err := os.ReadFile(output)
 			if err != nil {
