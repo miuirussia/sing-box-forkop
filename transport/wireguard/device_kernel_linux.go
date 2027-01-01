@@ -183,7 +183,7 @@ func startKernelDevice(endpoint *Endpoint) (_ kernelDevice, err error) {
 
 func kernelRoutingMark(options EndpointOptions) (uint32, error) {
 	dial := options.DialerOptions
-	if dial.Detour != "" || dial.BindInterface != "" || dial.Inet4BindAddress != nil || dial.Inet6BindAddress != nil ||
+	if dial.Detour.Tag != "" || dial.BindInterface != "" || dial.Inet4BindAddress != nil || dial.Inet6BindAddress != nil ||
 		dial.ProtectPath != "" || dial.NetNs != "" || dial.ReuseAddr || dial.UDPFragment != nil ||
 		dial.NetworkStrategy != nil || len(dial.NetworkType) > 0 || len(dial.FallbackNetworkType) > 0 {
 		return 0, fmt.Errorf("%w: outer UDP socket uses custom dialer options", errKernelUnavailable)

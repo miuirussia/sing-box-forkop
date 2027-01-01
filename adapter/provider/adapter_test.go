@@ -73,10 +73,10 @@ func TestRemoveEmojisFromTag(t *testing.T) {
 func TestRemoveEmojisRenamesTheDetourOfAChain(t *testing.T) {
 	outbounds := []option.Outbound{
 		{Type: C.TypeHTTP, Tag: "🇩🇪 Base", Options: &option.HTTPOutboundOptions{}},
-		{Type: C.TypeHTTP, Tag: "Chain", Options: &option.HTTPOutboundOptions{DialerOptions: option.DialerOptions{Detour: "🇩🇪 Base"}}},
+		{Type: C.TypeHTTP, Tag: "Chain", Options: &option.HTTPOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "🇩🇪 Base"}}}},
 	}
 	normalizeOutboundTags(outbounds, true, nil)
-	if outbounds[0].Tag != "DE Base" || outbounds[1].Options.(*option.HTTPOutboundOptions).Detour != "DE Base" {
+	if outbounds[0].Tag != "DE Base" || outbounds[1].Options.(*option.HTTPOutboundOptions).Detour.Tag != "DE Base" {
 		t.Fatalf("emoji removal broke the chain: %q <- %q", outbounds[0].Tag, outbounds[1].Options.(*option.HTTPOutboundOptions).Detour)
 	}
 }
@@ -146,7 +146,7 @@ func TestFilterOutboundsExcludesTypes(t *testing.T) {
 		{
 			Type:    C.TypeVLESS,
 			Tag:     "Chained",
-			Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: "Base"}},
+			Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "Base"}}},
 		},
 	}, nil, nil)
 	if err != nil {
@@ -370,7 +370,7 @@ func TestProviderSkipsInvalidOutboundsAndKeepsAtomicFallback(t *testing.T) {
 	err := provider.UpdateOutbounds([]option.Outbound{
 		{Type: "valid", Tag: "working", Options: &option.VLESSOutboundOptions{}},
 		{Type: "invalid", Tag: "broken", Options: &option.VLESSOutboundOptions{}},
-		{Type: "valid", Tag: "dependent", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: "broken"}}},
+		{Type: "valid", Tag: "dependent", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "broken"}}}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -446,7 +446,7 @@ func TestFilterOutboundsDropsChainsExcludedByName(t *testing.T) {
 		{
 			Type:    C.TypeVLESS,
 			Tag:     "Chained",
-			Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: "Base"}},
+			Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "Base"}}},
 		},
 		{Type: C.TypeVLESS, Tag: "Plain", Options: &option.VLESSOutboundOptions{}},
 	}, regexp.MustCompile(`^Base$`), nil)

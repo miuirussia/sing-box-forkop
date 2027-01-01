@@ -335,6 +335,9 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			loopGroup.Wait()
 			return nil
 		})
+		if c.onDemand {
+			c.SetKeepIdleConnections(false)
+		}
 		err := c.client.Start()
 		if err != nil {
 			return err
@@ -367,7 +370,6 @@ func (c *ClientEndpoint) readLoop(ctx context.Context) {
 			return
 		}
 		err = c.device.WriteInboundBuffers(packetBuffers)
-		buf.ReleaseMulti(packetBuffers)
 		if err != nil {
 			if E.IsCanceled(err) || ctx.Err() != nil {
 				return
@@ -394,26 +396,25 @@ func (c *ClientEndpoint) SetKeepIdleConnections(keep bool) {
 }
 
 func (c *ClientEndpoint) waitReady(ctx context.Context) error {
-	if c.onDemand {
-		c.client.Resume()
-		waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
-		defer cancel()
-		err := c.client.WaitReady(waitCtx)
-		if err != nil {
-			return err
-		}
-	}
 	if c.ready() && c.client.Ready() {
 		return nil
 	}
-	clientStatus := c.client.Status()
-	if clientStatus.TerminalError != nil {
-		return clientStatus.TerminalError
+	status := c.client.Status()
+	if status.Suspended {
+		return endpoint.ErrSuspended
 	}
-	if clientStatus.LastError != nil {
-		return E.Cause(clientStatus.LastError, "endpoint is not ready yet")
+	if c.onDemand {
+		waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
+		defer cancel()
+		return c.client.WaitReady(waitCtx)
 	}
-	return E.New("endpoint is not ready yet")
+	if status.TerminalError != nil {
+		return status.TerminalError
+	}
+	if status.LastError != nil {
+		return E.Cause(status.LastError, "endpoint is not ready yet")
+	}
+	return endpoint.ErrNotReady
 }
 
 func (c *ClientEndpoint) ready() bool {
@@ -454,18 +455,15 @@ func (c *ClientEndpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destin
 }
 
 func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
-	if c.onDemand {
-		c.client.Resume()
-	}
 	if !c.ready() {
-		return E.New("endpoint is not ready yet")
+		return endpoint.ErrNotReady
 	}
 	rejectedPackets, err := c.client.WriteDataPackets(packets)
 	if len(rejectedPackets) > 0 {
 		writeRejectedPackets(c.device, c.logger, rejectedPackets)
 	}
 	if E.IsMulti(err, ikev2.ErrClientNotReady) {
-		return E.New("endpoint is not ready yet")
+		return endpoint.ErrNotReady
 	}
 	return err
 }

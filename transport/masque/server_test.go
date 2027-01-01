@@ -66,7 +66,7 @@ func TestServerSessionPacketSourceOwnership(t *testing.T) {
 						defer memoryTun.Close()
 						handler := &sourceTestHandler{memoryTun: memoryTun, packets: make(chan []byte, 1)}
 						reserved := netip.MustParsePrefix(family.reserved)
-						server, err := NewServer(ServerOptions{
+						server, err := newSourceOwnershipServer(ServerOptions{
 							Context:          context.Background(),
 							Logger:           logger.NOP(),
 							Address:          []netip.Prefix{netip.MustParsePrefix(family.address)},
@@ -182,7 +182,7 @@ func TestServerPeerRouteWithinAssignmentPool(t *testing.T) {
 		t.Run(family.name, func(t *testing.T) {
 			memoryTun := tun.NewMemoryTun(tun.MemoryTunOptions{MTU: 1280})
 			defer memoryTun.Close()
-			server, err := NewServer(ServerOptions{
+			server, err := newSourceOwnershipServer(ServerOptions{
 				Context: context.Background(),
 				Logger:  logger.NOP(),
 				Address: []netip.Prefix{netip.MustParsePrefix(family.address)},
@@ -318,7 +318,7 @@ func TestServerRepeatedRouteWithdrawal(t *testing.T) {
 		{"broad route", []AddressRange{{Start: netip.IPv4Unspecified(), End: netip.MustParseAddr("255.255.255.255")}}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server, err := NewServer(ServerOptions{
+			server, err := newSourceOwnershipServer(ServerOptions{
 				Context: context.Background(),
 				Logger:  logger.NOP(),
 				Address: []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")},
@@ -364,7 +364,7 @@ func BenchmarkServerRepeatedRouteWithdrawal(b *testing.B) {
 		{"maximum history", transportHTTP.MaxCapsuleLength / 10},
 	} {
 		b.Run(test.name, func(b *testing.B) {
-			server, err := NewServer(ServerOptions{
+			server, err := newSourceOwnershipServer(ServerOptions{
 				Context: context.Background(),
 				Logger:  logger.NOP(),
 				Address: []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")},
@@ -397,7 +397,7 @@ func BenchmarkServerRepeatedRouteWithdrawal(b *testing.B) {
 }
 
 func TestServerHistoricalSourceLimit(t *testing.T) {
-	server, err := NewServer(ServerOptions{
+	server, err := newSourceOwnershipServer(ServerOptions{
 		Context: context.Background(),
 		Logger:  logger.NOP(),
 		Address: []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")},
@@ -437,7 +437,7 @@ func TestServerSourceOwnershipConcurrentUpdates(t *testing.T) {
 	memoryTun := tun.NewMemoryTun(tun.MemoryTunOptions{MTU: 1280})
 	defer memoryTun.Close()
 	handler := &sourceTestHandler{memoryTun: memoryTun, packets: make(chan []byte, 514)}
-	server, err := NewServer(ServerOptions{
+	server, err := newSourceOwnershipServer(ServerOptions{
 		Context: context.Background(),
 		Logger:  logger.NOP(),
 		Address: []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24"), netip.MustParsePrefix("fd00::1/120")},
@@ -563,4 +563,12 @@ func sourceTestPacket(source, destination netip.Addr) []byte {
 	ip.Encode(&header.IPv6Fields{PayloadLength: header.UDPMinimumSize, HopLimit: 64, TransportProtocol: header.UDPProtocolNumber, SrcAddr: source, DstAddr: destination})
 	header.UDP(ip.Payload()).SetLength(header.UDPMinimumSize)
 	return packet
+}
+
+func newSourceOwnershipServer(options ServerOptions) (*Server, error) {
+	server, err := NewServer(options)
+	if err == nil {
+		server.allowedRoutes = nil
+	}
+	return server, err
 }

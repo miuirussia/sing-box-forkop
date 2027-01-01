@@ -1,22 +1,14 @@
 package openvpn
 
 import (
-	"errors"
 	"strings"
+	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-type clientRemoteAdvance uint8
-
-const (
-	clientRemoteAdvanceStay clientRemoteAdvance = iota
-	clientRemoteAdvanceNextAddress
-	clientRemoteAdvanceNextRemote
-)
-
 type serverRestartError struct {
-	advance clientRemoteAdvance
+	nextAddress bool
 }
 
 func (e *serverRestartError) Error() string {
@@ -31,7 +23,7 @@ func (e *serverRestartError) Unwrap() error {
 // completed initialization. RESTART,[N] clears that no-advance state so the
 // next resolved address is selected.
 func newServerRestartError(payload []byte) error {
-	restartError := &serverRestartError{advance: clientRemoteAdvanceStay}
+	restartError := &serverRestartError{}
 	normalizedPayload := normalizeControlPayload(payload)
 	_, flagsPayload, hasFlags := strings.Cut(normalizedPayload, ",")
 	if !hasFlags {
@@ -46,7 +38,7 @@ func newServerRestartError(payload []byte) error {
 		return restartError
 	}
 	if strings.Contains(strings.ToUpper(flagsPayload[1:endIndex]), "N") {
-		restartError.advance = clientRemoteAdvanceNextAddress
+		restartError.nextAddress = true
 	}
 	return restartError
 }
@@ -54,38 +46,48 @@ func newServerRestartError(payload []byte) error {
 type clientConnectionCursor struct {
 	remoteIndex  int
 	addressIndex int
+	attempts     int
+	connected    bool
 }
 
-func (c *Client) nextConnectionCursor(current clientConnectionCursor, sessionErr error, initialized bool) clientConnectionCursor {
-	advance := clientRemoteAdvanceNextAddress
-	if initialized || errors.Is(sessionErr, errClientSessionConfiguration) {
-		advance = clientRemoteAdvanceStay
+func (cursor *clientConnectionCursor) nextRemote(count int) {
+	cursor.remoteIndex = (cursor.remoteIndex + 1) % count
+	cursor.addressIndex = 0
+	cursor.attempts++
+}
+
+// OpenVPN 2.x socket_restart_pause counts connection profiles selected by
+// next_connection_entry, including the first, before applying the server hint.
+func (c *Client) retrySession(cursor *clientConnectionCursor, sessionErr error, established bool) time.Duration {
+	delay := time.Second
+	if resolveAuthRetryMode(c.options.Authentication.AuthRetry) == AuthRetryModeNoInteract {
+		delay = 10 * time.Second
 	}
-	if E.IsMulti(sessionErr, ErrRemoteAddressExhausted) {
-		advance = clientRemoteAdvanceNextRemote
-	}
-	if restartError, loaded := E.Cast[*serverRestartError](sessionErr); loaded {
-		advance = restartError.advance
-	}
-	if temporaryAuthError, loaded := E.Cast[*AuthFailedTemporaryError](sessionErr); loaded {
-		switch temporaryAuthError.Advance {
-		case AuthFailedAdvanceStay:
-			advance = clientRemoteAdvanceStay
-		case AuthFailedAdvanceNextAddress:
-			advance = clientRemoteAdvanceNextAddress
-		case AuthFailedAdvanceNextRemote:
-			advance = clientRemoteAdvanceNextRemote
+	remote := c.remotes[cursor.remoteIndex]
+	if c.mode == ModeTLS || strings.HasPrefix(remote.remote.Protocol, "tcp") {
+		if exponent := cursor.attempts/len(c.remotes) - 4; exponent > 0 {
+			delay <<= min(exponent, 15)
 		}
 	}
-	if advance == clientRemoteAdvanceNextAddress && c.options.Transport.DialContextWithAddressIndex == nil {
-		advance = clientRemoteAdvanceNextRemote
+	advance := AuthFailedAdvanceNextAddress
+	if established || E.IsMulti(sessionErr, errClientSessionConfiguration, ErrAuthenticationFailed) {
+		advance = AuthFailedAdvanceStay
+	}
+	if restart, loaded := E.Cast[*serverRestartError](sessionErr); loaded && restart.nextAddress {
+		advance = AuthFailedAdvanceNextAddress
+	}
+	if temporary, loaded := E.Cast[*AuthFailedTemporaryError](sessionErr); loaded {
+		delay = max(delay, time.Duration(temporary.BackoffSeconds)*time.Second)
+		advance = temporary.Advance
+	}
+	if E.IsMulti(sessionErr, ErrRemoteAddressExhausted) || advance == AuthFailedAdvanceNextAddress && c.options.Transport.DialContextWithAddressIndex == nil {
+		advance = AuthFailedAdvanceNextRemote
 	}
 	switch advance {
-	case clientRemoteAdvanceNextAddress:
-		current.addressIndex++
-	case clientRemoteAdvanceNextRemote:
-		current.remoteIndex = (current.remoteIndex + 1) % len(c.remotes)
-		current.addressIndex = 0
+	case AuthFailedAdvanceNextAddress:
+		cursor.addressIndex++
+	case AuthFailedAdvanceNextRemote:
+		cursor.nextRemote(len(c.remotes))
 	}
-	return current
+	return min(delay, 300*time.Second)
 }

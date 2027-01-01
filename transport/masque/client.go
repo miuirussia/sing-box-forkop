@@ -224,6 +224,9 @@ func (c *Client) connect() (bool, error) {
 func (c *Client) activeSession() *clientSession {
 	c.access.Lock()
 	defer c.access.Unlock()
+	if c.current != nil && c.current.ctx.Err() != nil {
+		return nil
+	}
 	return c.current
 }
 

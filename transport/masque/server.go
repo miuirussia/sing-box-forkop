@@ -28,14 +28,15 @@ type ServerHandler interface {
 }
 
 type ServerOptions struct {
-	Context          context.Context
-	Logger           logger.ContextLogger
-	Path             string
-	Address          []netip.Prefix
-	UserAddressPools map[string][]netip.Prefix
-	AdvertiseRoutes  []netip.Prefix
-	Resolve          func(ctx context.Context, domain string) ([]netip.Addr, error)
-	Handler          ServerHandler
+	Context           context.Context
+	Logger            logger.ContextLogger
+	Path              string
+	Address           []netip.Prefix
+	UserAllowedRoutes map[string][]netip.Prefix
+	UserAddressPools  map[string][]netip.Prefix
+	AdvertiseRoutes   []netip.Prefix
+	Resolve           func(ctx context.Context, domain string) ([]netip.Addr, error)
+	Handler           ServerHandler
 }
 
 type Server struct {
@@ -46,6 +47,7 @@ type Server struct {
 	reserved        *netipx.IPSet
 	inet4Address    netip.Addr
 	inet6Address    netip.Addr
+	allowedRoutes   map[string][]AddressRange
 	advertiseRoutes *netipx.IPSet
 	resolve         func(ctx context.Context, domain string) ([]netip.Addr, error)
 	handler         ServerHandler
@@ -80,12 +82,13 @@ func NewServer(options ServerOptions) (*Server, error) {
 		return nil, E.New("missing address")
 	}
 	server := &Server{
-		ctx:       options.Context,
-		logger:    options.Logger,
-		template:  template,
-		resolve:   options.Resolve,
-		handler:   options.Handler,
-		addresses: make(map[netip.Addr]*serverSession),
+		ctx:           options.Context,
+		logger:        options.Logger,
+		template:      template,
+		resolve:       options.Resolve,
+		handler:       options.Handler,
+		addresses:     make(map[netip.Addr]*serverSession),
+		allowedRoutes: make(map[string][]AddressRange),
 	}
 	var reserved netipx.IPSetBuilder
 	for _, prefixes := range options.UserAddressPools {
@@ -116,6 +119,22 @@ func NewServer(options ServerOptions) (*Server, error) {
 			return nil, poolErr
 		}
 		server.pools = append(server.pools, pool)
+	}
+	for username, prefixes := range options.UserAllowedRoutes {
+		var allowedBuilder netipx.IPSetBuilder
+		for _, prefix := range prefixes {
+			allowedBuilder.AddPrefix(prefix)
+		}
+		for _, address := range options.Address {
+			allowedBuilder.RemovePrefix(address.Masked())
+		}
+		allowedSet, allowedErr := allowedBuilder.IPSet()
+		if allowedErr != nil {
+			return nil, E.Cause(allowedErr, "build allowed routes for user ", username)
+		}
+		server.allowedRoutes[username] = common.Map(allowedSet.Ranges(), func(it netipx.IPRange) AddressRange {
+			return AddressRange{Start: it.From(), End: it.To()}
+		})
 	}
 	if len(options.AdvertiseRoutes) == 0 {
 		builder.AddPrefix(netip.PrefixFrom(netip.IPv4Unspecified(), 0))
@@ -445,6 +464,13 @@ func (s *serverSession) handleAddressRequest(addresses []AssignedAddress) error 
 }
 
 func (s *serverSession) handleRouteAdvertisement(routes []AddressRange) error {
+	if s.server.allowedRoutes != nil {
+		accepted := intersectRoutes(routes, s.server.allowedRoutes[s.user])
+		if !slices.Equal(accepted, routes) {
+			s.server.logger.WarnContext(s.ctx, "ignored advertised routes outside of the allowed routes of the user")
+		}
+		routes = accepted
+	}
 	s.server.access.Lock()
 	sources := s.peerSources
 	sourceRanges := s.peerSourceRanges

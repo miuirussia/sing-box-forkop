@@ -117,7 +117,7 @@ func TestWARPMASQUERejectsWireGuardOptions(t *testing.T) {
 }
 
 func TestWARPMASQUEDetourNetworks(t *testing.T) {
-	w := &Endpoint{options: option.WARPEndpointOptions{MASQUE: &option.WARPMASQUEOptions{Version: 2}, DialerOptions: option.DialerOptions{Detour: "proxy"}}}
+	w := &Endpoint{options: option.WARPEndpointOptions{MASQUE: &option.WARPMASQUEOptions{Version: 2}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "proxy"}}}}
 	if got := w.DetourNetworks("proxy", ""); len(got) != 1 || got[0] != "tcp" {
 		t.Fatalf("HTTP/2 must work with a TCP-only detour: %v", got)
 	}

@@ -23,7 +23,7 @@ type tlsPeerSession struct {
 	closeErr        error
 }
 
-func newTLSPeerSession(protocol string, handshakeWindow, renegotiationInterval time.Duration, server bool) *tlsPeerSession {
+func newTLSPeerSession(protocol string, handshakeWindow, tlsTimeout, renegotiationInterval time.Duration, server bool) *tlsPeerSession {
 	peer := &tlsPeerSession{}
 	peer.dataTransportHeaderSize = dataTransportHeaderSize(protocol)
 	peer.rekey = tlsRenegotiator{
@@ -31,6 +31,7 @@ func newTLSPeerSession(protocol string, handshakeWindow, renegotiationInterval t
 		stream:             &peer.control,
 		states:             make(map[uint8]*tlsRenegotiationState),
 		handshakeWindow:    handshakeWindow,
+		tlsTimeout:         tlsTimeout,
 		authDeferredWindow: authDeferredExpireWindow(handshakeWindow, renegotiationInterval),
 		schedule: tlsRekeySchedule{
 			interval: renegotiationInterval,

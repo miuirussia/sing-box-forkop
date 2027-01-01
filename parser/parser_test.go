@@ -177,10 +177,10 @@ func TestParseClashSubscriptionFixture(t *testing.T) {
 
 	// A chain keeps its base, and dialling through the entry that stands for a
 	// plain connection means no detour at all.
-	if detour := find(t, result, "🇳🇱 Amsterdam relay").Options.(*option.TrojanOutboundOptions).Detour; detour != "🇪🇪 Estonia #1" {
+	if detour := find(t, result, "🇳🇱 Amsterdam relay").Options.(*option.TrojanOutboundOptions).Detour.Tag; detour != "🇪🇪 Estonia #1" {
 		t.Fatalf("chain detour = %q", detour)
 	}
-	if detour := find(t, result, "Direct chain").Options.(*option.SOCKSOutboundOptions).Detour; detour != "" {
+	if detour := find(t, result, "Direct chain").Options.(*option.SOCKSOutboundOptions).Detour.Tag; detour != "" {
 		t.Fatalf("detour through the direct entry = %q, want none", detour)
 	}
 

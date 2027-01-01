@@ -369,3 +369,15 @@ third_party/netlink/.gitignore
 third_party/netlink/CHANGELOG.md
 third_party/netlink/README.md
 third_party/netlink/cmd
+
+# Platform and upstream release files introduced in beta.8.
+.github/workflows/update-packages.yml
+common/filelock/lock_windows.go
+common/process/running_darwin.go
+common/process/running_windows.go
+common/winutil
+third_party/sing-tun/internal/wintun/README.md
+
+route/conn_windows.go
+common/leakcheck
+common/osuser

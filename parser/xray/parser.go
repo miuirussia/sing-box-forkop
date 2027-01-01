@@ -136,7 +136,7 @@ func parseDocument(collector *subscription.Collector, config document, documentI
 		if detour != node.detour {
 			dialer := node.outbound.Options.(option.DialerOptionsWrapper)
 			dialerOptions := dialer.TakeDialerOptions()
-			dialerOptions.Detour = detour
+			dialerOptions.Detour = option.OutboundReference{Tag: detour}
 			dialer.ReplaceDialerOptions(dialerOptions)
 		}
 		collector.Add(node.outbound)

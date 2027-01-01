@@ -95,12 +95,12 @@ func TestDetourFailureOnBackgroundAndReusedTransport(t *testing.T) {
 			outboundAdapter.Register(registry, "test-session", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options option.DialerOptions) (adapter.Outbound, error) {
 				d, err := dialer.New(ctx, options, false)
 				return &detourSessionTestOutbound{
-					Adapter: outboundAdapter.NewAdapter("test-session", tag, []string{N.NetworkTCP}, []string{options.Detour}),
+					Adapter: outboundAdapter.NewAdapter("test-session", tag, []string{N.NetworkTCP}, []string{options.Detour.Tag}),
 					ctx:     ctx, dialer: d,
 				}, err
 			})
 			ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
-			instance, err := registry.CreateOutbound(ctx, nil, log.NewNOPFactory().NewLogger("test"), "exit", "test-session", &option.DialerOptions{Detour: carrier.Tag()})
+			instance, err := registry.CreateOutbound(ctx, nil, log.NewNOPFactory().NewLogger("test"), "exit", "test-session", &option.DialerOptions{Detour: option.OutboundReference{Tag: carrier.Tag()}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -247,7 +247,7 @@ func TestDetourFailureOnReusedSSHSession(t *testing.T) {
 	registry := outboundAdapter.NewRegistry()
 	sshOutbound.RegisterOutbound(registry)
 	member, err := registry.CreateOutbound(ctx, nil, log.NewNOPFactory().NewLogger("test"), "exit", "ssh", &option.SSHOutboundOptions{
-		DialerOptions: option.DialerOptions{Detour: group.Tag()},
+		DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: group.Tag()}},
 		ServerOptions: option.ServerOptions{Server: "ssh.test", ServerPort: 22},
 	})
 	if err != nil {

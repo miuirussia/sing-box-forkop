@@ -8,6 +8,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -29,22 +30,45 @@ type Manager struct {
 	dependByTag             map[string][]string
 	defaultOutbound         adapter.Outbound
 	defaultOutboundFallback func() (adapter.Outbound, error)
+	defaultReference        option.OutboundReference
+	references              map[referenceKey]*referenceBinding
+	pending                 []*referenceBinding
+	sortedOutbounds         []adapter.Outbound
 }
 
 func NewManager(registry adapter.OutboundRegistry, endpoint adapter.EndpointManager, provider adapter.ProviderManager, defaultTag string) *Manager {
+	return NewManagerWithDefaultReference(registry, endpoint, provider, option.OutboundReference{Tag: defaultTag})
+}
+
+func NewManagerWithDefaultReference(registry adapter.OutboundRegistry, endpoint adapter.EndpointManager, provider adapter.ProviderManager, reference option.OutboundReference) *Manager {
 	return &Manager{
-		registry:      registry,
-		endpoint:      endpoint,
-		provider:      provider,
-		defaultTag:    defaultTag,
-		outboundByTag: make(map[string]adapter.Outbound),
-		dependByTag:   make(map[string][]string),
+		registry:         registry,
+		endpoint:         endpoint,
+		provider:         provider,
+		defaultTag:       reference.Tag,
+		defaultReference: reference,
+		references:       make(map[referenceKey]*referenceBinding),
+		outboundByTag:    make(map[string]adapter.Outbound),
+		dependByTag:      make(map[string][]string),
 	}
 }
 
 func (m *Manager) Initialize(defaultOutboundFallback func() (adapter.Outbound, error)) error {
 	m.defaultOutboundFallback = defaultOutboundFallback
-	_, err := m.prepareStage(adapter.StartStateInitialize, nil)
+	m.access.Lock()
+	if len(m.defaultReference.Parameters) > 0 {
+		m.registerReference(m.defaultReference, &m.defaultTag)
+		m.defaultOutbound = nil
+	}
+	err := m.resolveReferences()
+	if err == nil {
+		m.sortedOutbounds = append([]adapter.Outbound{}, m.outbounds...)
+	}
+	m.access.Unlock()
+	if err != nil {
+		return err
+	}
+	_, err = m.prepareStage(adapter.StartStateInitialize, nil)
 	return err
 }
 
@@ -83,7 +107,10 @@ func (m *Manager) prepareStage(stage adapter.StartStage, scope *adapter.Scope) (
 	m.stage = stage
 	if stage == adapter.StartStateInitialize {
 		if m.defaultTag != "" && m.defaultOutbound == nil {
-			defaultEndpoint, loaded := m.endpoint.Get(m.defaultTag)
+			defaultEndpoint, loaded := m.outboundByTag[m.defaultTag]
+			if !loaded && m.endpoint != nil {
+				defaultEndpoint, loaded = m.endpoint.Get(m.defaultTag)
+			}
 			if !loaded {
 				m.access.Unlock()
 				return nil, E.New("default outbound not found: ", m.defaultTag)

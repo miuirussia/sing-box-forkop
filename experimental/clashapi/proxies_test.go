@@ -229,7 +229,7 @@ func TestFallbackGroupSelectionThroughProxiesAPI(t *testing.T) {
 		log.NewNOPFactory().NewLogger("test"),
 		groupTag,
 		option.FallbackOutboundOptions{
-			GroupCommonOption: option.GroupCommonOption{Outbounds: []string{firstTag, secondTag}},
+			GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{option.OutboundReference{Tag: firstTag}, option.OutboundReference{Tag: secondTag}}},
 		},
 	)
 	if err != nil {

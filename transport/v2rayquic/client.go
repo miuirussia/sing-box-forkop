@@ -16,6 +16,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-quic"
+	congestion_meta2 "github.com/sagernet/sing-quic/congestion_meta2"
 	"github.com/sagernet/sing/common"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -179,6 +180,7 @@ func (c *Client) offerNew(ctx context.Context, cancel context.CancelFunc) (*clie
 		closeRaw()
 		return nil, err
 	}
+	quicConn.SetCongestionControl(congestion_meta2.NewBbrSenderWithProfile(quicConn.InitialPacketSize(), congestion_meta2.ProfileStandard))
 	// quic-go does not take ownership of the conn passed to Dial:
 	// when the connection ends it only stops reading.
 	context.AfterFunc(quicConn.Context(), cancel)

@@ -16,16 +16,11 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-const (
-	clientReconnectInitialBackoff = time.Second
-	clientReconnectMaximumBackoff = 60 * time.Second
-)
-
 var errClientSessionConfiguration = E.New("client session configuration error")
 
 type clientSession interface {
 	Initialize(ctx context.Context) error
-	Start() error
+	Start()
 	Done() <-chan error
 	WriteDataPackets(packets [][]byte) error
 	WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error
@@ -108,77 +103,104 @@ func classifyClientSessionError(err error) clientSessionErrorClass {
 func (c *Client) runSupervisor(ctx context.Context) {
 	defer close(c.lifecycle.supervisorDone)
 	defer c.closeSupervisorReadableState()
-	backoff := clientReconnectInitialBackoff
-	firstSession := true
-	cursor := clientConnectionCursor{}
-	for {
-		if ctx.Err() != nil || c.isClosed() {
-			return
-		}
-		if !c.waitResumed(ctx) {
-			return
-		}
-		if c.mode == ModeTLS {
-			var previous TunnelConfiguration
-			if !firstSession {
-				previous = c.tunnel.Load().snapshot()
-			}
-			err := c.authentication.acquireSessionCredentials(ctx, c.options.Authentication, previous)
-			if err != nil {
-				if ctx.Err() != nil || c.isClosed() {
-					return
-				}
-				c.setTerminalError(err)
+	cursor := clientConnectionCursor{attempts: 1}
+	var activeCtx context.Context
+	for ctx.Err() == nil {
+		c.lifecycle.access.Lock()
+		if c.lifecycle.suspended {
+			changed := c.lifecycle.stateChanged
+			c.lifecycle.access.Unlock()
+			select {
+			case <-ctx.Done():
 				return
+			case <-changed:
+				continue
 			}
 		}
-		remote := c.remotes[cursor.remoteIndex]
-		remote.addressIndex = cursor.addressIndex
-		established, sessionErr := c.runSession(ctx, remote, !firstSession)
-		if established {
-			firstSession = false
-			backoff = clientReconnectInitialBackoff
+		if activeCtx == nil || activeCtx.Err() != nil {
+			activeCtx, c.lifecycle.cancelActive = context.WithCancel(ctx)
 		}
-		if ctx.Err() != nil || c.isClosed() {
+		attemptCtx, cancel := context.WithCancel(activeCtx)
+		c.lifecycle.cancelAttempt = cancel
+		c.lifecycle.access.Unlock()
+
+		retry := c.runAttempt(activeCtx, attemptCtx, &cursor)
+		if attemptCtx.Err() != nil {
+			cursor.attempts = 1
+		}
+		cancel()
+		if !retry {
 			return
 		}
-		if errors.Is(sessionErr, ErrClientSuspended) || c.isSuspended() {
-			backoff = clientReconnectInitialBackoff
-			continue
-		}
-		if sessionErr == nil {
-			return
-		}
-		retryNow, replacementErr := c.authentication.interceptAuthChallenge(ctx, c.options.Authentication, sessionErr)
-		if retryNow {
-			backoff = clientReconnectInitialBackoff
-			continue
-		}
-		if replacementErr != nil {
-			sessionErr = replacementErr
-		}
-		if classifyClientSessionError(sessionErr) == clientSessionErrorTerminal {
-			c.setTerminalError(sessionErr)
-			return
-		}
-		cursor = c.nextConnectionCursor(cursor, sessionErr, established)
-		backoff = applyClientSessionErrorBackoff(sessionErr, backoff)
-		if c.options.Logger != nil {
-			status := " failed; retrying in "
-			if established {
-				status = " ended; retrying in "
-			}
-			if errors.Is(sessionErr, errClientSessionConfiguration) {
-				c.options.Logger.ErrorContext(ctx, "session with ", remote.address, " over ", remote.remote.Protocol, status, backoff, ": ", sessionErr)
-			} else {
-				c.options.Logger.DebugContext(ctx, "session with ", remote.address, " over ", remote.remote.Protocol, status, backoff, ": ", sessionErr)
-			}
-		}
-		if !waitClientReconnectBackoff(ctx, backoff) {
-			return
-		}
-		backoff = min(backoff*2, clientReconnectMaximumBackoff)
 	}
+}
+
+func (c *Client) runAttempt(ctx, attemptCtx context.Context, cursor *clientConnectionCursor) bool {
+	if c.mode == ModeTLS {
+		var previous TunnelConfiguration
+		if cursor.connected {
+			previous = c.tunnel.Load().snapshot()
+		}
+		err := c.authentication.acquireSessionCredentials(ctx, c.options.Authentication, previous)
+		if err != nil {
+			return !c.setTerminalError(ctx, err)
+		}
+	}
+	if attemptCtx.Err() != nil {
+		return true
+	}
+	remote := c.remotes[cursor.remoteIndex]
+	remote.addressIndex = cursor.addressIndex
+	established, sessionErr := c.runSession(attemptCtx, remote, cursor.connected)
+	if established {
+		cursor.connected = true
+		cursor.attempts = 0
+	}
+	if attemptCtx.Err() != nil {
+		return true
+	}
+	if sessionErr == nil {
+		return false
+	}
+	if cursor.addressIndex > 0 && errors.Is(sessionErr, ErrRemoteAddressExhausted) {
+		cursor.nextRemote(len(c.remotes))
+		return true
+	}
+	retryNow, replacementErr := c.authentication.interceptAuthChallenge(ctx, c.options.Authentication, sessionErr)
+	if retryNow {
+		return true
+	}
+	if replacementErr != nil {
+		sessionErr = replacementErr
+	}
+	if classifyClientSessionError(sessionErr) == clientSessionErrorTerminal {
+		return !c.setTerminalError(ctx, sessionErr)
+	}
+	c.lifecycle.access.Lock()
+	if attemptCtx.Err() != nil {
+		c.lifecycle.access.Unlock()
+		return true
+	}
+	c.lifecycle.lastError = sessionErr
+	c.signalStateChangedLocked()
+	c.lifecycle.access.Unlock()
+	delay := c.retrySession(cursor, sessionErr, established)
+	if c.options.Logger != nil {
+		status := " failed; retrying in "
+		if established {
+			status = " ended; retrying in "
+		}
+		if errors.Is(sessionErr, errClientSessionConfiguration) {
+			c.options.Logger.ErrorContext(ctx, "session with ", remote.address, " over ", remote.remote.Protocol, status, delay, ": ", sessionErr)
+		} else {
+			c.options.Logger.DebugContext(ctx, "session with ", remote.address, " over ", remote.remote.Protocol, status, delay, ": ", sessionErr)
+		}
+	}
+	select {
+	case <-attemptCtx.Done():
+	case <-time.After(delay):
+	}
+	return true
 }
 
 func (c *Client) closeSupervisorReadableState() {
@@ -186,30 +208,9 @@ func (c *Client) closeSupervisorReadableState() {
 	if !c.lifecycle.closed && c.lifecycle.terminalError == nil {
 		c.lifecycle.closed = true
 		c.lifecycle.currentSession = nil
-		c.stopDataReadsLocked()
 	}
 	c.signalStateChangedLocked()
 	c.lifecycle.access.Unlock()
-}
-
-func waitClientReconnectBackoff(ctx context.Context, backoff time.Duration) bool {
-	timer := time.NewTimer(backoff)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func applyClientSessionErrorBackoff(err error, backoff time.Duration) time.Duration {
-	temporaryError, retryableAuthFailure := E.Cast[*AuthFailedTemporaryError](err)
-	if !retryableAuthFailure || temporaryError.BackoffSeconds == 0 {
-		return backoff
-	}
-	serverBackoff := time.Duration(temporaryError.BackoffSeconds) * time.Second
-	return max(backoff, serverBackoff)
 }
 
 func (c *Client) runSession(ctx context.Context, remote clientRemote, reconnecting bool) (bool, error) {
@@ -230,31 +231,33 @@ func (c *Client) runSession(ctx context.Context, remote clientRemote, reconnecti
 		c.dataPlane.incomingDataPackets.Drain((*buf.Buffer).Release)
 		c.clearCurrentSession(session)
 	}()
-	err = session.Initialize(ctx)
-	if err != nil {
-		return false, err
-	}
 	stop := context.AfterFunc(ctx, func() {
 		_ = session.Close()
 	})
 	defer stop()
-	if !c.setCurrentSession(ctx, session) {
-		return false, ErrClientClosed
+	err = session.Initialize(ctx)
+	c.lifecycle.access.Lock()
+	if ctx.Err() != nil {
+		c.lifecycle.access.Unlock()
+		return false, ctx.Err()
 	}
-	err = session.Start()
+	c.tunnel.Store(tunnel)
 	if err != nil {
+		c.lifecycle.access.Unlock()
 		return false, err
 	}
+	c.authentication.completeLogin()
+	c.lifecycle.lastError = nil
+	c.lifecycle.currentSession = session
+	c.signalStateChangedLocked()
+	c.lifecycle.access.Unlock()
+	session.Start()
 	if c.options.Logger != nil {
 		if reconnecting {
 			c.options.Logger.InfoContext(ctx, "tunnel re-established to ", remote.address, " over ", remote.remote.Protocol)
 		} else {
 			c.options.Logger.InfoContext(ctx, "tunnel established to ", remote.address, " over ", remote.remote.Protocol)
 		}
-	}
-	c.authentication.clearPreviousAuthFailure()
-	if c.isSuspended() {
-		session.Fail(ErrClientSuspended)
 	}
 	return true, <-session.Done()
 }
@@ -278,18 +281,6 @@ func (c *Client) checkSessionMaterial() error {
 	return nil
 }
 
-func (c *Client) setCurrentSession(ctx context.Context, session clientSession) bool {
-	c.lifecycle.access.Lock()
-	if c.lifecycle.closed || ctx.Err() != nil {
-		c.lifecycle.access.Unlock()
-		return false
-	}
-	c.lifecycle.currentSession = session
-	c.signalStateChangedLocked()
-	c.lifecycle.access.Unlock()
-	return true
-}
-
 func (c *Client) clearCurrentSession(session clientSession) {
 	c.lifecycle.access.Lock()
 	if c.lifecycle.currentSession == session {
@@ -310,68 +301,28 @@ func (c *Client) signalStateChangedLocked() {
 	c.lifecycle.stateChanged = make(chan struct{})
 }
 
-func (c *Client) isSuspended() bool {
+func (c *Client) setTerminalError(ctx context.Context, err error) bool {
 	c.lifecycle.access.Lock()
 	defer c.lifecycle.access.Unlock()
-	return c.lifecycle.resumed != nil
-}
-
-func (c *Client) waitResumed(ctx context.Context) bool {
-	c.lifecycle.access.Lock()
-	resumed := c.lifecycle.resumed
-	c.lifecycle.access.Unlock()
-	if resumed == nil {
-		return true
-	}
-	select {
-	case <-ctx.Done():
+	if ctx.Err() != nil {
 		return false
-	case <-resumed:
-		return true
 	}
-}
-
-func (c *Client) setTerminalError(err error) {
-	c.lifecycle.access.Lock()
 	c.lifecycle.terminalError = err
-	c.stopDataReadsLocked()
 	c.signalStateChangedLocked()
-	c.lifecycle.access.Unlock()
+	return true
 }
 
 func (c *Client) readySession() clientSession {
 	c.lifecycle.access.Lock()
 	defer c.lifecycle.access.Unlock()
-	if c.lifecycle.closed || c.lifecycle.terminalError != nil || c.lifecycle.currentSession == nil || !c.lifecycle.currentSession.Ready() {
+	return c.readySessionLocked()
+}
+
+func (c *Client) readySessionLocked() clientSession {
+	if c.lifecycle.closed || c.lifecycle.suspended || c.lifecycle.terminalError != nil || c.lifecycle.currentSession == nil || !c.lifecycle.currentSession.Ready() {
 		return nil
 	}
 	return c.lifecycle.currentSession
-}
-
-func (c *Client) currentDataReadError() error {
-	c.lifecycle.access.Lock()
-	defer c.lifecycle.access.Unlock()
-	if c.lifecycle.terminalError != nil {
-		return c.lifecycle.terminalError
-	}
-	if c.lifecycle.closed {
-		return ErrClientClosed
-	}
-	return nil
-}
-
-func (c *Client) isClosed() bool {
-	c.lifecycle.access.Lock()
-	defer c.lifecycle.access.Unlock()
-	return c.lifecycle.closed
-}
-
-func (c *Client) stopDataReadsLocked() {
-	if c.lifecycle.dataReadStopped {
-		return
-	}
-	close(c.lifecycle.dataReadDone)
-	c.lifecycle.dataReadStopped = true
 }
 
 type clientRemote struct {

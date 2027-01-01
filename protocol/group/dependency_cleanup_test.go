@@ -133,7 +133,7 @@ func TestCleanupRechecksOldPersistentCarrier(t *testing.T) {
 				old, bad := newFallbackHealthTestOutbound("old", true), newFallbackHealthTestOutbound("bad", false)
 				source := newCleanupSource(t, manager, kind, old, bad)
 				persistent, backup := newFallbackHealthTestOutbound("persistent", true), newFallbackHealthTestOutbound("backup", true)
-				persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: "External"}, source.network)
+				persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, source.network)
 				dependent := newDependencyTestURLTest(t, manager, "dependent", persistent, backup)
 				release, done := make(chan struct{}), make(chan struct{})
 				source.connections().Add(cleanupCloseHook(func() { <-release }), false)
@@ -168,7 +168,7 @@ func TestObsoleteCleanupPreservesNewPathAndDial(t *testing.T) {
 				old, bad, fresh := newFallbackHealthTestOutbound("old", true), newFallbackHealthTestOutbound("bad", false), newFallbackHealthTestOutbound("fresh", true)
 				source := newCleanupSource(t, manager, kind, old, bad, fresh)
 				persistent := newFallbackHealthTestOutbound("persistent", true)
-				persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: "External"}, source.network)
+				persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, source.network)
 				dependent := newDependencyTestURLTest(t, manager, "dependent", persistent)
 				release, done := make(chan struct{}), make(chan struct{})
 				source.connections().Add(cleanupCloseHook(func() { <-release }), false)
@@ -232,7 +232,7 @@ func TestCleanupCoalescesFastOrRetainedConnections(t *testing.T) {
 					old, fresh := newFallbackHealthTestOutbound("old", true), newFallbackHealthTestOutbound("fresh", true)
 					source := newCleanupSource(t, manager, kind, old, fresh)
 					persistent := newFallbackHealthTestOutbound("persistent", true)
-					persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: "External"}, source.network)
+					persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, source.network)
 					newDependencyTestURLTest(t, manager, "dependent", persistent)
 					var closed atomic.Bool
 					source.connections().Add(cleanupCloseHook(func() { closed.Store(true) }), external)
@@ -256,7 +256,7 @@ func TestCleanupShutdownDoesNotRecheck(t *testing.T) {
 				old, bad := newFallbackHealthTestOutbound("old", true), newFallbackHealthTestOutbound("bad", false)
 				source := newCleanupSource(t, manager, kind, old, bad)
 				persistent := newFallbackHealthTestOutbound("persistent", true)
-				persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: "External"}, source.network)
+				persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, source.network)
 				dependent := newDependencyTestURLTest(t, manager, "dependent", persistent)
 				release, done := make(chan struct{}), make(chan struct{})
 				source.connections().Add(cleanupCloseHook(func() { <-release }), false)
@@ -287,7 +287,7 @@ func TestCleanupRechecksDependentFallback(t *testing.T) {
 				old, bad := newFallbackHealthTestOutbound("old", true), newFallbackHealthTestOutbound("bad", false)
 				source := newCleanupSource(t, manager, kind, old, bad)
 				persistent, backup := newFallbackHealthTestOutbound("persistent", true), newFallbackHealthTestOutbound("backup", true)
-				persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: "External"}, source.network)
+				persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, source.network)
 				dependent := newTestFallback(fallbackCandidate{tag: persistent.Tag(), outbound: persistent}, fallbackCandidate{tag: backup.Tag(), outbound: backup})
 				dependent.Adapter = outboundAdapter.NewAdapter("fallback", "dependent", []string{N.NetworkTCP}, nil)
 				dependent.ctx, dependent.cancel = context.WithCancel(t.Context())
@@ -332,7 +332,7 @@ func TestCleanupKeepsIndependentNetworkGeneration(t *testing.T) {
 		g.initialTCPReady, g.initialUDPReady = true, true
 		makeDependent := func(network string) (*URLTest, *fallbackHealthTestOutbound, *fallbackHealthTestOutbound) {
 			persistent, backup := newFallbackHealthTestOutbound(network+"-persistent", true), newFallbackHealthTestOutbound(network+"-backup", true)
-			persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: source.Tag()}, network)
+			persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: source.Tag()}}, network)
 			return newDependencyTestURLTest(t, manager, network+"-dependent", persistent, backup), persistent, backup
 		}
 		tcp, tcpPersistent, tcpBackup := makeDependent(N.NetworkTCP)
@@ -387,7 +387,7 @@ func TestCleanupFencesProbeStillUsingOldSession(t *testing.T) {
 		old, bad := newFallbackHealthTestOutbound("old", true), newFallbackHealthTestOutbound("bad", false)
 		source := newCleanupSource(t, manager, "selector", old, bad)
 		persistent := &cleanupHeldOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("persistent", true), started: make(chan struct{}), release: make(chan struct{})}
-		persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: "External"}, N.NetworkTCP)
+		persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, N.NetworkTCP)
 		backup := newFallbackHealthTestOutbound("backup", true)
 		dependent := newDependencyTestURLTest(t, manager, "dependent", persistent, backup)
 		release, done := make(chan struct{}), make(chan struct{})
@@ -424,7 +424,7 @@ func TestNestedSelectorRepopulationKeepsRecoveryGoal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
 		old := newFallbackHealthTestOutbound("p/old", false)
-		old.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", old.Tag(), []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{Detour: "External"}, N.NetworkTCP)
+		old.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", old.Tag(), []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, N.NetworkTCP)
 		provider := &testProvider{tag: "p", outbounds: []adapter.Outbound{old}}
 		nested := newDependencyTestSelector(t, manager, "nested", old)
 		nested.providers, nested.providerTags = map[string]adapter.Provider{provider.Tag(): provider}, []string{provider.Tag()}
@@ -445,7 +445,7 @@ func TestNestedSelectorRepopulationKeepsRecoveryGoal(t *testing.T) {
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
 		fresh := newFallbackHealthTestOutbound("p/new", false)
-		fresh.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", fresh.Tag(), []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{Detour: "External"}, N.NetworkTCP)
+		fresh.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", fresh.Tag(), []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, N.NetworkTCP)
 		manager.outbounds[fresh.Tag()] = fresh
 		provider.outbounds = []adapter.Outbound{fresh}
 		if err := nested.onProviderUpdated(provider.Tag()); err != nil {
@@ -472,7 +472,7 @@ func TestCleanupDoesNotInvalidateNewlyReadyUDPPath(t *testing.T) {
 		enableTestUDPProbe(t, g)
 		g.selectedOutboundUDP, g.initialUDPReady = a, true
 		persistent := newFallbackHealthTestOutbound("persistent", true)
-		persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: source.Tag()}, N.NetworkUDP)
+		persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: source.Tag()}}, N.NetworkUDP)
 		dependent := newDependencyTestURLTest(t, manager, "dependent", persistent)
 		release, done := make(chan struct{}), make(chan struct{})
 		g.udpInterruptGroup.Add(cleanupCloseHook(func() { <-release }), false)
@@ -504,7 +504,7 @@ func TestCleanupReachesCurrentConsumers(t *testing.T) {
 				old, fresh := newFallbackHealthTestOutbound("old", true), newFallbackHealthTestOutbound("fresh", false)
 				external := newDependencyTestSelector(t, manager, "External", old, fresh)
 				persistent := newFallbackHealthTestOutbound("persistent", true)
-				persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: external.Tag()}, N.NetworkTCP)
+				persistent.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", persistent.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: external.Tag()}}, N.NetworkTCP)
 				backup, other := newFallbackHealthTestOutbound("backup", true), newFallbackHealthTestOutbound("other", true)
 				nested := newDependencyTestSelector(t, manager, "nested", other, persistent)
 				nested.initialized.Store(true)

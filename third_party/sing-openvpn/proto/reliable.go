@@ -22,24 +22,31 @@ type inFlightPacket struct {
 	packet                   *Packet
 	retransmissionDeadline   time.Time
 	higherPacketAcknowledges int
-	retransmissionCount      int
+	retransmissionInterval   time.Duration
 }
 
+// Upstream reliable_send starts the next timeout on each send, including
+// the first, and only counts higher acknowledgments received since that send.
 func (p *inFlightPacket) scheduleForRetransmission(now time.Time) {
-	p.retransmissionCount++
-	retransmissionInterval := InitialRetransmissionTimeout * time.Duration(1<<max(0, p.retransmissionCount-1))
-	retransmissionInterval = min(retransmissionInterval, MaximumRetransmissionTimeout)
-	p.retransmissionDeadline = now.Add(retransmissionInterval)
+	p.retransmissionDeadline = now.Add(p.retransmissionInterval)
+	p.retransmissionInterval = min(p.retransmissionInterval*2, MaximumRetransmissionTimeout)
+	p.higherPacketAcknowledges = 0
 }
 
 type OutgoingReliableState struct {
+	initialTimeout          time.Duration
 	access                  sync.Mutex
 	inFlightPackets         []*inFlightPacket
 	pendingAcknowledgmentID map[PacketID]struct{}
 }
 
 func NewOutgoingReliableState() *OutgoingReliableState {
+	return NewOutgoingReliableStateWithTimeout(InitialRetransmissionTimeout)
+}
+
+func NewOutgoingReliableStateWithTimeout(initialTimeout time.Duration) *OutgoingReliableState {
 	return &OutgoingReliableState{
+		initialTimeout:          initialTimeout,
 		inFlightPackets:         make([]*inFlightPacket, 0, ReliableSendBufferSize),
 		pendingAcknowledgmentID: make(map[PacketID]struct{}),
 	}
@@ -68,7 +75,10 @@ func (s *OutgoingReliableState) InsertOutgoingPacket(
 		s.returnAcknowledgmentIDsLocked(acknowledgmentIDs)
 		return nil, err
 	}
-	s.inFlightPackets = append(s.inFlightPackets, &inFlightPacket{packet: packet})
+	s.inFlightPackets = append(s.inFlightPackets, &inFlightPacket{
+		packet:                 packet,
+		retransmissionInterval: s.initialTimeout,
+	})
 	sort.SliceStable(s.inFlightPackets, func(leftIndex, rightIndex int) bool {
 		return s.inFlightPackets[leftIndex].packet.ID < s.inFlightPackets[rightIndex].packet.ID
 	})

@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -27,12 +28,27 @@ type DetourDialer struct {
 	owner                   *detourOwner
 }
 
-func NewDetour(outboundManager adapter.OutboundManager, detour string, disableEmptyDirectCheck bool) N.Dialer {
-	return &DetourDialer{
+func NewDetour(outboundManager adapter.OutboundManager, tag string, disableEmptyDirectCheck bool) N.Dialer {
+	dialer, _ := NewDetourWithReference(outboundManager, option.OutboundReference{Tag: tag}, disableEmptyDirectCheck)
+	return dialer
+}
+
+func NewDetourWithReference(outboundManager adapter.OutboundManager, reference option.OutboundReference, disableEmptyDirectCheck bool) (N.Dialer, error) {
+	dialer := &DetourDialer{
 		outboundManager:         outboundManager,
-		detour:                  detour,
 		disableEmptyDirectCheck: disableEmptyDirectCheck,
 	}
+	dialer.detour = reference.Tag
+	if len(reference.Parameters) > 0 {
+		binder, supported := outboundManager.(adapter.OutboundReferenceBinder)
+		if !supported {
+			return nil, E.New("outbound manager does not support reference parameters")
+		}
+		if err := binder.BindReference(reference, &dialer.detour); err != nil {
+			return nil, err
+		}
+	}
+	return dialer, nil
 }
 
 func NewDefaultOutboundDetour(outboundManager adapter.OutboundManager) N.Dialer {
@@ -57,7 +73,7 @@ func (d *DetourDialer) Dialer() (N.Dialer, error) {
 
 func (d *DetourDialer) init() {
 	var dialer adapter.Outbound
-	if d.detour != "" {
+	if !d.defaultOutbound {
 		var loaded bool
 		dialer, loaded = d.outboundManager.Outbound(d.detour)
 		if !loaded {

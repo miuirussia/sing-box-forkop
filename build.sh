@@ -24,7 +24,7 @@ REQUIRED_TAGS=(with_clash_api with_utls badlinkname tfogo_checklinkname0)
 OPTIONAL_TAGS=(
   with_gvisor with_quic with_wireguard with_openvpn with_trusttunnel
   with_vmess with_snell with_ssh with_shadowtls with_tor with_anytls
-  with_tailscale with_naive with_openconnect with_mieru with_ikev2 with_sstp
+  with_tailscale with_naive with_openconnect with_mieru with_ikev2 with_sstp with_netbird
 )
 BASE_TAGS=(
   with_gvisor with_quic with_wireguard with_openvpn with_trusttunnel
@@ -32,7 +32,7 @@ BASE_TAGS=(
 )
 TINY_TAGS=(with_quic)
 # Forkop runs these tunnels on gVisor's network stack.
-GVISOR_TAGS=(with_wireguard with_openvpn with_openconnect with_tailscale)
+GVISOR_TAGS=(with_wireguard with_openvpn with_openconnect with_tailscale with_netbird)
 
 usage() {
   cat <<'EOF'

@@ -43,10 +43,13 @@ func (c *tlsClient) pullConfigurationAndCipher(remoteCipherName string) (string,
 			}
 		}
 		controlRecord, readErr := c.control.readRecord(readDeadline)
-		if readErr != nil {
+		if readErr != nil || c.sessionContext.Err() != nil {
 			cancelErr := c.canceledChallengeError()
 			if cancelErr != nil {
 				return "", "", cancelErr
+			}
+			if err := c.sessionContext.Err(); err != nil {
+				return "", "", err
 			}
 			if !E.IsTimeout(readErr) {
 				return "", "", readErr
@@ -141,14 +144,24 @@ func (c *tlsClient) pullConfigurationAndCipher(remoteCipherName string) (string,
 }
 
 func (c *tlsClient) controlMessageLoop() {
-	for {
-		select {
-		case <-c.sessionContext.Done():
-			c.finish(nil)
-			return
-		default:
+	// Upstream send_auth_pending_messages (push.c) sends AUTH_PENDING
+	// before INFO_PRE. Only the next challenge inherits that deadline.
+	var challengeDeadline, nextChallengeDeadline time.Time
+	for c.sessionContext.Err() == nil {
+		now := time.Now()
+		readDeadline := now.Add(time.Second)
+		if !challengeDeadline.IsZero() {
+			if !now.Before(challengeDeadline) {
+				c.authentication.clearChallengeOwnedBy(c)
+				challengeDeadline = time.Time{}
+			} else if challengeDeadline.Before(readDeadline) {
+				readDeadline = challengeDeadline
+			}
 		}
-		controlRecord, err := c.control.readRecord(time.Now().Add(time.Second))
+		controlRecord, err := c.control.readRecord(readDeadline)
+		if c.sessionContext.Err() != nil {
+			break
+		}
 		if err != nil {
 			if E.IsTimeout(err) {
 				continue
@@ -156,12 +169,25 @@ func (c *tlsClient) controlMessageLoop() {
 			c.finish(err)
 			return
 		}
-		dispatchErr := c.dispatchControlDirective(controlRecord)
-		if dispatchErr != nil {
-			c.finish(dispatchErr)
-			return
+		switch directive := classifyTLSControlDirective(controlRecord); directive {
+		case tlsControlDirectiveAuthPending:
+			challengeDeadline = authPendingDeadline(c.options, controlRecord)
+			c.authentication.updateChallengeDeadline(c, challengeDeadline)
+			nextChallengeDeadline = challengeDeadline
+		case tlsControlDirectiveInfoPre:
+			if c.handleServerPushedInfo(controlRecord, nextChallengeDeadline) {
+				challengeDeadline = nextChallengeDeadline
+				nextChallengeDeadline = time.Time{}
+			}
+		default:
+			dispatchErr := c.dispatchControlDirective(directive, controlRecord)
+			if dispatchErr != nil {
+				c.finish(dispatchErr)
+				return
+			}
 		}
 	}
+	c.finish(nil)
 }
 
 func (c *tlsClient) remoteTransportAddress() netip.Addr {

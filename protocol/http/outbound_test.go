@@ -28,7 +28,7 @@ func TestHTTPDetourNetworksFollowTransportVersion(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			options := option.HTTPOutboundOptions{
-				DialerOptions:               option.DialerOptions{Detour: "carrier"},
+				DialerOptions:               option.DialerOptions{Detour: option.OutboundReference{Tag: "carrier"}},
 				ServerOptions:               option.ServerOptions{Server: "proxy.example", ServerPort: 443},
 				Version:                     test.version,
 				DisableVersionFallback:      test.disableFallback,

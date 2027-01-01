@@ -72,7 +72,7 @@ func NewWARPEndpoint(ctx context.Context, router adapter.Router, logger log.Cont
 	}
 	return newEndpoint(ctx, router, logger, tag, deviceConfiguration{
 		Type: endpointType, Options: options, Amnezia: oneSidedAmneziaOptions(amnezia),
-		KernelDetour: options.Kernel && options.Detour != "",
+		KernelDetour: options.Kernel && options.Detour.Tag != "",
 	})
 }
 
@@ -151,7 +151,7 @@ func newEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		logger:         logger,
 		localAddresses: options.Address,
 	}
-	if options.Detour != "" && options.ListenPort != 0 {
+	if options.Detour.Tag != "" && options.ListenPort != 0 {
 		return nil, E.New("`listen_port` is conflict with `detour`")
 	}
 	configuration, identities, err := config.key()

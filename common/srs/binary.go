@@ -384,7 +384,7 @@ func writeDefaultRule(writer varbin.Writer, rule option.DefaultHeadlessRule, gen
 			return err
 		}
 	}
-	if len(rule.SourceIPCIDR) > 0 || mmap != nil && rule.SourceIPSet != nil {
+	if len(rule.SourceIPCIDR) > 0 || rule.SourceIPSet != nil {
 		err = writeRuleItemCIDR(writer, ruleItemSourceIPCIDR, rule.SourceIPCIDR, rule.SourceIPSet, mmap)
 		if err != nil {
 			return E.Cause(err, "source_ip_cidr")

@@ -52,10 +52,8 @@ func classifyTLSControlDirective(payload []byte) tlsControlDirective {
 	}
 }
 
-// Upstream parse_incoming_control_channel_command (forward.c) treats
-// AUTH_PENDING as informational.
-func (c *tlsClient) dispatchControlDirective(controlRecord []byte) error {
-	switch classifyTLSControlDirective(controlRecord) {
+func (c *tlsClient) dispatchControlDirective(directive tlsControlDirective, controlRecord []byte) error {
+	switch directive {
 	case tlsControlDirectiveAuthFailed:
 		return c.authFailedError(controlRecord)
 	case tlsControlDirectiveRestart:
@@ -64,9 +62,6 @@ func (c *tlsClient) dispatchControlDirective(controlRecord []byte) error {
 		return ErrServerHalt
 	case tlsControlDirectiveExit:
 		return ErrServerExit
-	case tlsControlDirectiveInfoPre:
-		c.handleServerPushedInfo(controlRecord, time.Time{})
-		return nil
 	case tlsControlDirectivePushReply:
 		decodedPushedOptions, _, decoded := decodePushReplyPayloadWithFilters(controlRecord, c.remoteTransportAddress(), c.options.Pull.Filters)
 		if !decoded {
@@ -78,15 +73,15 @@ func (c *tlsClient) dispatchControlDirective(controlRecord []byte) error {
 	}
 }
 
-func (c *tlsClient) handleServerPushedInfo(controlRecord []byte, deadline time.Time) {
+func (c *tlsClient) handleServerPushedInfo(controlRecord []byte, deadline time.Time) bool {
 	payload := normalizeControlPayload(controlRecord)
 	_, infoPayload, hasPayload := strings.Cut(payload, ",")
 	if !hasPayload {
-		return
+		return false
 	}
 	challenge, parsed := parseServerPushedChallenge(infoPayload)
 	if !parsed {
-		return
+		return false
 	}
 	challenge.ID = newChallengeID()
 	username := c.authentication.loadStagedCredentials().username
@@ -114,7 +109,8 @@ func (c *tlsClient) handleServerPushedInfo(controlRecord []byte, deadline time.T
 			return c.control.writePayload(responsePayload, time.Now().Add(c.options.Timing.HandWindow))
 		}
 	}
-	c.authentication.publishChallenge(state)
+	c.authentication.publishChallenge(c.sessionContext, state)
+	return true
 }
 
 func (c *tlsClient) authFailedError(controlRecord []byte) error {

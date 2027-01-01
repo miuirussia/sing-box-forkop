@@ -42,7 +42,6 @@ type clientAuthenticationSession struct {
 	staged                      stagedCredentials
 	sentChallengeResponse       bool
 	previousAuthenticationError string
-	closed                      bool
 }
 
 // Upstream auth_user_pass_setup (ssl.c) fills auth_user_pass once, before the
@@ -229,7 +228,7 @@ func (a *clientAuthenticationSession) interceptAuthChallenge(ctx context.Context
 	return true, nil
 }
 
-func (a *clientAuthenticationSession) clearPreviousAuthFailure() {
+func (a *clientAuthenticationSession) completeLogin() {
 	a.access.Lock()
 	a.previousAuthenticationError = ""
 	a.access.Unlock()
@@ -350,6 +349,7 @@ func parseAuthFailedPayload(payload []byte) authFailedInfo {
 		return info
 	}
 	info.temporary = true
+	info.advance = AuthFailedAdvanceStay
 	suffix = strings.TrimPrefix(suffix, "TEMP")
 	if strings.HasPrefix(suffix, "[") {
 		closingBracketIndex := strings.Index(suffix, "]")

@@ -59,7 +59,7 @@ func underlayMarks(t *testing.T, transport string, multiplexing string) []bool {
 	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), &markOutboundManager{outbound: detour})
 	logger := log.NewNOPFactory().Logger()
 	instance, err := NewOutbound(ctx, nil, logger, "mieru", option.MieruOutboundOptions{
-		DialerOptions: option.DialerOptions{Detour: "detour"},
+		DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "detour"}},
 		ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 4443},
 		Transport:     transport,
 		UserName:      "user",

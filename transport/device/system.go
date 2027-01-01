@@ -11,6 +11,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/kernelports"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip/header"
@@ -112,10 +113,17 @@ func (d *systemDevice) startLocked() error {
 func (d *systemDevice) buildTunOptions() tun.Options {
 	networkManager := service.FromContext[adapter.NetworkManager](d.options.Context)
 	inet4Addresses, inet6Addresses := splitPrefixes(d.options.Configuration.Address)
+	inet4Routes, inet6Routes := splitPrefixes(d.options.Configuration.Routes)
 	return tun.Options{
-		Name:                 d.options.Name,
-		Inet4Address:         inet4Addresses,
-		Inet6Address:         inet6Addresses,
+		Name:              d.options.Name,
+		Inet4Address:      inet4Addresses,
+		Inet6Address:      inet6Addresses,
+		Inet4RouteAddress: inet4Routes,
+		Inet6RouteAddress: inet6Routes,
+		InterfaceRoute:    d.options.InterfaceRoute,
+		// On darwin, sing-tun only splits the default route of an address family without route
+		// addresses when AutoRoute is set; with InterfaceScope every route stays interface scoped.
+		AutoRoute:            C.IsDarwin && !d.options.InterfaceRoute && len(d.options.Configuration.Routes) > 0,
 		MTU:                  d.options.MTU,
 		GSO:                  true,
 		InterfaceScope:       true,
@@ -127,15 +135,18 @@ func (d *systemDevice) buildTunOptions() tun.Options {
 	}
 }
 
+type tunBatchReader interface {
+	BatchRead(frontHeadroom int, rearHeadroom int) ([]*buf.Buffer, error)
+}
+
 func (d *systemDevice) readLoop(tunInterface tun.Tun, mtu int) {
 	linuxTUN, isLinuxTUN := tunInterface.(tun.LinuxTUN)
 	if isLinuxTUN && linuxTUN.BatchSize() > 1 {
 		d.readLoopLinux(linuxTUN, linuxTUN.BatchSize(), mtu)
 		return
 	}
-	darwinTUN, isDarwinTUN := tunInterface.(tun.DarwinTUN)
-	if isDarwinTUN {
-		d.readLoopDarwin(darwinTUN)
+	if reader, ok := tunInterface.(tunBatchReader); ok {
+		d.readLoopBatch(reader)
 		return
 	}
 	frontHeadroom := d.options.PacketFrontHeadroom
@@ -212,7 +223,7 @@ func (d *systemDevice) readLoopLinux(tunInterface tun.LinuxTUN, batchSize int, m
 	}
 }
 
-func (d *systemDevice) readLoopDarwin(tunInterface tun.DarwinTUN) {
+func (d *systemDevice) readLoopBatch(tunInterface tunBatchReader) {
 	frontHeadroom := d.options.PacketFrontHeadroom
 	rearHeadroom := d.options.PacketRearHeadroom
 	for {
@@ -313,6 +324,7 @@ func (d *systemDevice) WriteInboundBuffers(packetBuffers []*buf.Buffer) error {
 }
 
 func (d *systemDevice) writeBuffers(packetBuffers []*buf.Buffer) error {
+	defer buf.ReleaseMulti(packetBuffers)
 	d.stateAccess.RLock()
 	tunInterface := d.device
 	reconfiguring := d.reconfiguring
@@ -345,10 +357,6 @@ func (d *systemDevice) writeBuffers(packetBuffers []*buf.Buffer) error {
 		_, err := linuxTUN.BatchWrite(packets, headroom)
 		buf.ReleaseMulti(temporaryBuffers)
 		return err
-	}
-	darwinTUN, isDarwinTUN := tunInterface.(tun.DarwinTUN)
-	if isDarwinTUN {
-		return darwinTUN.BatchWrite(packetBuffers)
 	}
 	for _, packetBuffer := range packetBuffers {
 		err := d.writePacket(packetBuffer.Bytes())

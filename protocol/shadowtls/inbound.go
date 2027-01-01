@@ -49,8 +49,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		handshakeForServerName = make(map[string]shadowtls.HandshakeConfig)
 		if options.HandshakeForServerName != nil {
 			for _, entry := range options.HandshakeForServerName.Entries() {
-				if entry.Value.Detour != "" {
-					inbound.references = append(inbound.references, entry.Value.Detour)
+				if entry.Value.Detour.Tag != "" {
+					inbound.references = append(inbound.references, entry.Value.Detour.Tag)
 				}
 				handshakeDialer, err := dialer.New(ctx, entry.Value.DialerOptions, entry.Value.ServerIsDomain())
 				if err != nil {
@@ -71,8 +71,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	if options.Handshake.Detour != "" {
-		inbound.references = append(inbound.references, options.Handshake.Detour)
+	if options.Handshake.Detour.Tag != "" {
+		inbound.references = append(inbound.references, options.Handshake.Detour.Tag)
 	}
 	service, err := shadowtls.NewService(shadowtls.ServiceConfig{
 		Version:  options.Version,
@@ -118,8 +118,8 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	err := h.service.NewConnection(adapter.WithContext(log.ContextWithNewID(ctx), &metadata), conn, metadata.Source, metadata.Destination, onClose)
-	N.CloseOnHandshakeFailure(conn, onClose, err)
 	if err != nil {
+		N.CloseOnHandshakeFailure(conn, onClose, err)
 		if E.IsClosedOrCanceled(err) {
 			h.logger.DebugContext(ctx, "connection closed: ", err)
 		} else {

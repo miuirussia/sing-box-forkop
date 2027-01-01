@@ -201,14 +201,14 @@ func TestDesyncSocketControlsRejectDetour(t *testing.T) {
 				if _, err := NormalizeDesyncOptions(options); err != nil {
 					t.Fatalf("direct socket controls rejected: %v", err)
 				}
-				options.Detour = "base"
+				options.Detour = OutboundReference{Tag: "base"}
 				if _, err := NormalizeDesyncOptions(options); err == nil || !strings.Contains(err.Error(), "socket") || !strings.Contains(err.Error(), "detour") {
 					t.Fatalf("silently ignored socket controls need a clear validation error, got %v", err)
 				}
 			})
 		}
 	}
-	if _, err := NormalizeDesyncOptions(DesyncOptions{Preset: "auto", DialerOptions: DialerOptions{Detour: "base"}}); err != nil {
+	if _, err := NormalizeDesyncOptions(DesyncOptions{Preset: "auto", DialerOptions: DialerOptions{Detour: OutboundReference{Tag: "base"}}}); err != nil {
 		t.Fatalf("detour without socket controls rejected: %v", err)
 	}
 }

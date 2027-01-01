@@ -80,6 +80,10 @@ type URLTest struct {
 }
 
 func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.URLTestOutboundOptions) (adapter.Outbound, error) {
+	tags, bindErr := bindGroupReferences(ctx, options.Outbounds)
+	if bindErr != nil {
+		return nil, bindErr
+	}
 	timeout := time.Duration(options.Timeout)
 	if timeout < 0 || timeout > time.Minute {
 		return nil, E.New("invalid URLTest timeout: use a positive duration up to 1 minute")
@@ -99,11 +103,11 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}
 	}
 	outbound := &URLTest{
-		Adapter:                      outbound.NewAdapter(C.TypeURLTest, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
+		Adapter:                      outbound.NewAdapter(C.TypeURLTest, tag, []string{N.NetworkTCP, N.NetworkUDP}, tags),
 		ctx:                          ctx,
 		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
 		logger:                       logger,
-		tags:                         options.Outbounds,
+		tags:                         tags,
 		link:                         options.URL,
 		expectedStatus:               expectedStatus,
 		udpProbe:                     udpProbe,
@@ -123,13 +127,6 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 		include:         (*regexp.Regexp)(options.Include),
 		excludeTypes:    excludedOutboundTypes(options.ExcludeTypes),
 		useAllProviders: options.UseAllProviders,
-	}
-	tagSet := make(map[string]struct{}, len(outbound.tags))
-	for _, tag := range outbound.tags {
-		if _, loaded := tagSet[tag]; loaded {
-			return nil, E.New("duplicate tag: ", tag)
-		}
-		tagSet[tag] = struct{}{}
 	}
 	return outbound, nil
 }

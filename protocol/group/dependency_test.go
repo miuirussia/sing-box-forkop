@@ -520,7 +520,7 @@ func TestURLTestLifecyclePublishesGroupBeforeNotifications(t *testing.T) {
 		member := newFallbackHealthTestOutbound("member", true)
 		manager := &testOutboundManager{outbounds: map[string]adapter.Outbound{member.Tag(): member}}
 		ctx := service.ContextWith[adapter.OutboundManager](pause.WithDefaultManager(t.Context()), manager)
-		outbound, err := NewURLTest(ctx, nil, log.NewNOPFactory().NewLogger("test"), "group", option.URLTestOutboundOptions{GroupCommonOption: option.GroupCommonOption{Outbounds: []string{member.Tag()}}})
+		outbound, err := NewURLTest(ctx, nil, log.NewNOPFactory().NewLogger("test"), "group", option.URLTestOutboundOptions{GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{option.OutboundReference{Tag: member.Tag()}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -898,7 +898,7 @@ func TestDetourChangesFollowCarrierNetworks(t *testing.T) {
 		ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
 		// A UDP-only advertised payload still uses VLESS's TCP carrier.
 		tcpProxy, err := vless.NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("vless"), "udp-over-tcp", option.VLESSOutboundOptions{
-			DialerOptions: option.DialerOptions{Detour: external.Tag()},
+			DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: external.Tag()}},
 			ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 443},
 			UUID:          "11111111-2222-3333-4444-555555555555", Network: "udp",
 		})
@@ -906,7 +906,7 @@ func TestDetourChangesFollowCarrierNetworks(t *testing.T) {
 			t.Fatal(err)
 		}
 		udpTunnel := newFallbackHealthTestOutbound("tcp-over-udp", true)
-		udpTunnel.Adapter = outboundAdapter.NewAdapterWithDialerOptions(C.TypeWireGuard, udpTunnel.Tag(), []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{Detour: external.Tag()}, N.NetworkUDP)
+		udpTunnel.Adapter = outboundAdapter.NewAdapterWithDialerOptions(C.TypeWireGuard, udpTunnel.Tag(), []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{Detour: option.OutboundReference{Tag: external.Tag()}}, N.NetworkUDP)
 		dependent := newDependencyTestURLTest(t, manager, "dependent", udpTunnel, tcpProxy)
 		group := dependent.group
 		enableTestUDPProbe(t, group)

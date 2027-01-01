@@ -80,7 +80,7 @@ func TestRemoteRuleSetMissingDetourDoesNotFallbackOrFailStartup(t *testing.T) {
 		Format: C.RuleSetFormatAuto,
 		RemoteOptions: option.RemoteRuleSet{
 			URL:            "https://example.com/rules",
-			DownloadDetour: "proxy",
+			DownloadDetour: option.OutboundReference{Tag: "proxy"},
 			UpdateInterval: badoption.Duration(time.Hour),
 		},
 	})
@@ -110,7 +110,7 @@ func TestRemoteAutoRuleSetUsesConfiguredDetour(t *testing.T) {
 		Format: C.RuleSetFormatAuto,
 		RemoteOptions: option.RemoteRuleSet{
 			URL:            server.URL,
-			DownloadDetour: "proxy",
+			DownloadDetour: option.OutboundReference{Tag: "proxy"},
 		},
 	})
 	if err := ruleSet.StartContext(ctx, startContext); err != nil {
@@ -142,7 +142,7 @@ func TestRemoteRuleSetHTTPFailureDoesNotFailStartup(t *testing.T) {
 		Format: C.RuleSetFormatAuto,
 		RemoteOptions: option.RemoteRuleSet{
 			URL:            server.URL,
-			DownloadDetour: "proxy",
+			DownloadDetour: option.OutboundReference{Tag: "proxy"},
 			UpdateInterval: badoption.Duration(time.Hour),
 		},
 	})
@@ -168,7 +168,7 @@ func TestRemoteRuleSetMalformedDownloadDoesNotFailStartup(t *testing.T) {
 		Format: C.RuleSetFormatAuto,
 		RemoteOptions: option.RemoteRuleSet{
 			URL:            server.URL,
-			DownloadDetour: "proxy",
+			DownloadDetour: option.OutboundReference{Tag: "proxy"},
 			UpdateInterval: badoption.Duration(time.Hour),
 		},
 	})
@@ -213,7 +213,7 @@ func TestRemoteRuleSetRefetchesCacheOfAnotherURL(t *testing.T) {
 				Format: C.RuleSetFormatAuto,
 				RemoteOptions: option.RemoteRuleSet{
 					URL:            server.URL,
-					DownloadDetour: "proxy",
+					DownloadDetour: option.OutboundReference{Tag: "proxy"},
 				},
 			})
 			defer ruleSet.Close()
@@ -292,7 +292,7 @@ func TestRemoteRuleSetWithoutUpdateIntervalIsNotScheduled(t *testing.T) {
 			Format: C.RuleSetFormatAuto,
 			RemoteOptions: option.RemoteRuleSet{
 				URL:            server.URL,
-				DownloadDetour: "proxy",
+				DownloadDetour: option.OutboundReference{Tag: "proxy"},
 				UpdateInterval: badoption.Duration(updateInterval),
 			},
 		})
@@ -344,7 +344,7 @@ func (t *ruleSetHTTPTransport) Reset() { t.CloseIdleConnections() }
 
 func (m *ruleSetHTTPClientManager) ResolveTransport(_ context.Context, _ logger.ContextLogger, options option.HTTPClientOptions) (adapter.HTTPTransport, error) {
 	return &ruleSetHTTPTransport{&http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-		outbound, found := m.outbound.Outbound(options.Detour)
+		outbound, found := m.outbound.Outbound(options.Detour.Tag)
 		if !found {
 			return nil, errors.New("configured detour unavailable")
 		}

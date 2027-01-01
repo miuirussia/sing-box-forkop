@@ -1440,7 +1440,7 @@ func TestURLTestProbeLimits(t *testing.T) {
 						Adapter: outboundAdapter.NewAdapter("test", tag, []string{network}, nil),
 						started: make(chan struct{}),
 					}
-					options.Outbounds = append(options.Outbounds, tag)
+					options.Outbounds = append(options.Outbounds, option.OutboundReference{Tag: tag})
 				}
 				options.URL = "http://health.test/"
 				options.Timeout = badoption.Duration(2 * time.Second)

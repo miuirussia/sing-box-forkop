@@ -38,8 +38,8 @@ func NewAdapter(outboundType string, outboundTag string, network []string, depen
 
 func NewAdapterWithDialerOptions(outboundType string, outboundTag string, network []string, dialOptions option.DialerOptions, detourNetworks ...string) Adapter {
 	var dependencies []string
-	if dialOptions.Detour != "" {
-		dependencies = []string{dialOptions.Detour}
+	if dialOptions.Detour.Tag != "" {
+		dependencies = []string{dialOptions.Detour.Tag}
 	}
 	a := NewAdapter(outboundType, outboundTag, network, dependencies)
 	a.detourNetworks = detourNetworks

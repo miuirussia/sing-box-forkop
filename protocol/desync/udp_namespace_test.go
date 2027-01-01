@@ -23,7 +23,7 @@ func namespaceOutbound(t *testing.T, tag string) *Outbound {
 	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), namespaceOutboundManager{})
 	out, err := NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("test"), tag, option.DesyncOptions{
 		Preset: "none", AutoTune: &on, Adaptive: &option.DesyncAdaptiveOptions{Candidates: []string{}},
-		DialerOptions: option.DialerOptions{Detour: "unused"},
+		DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "unused"}},
 	})
 	if err != nil {
 		t.Fatal(err)

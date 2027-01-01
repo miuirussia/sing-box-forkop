@@ -21,6 +21,7 @@ type tlsRenegotiator struct {
 	// Upstream key_state_init (ssl.c) stamps every key_state with
 	// must_negotiate = now + session->opt->handshake_window.
 	handshakeWindow    time.Duration
+	tlsTimeout         time.Duration
 	authDeferredWindow time.Duration
 
 	access           sync.Mutex
@@ -151,6 +152,7 @@ func (s *tlsRenegotiator) beginSoftReset(keyID uint8) (*tlsRenegotiationState, b
 		s.root.protection,
 		nil,
 		s.root.activity,
+		s.tlsTimeout,
 	)
 	s.states[keyID] = state
 	s.keys.beginHandover()

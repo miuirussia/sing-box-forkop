@@ -20,7 +20,7 @@ func TestTextRuleSetOptions(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"type":"remote","tag":"remote-list","format":"text","url":"https://example.com/list","download_detour":"proxy","update_interval":"1h"}`), &remote); err != nil {
 		t.Fatal(err)
 	}
-	if remote.Format != C.RuleSetFormatText || remote.RemoteOptions.DownloadDetour != "proxy" {
+	if remote.Format != C.RuleSetFormatText || remote.RemoteOptions.DownloadDetour.Tag != "proxy" {
 		t.Fatalf("unexpected remote text rule-set: %+v", remote)
 	}
 }

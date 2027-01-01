@@ -57,7 +57,7 @@ func (s *tlsServer) newSession(packetConnection proto.PacketConnection) *tlsServ
 	sessionContext, cancelSession := context.WithCancel(s.loopContext)
 	handshakeWindow := s.parent.options.Timing.HandWindow
 	session := &tlsServerSession{
-		tlsPeerSession:    newTLSPeerSession(s.parent.protocol, handshakeWindow, s.parent.options.Timing.RenegotiationInterval, true),
+		tlsPeerSession:    newTLSPeerSession(s.parent.protocol, handshakeWindow, proto.InitialRetransmissionTimeout, s.parent.options.Timing.RenegotiationInterval, true),
 		server:            s,
 		sessionContext:    sessionContext,
 		cancelSession:     cancelSession,
@@ -157,6 +157,7 @@ func (s *tlsServerSession) runTLSHandshake(initialControlPacket *proto.Packet) e
 		s.protection,
 		&s.rekey,
 		&tlsControlActivity{},
+		s.rekey.tlsTimeout,
 	)
 	if initialControlPacket != nil && !controlChannel.processIncomingControlPacket(initialControlPacket) {
 		return net.ErrClosed

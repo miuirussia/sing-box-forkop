@@ -41,7 +41,7 @@ func sampleDeviceConfiguration() deviceConfiguration {
 	return deviceConfiguration{
 		Type: "amneziawg",
 		Options: option.WireGuardCommonOptions{
-			DialerOptions: option.DialerOptions{Detour: "proxy"},
+			DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "proxy"}},
 			Kernel:        true,
 			MTU:           1280,
 			Address:       badoption.Listable[netip.Prefix]{netip.MustParsePrefix("10.8.1.5/32")},
@@ -77,7 +77,7 @@ func TestSharedDeviceKeyCoversEverySetting(t *testing.T) {
 		"mtu":           func(c *deviceConfiguration) { c.Options.MTU = 1420 },
 		"address":       func(c *deviceConfiguration) { c.Options.Address[0] = netip.MustParsePrefix("10.8.1.6/32") },
 		"private key":   func(c *deviceConfiguration) { c.Options.PrivateKey = "other-client-key" },
-		"detour":        func(c *deviceConfiguration) { c.Options.Detour = "other-proxy" },
+		"detour":        func(c *deviceConfiguration) { c.Options.Detour = option.OutboundReference{Tag: "other-proxy"} },
 		"bind interface": func(c *deviceConfiguration) {
 			c.Options.BindInterface = "wan"
 		},

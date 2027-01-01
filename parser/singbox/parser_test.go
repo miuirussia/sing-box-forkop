@@ -41,7 +41,7 @@ func TestParseBoxSubscriptionKeepsTheServersAndTheirChains(t *testing.T) {
 	}
 	detours := make(map[string]string, len(result.Outbounds))
 	for _, outbound := range result.Outbounds {
-		detours[outbound.Tag] = outbound.Options.(*option.SOCKSOutboundOptions).Detour
+		detours[outbound.Tag] = outbound.Options.(*option.SOCKSOutboundOptions).Detour.Tag
 	}
 	// A configuration's direct outbound stands for the plain connection, so a
 	// server dialling through it needs no detour; a tag the subscription never

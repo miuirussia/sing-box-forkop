@@ -26,7 +26,7 @@ func TestKernelModuleRelayOptions(t *testing.T) {
 		{"custom media SSRC", func(o *EndpointOptions) { o.Phobos.MediaSSRC = 1 }, false},
 		{"custom media clock", func(o *EndpointOptions) { o.Phobos.MediaClock = 20 }, false},
 		{"large obfuscation limit", func(o *EndpointOptions) { o.Phobos.ObfuscateBytes = 65536 }, false},
-		{"detour", func(o *EndpointOptions) { o.DialerOptions.Detour = "proxy" }, false},
+		{"detour", func(o *EndpointOptions) { o.DialerOptions.Detour = option.OutboundReference{Tag: "proxy"} }, false},
 		{"interface binding", func(o *EndpointOptions) { o.DialerOptions.BindInterface = "wan" }, false},
 		{"routing mark", func(o *EndpointOptions) { o.DialerOptions.RoutingMark = 1234 }, true},
 		{"large routing mark", func(o *EndpointOptions) { o.DialerOptions.RoutingMark = 1 << 31 }, false},

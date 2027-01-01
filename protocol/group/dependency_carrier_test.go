@@ -30,7 +30,7 @@ func TestUDPProtocolConstructorCarrierIsolation(t *testing.T) {
 			ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
 			logger := log.NewNOPFactory().NewLogger("test")
 			ctx = service.ContextWith[adapter.HTTPClientManager](ctx, httpclient.NewManager(ctx, logger, nil, ""))
-			dial := option.DialerOptions{Detour: "External"}
+			dial := option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}
 			server := option.ServerOptions{Server: "127.0.0.1", ServerPort: 443}
 			tls := option.OutboundTLSOptionsContainer{TLS: &option.OutboundTLSOptions{Enabled: true, Insecure: true}}
 			var member adapter.Outbound
@@ -140,7 +140,7 @@ func TestXHTTPConstructorDetourLegIsolation(t *testing.T) {
 				if legs.http2 {
 					uploadTLS.TLS = &option.OutboundTLSOptions{Enabled: true, Insecure: true, ALPN: []string{"h2"}}
 				}
-				dial := option.DialerOptions{Detour: uploadTag}
+				dial := option.DialerOptions{Detour: option.OutboundReference{Tag: uploadTag}}
 				server := option.ServerOptions{Server: "127.0.0.1", ServerPort: 443}
 				const uuid = "11111111-2222-3333-4444-555555555555"
 				var member adapter.Outbound
@@ -186,7 +186,7 @@ func TestRealmConstructorSeparateControlDetour(t *testing.T) {
 				manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
 				ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
 				logger := log.NewNOPFactory().NewLogger("test")
-				control := option.HTTPClientOptions{DialerOptions: option.DialerOptions{Detour: "control"}, Version: version, DisableVersionFallback: true}
+				control := option.HTTPClientOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "control"}}, Version: version, DisableVersionFallback: true}
 				clients := []option.HTTPClient(nil)
 				if named {
 					client := option.HTTPClient(control)
@@ -196,7 +196,7 @@ func TestRealmConstructorSeparateControlDetour(t *testing.T) {
 				}
 				ctx = service.ContextWith[adapter.HTTPClientManager](ctx, httpclient.NewManager(ctx, logger, clients, ""))
 				member, err := hysteria2.NewOutbound(ctx, nil, logger, "realm", option.Hysteria2OutboundOptions{
-					DialerOptions:               option.DialerOptions{Detour: "data"},
+					DialerOptions:               option.DialerOptions{Detour: option.OutboundReference{Tag: "data"}},
 					OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: &option.OutboundTLSOptions{Enabled: true, Insecure: true}},
 					Realm:                       &option.Hysteria2Realm{ServerURL: "https://127.0.0.1/", RealmID: "test", STUNServers: []string{"127.0.0.1:3478"}, HTTPClient: &control},
 				})
@@ -231,7 +231,7 @@ func TestShadowsocksPluginCarrierIsolation(t *testing.T) {
 			t.Run(plugin.name+"/"+plugin.options+"/"+streamUDP, func(t *testing.T) {
 				manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
 				ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
-				options := option.ShadowsocksOutboundOptions{DialerOptions: option.DialerOptions{Detour: "External"}, ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 443}, Method: "none", Plugin: plugin.name, PluginOptions: plugin.options}
+				options := option.ShadowsocksOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 443}, Method: "none", Plugin: plugin.name, PluginOptions: plugin.options}
 				if streamUDP == "uot" {
 					options.UDPOverTCP = &option.UDPOverTCPOptions{Enabled: true}
 				}

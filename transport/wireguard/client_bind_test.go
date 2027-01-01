@@ -52,8 +52,8 @@ func (listenDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, 
 	return nil, net.ErrClosed
 }
 
-func (listenDialer) UDPListenerControl() (control.Func, bool) {
-	return nil, false
+func (listenDialer) UDPListenerControl() control.Func {
+	return nil
 }
 
 // proxyDialer stands for a detour to a proxy server without IPv6: it resolves a

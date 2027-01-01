@@ -63,7 +63,7 @@ func sharedAliasControl(t *testing.T, ports []int, explicit uint16, aliases int)
 	options := option.Options{
 		Log: &option.LogOptions{Level: "error"}, Experimental: &option.ExperimentalOptions{CacheFile: &cache},
 		Endpoints: endpoints,
-		Outbounds: []option.Outbound{{Type: "direct", Tag: "direct", Options: &option.DirectOutboundOptions{}}}, Route: &option.RouteOptions{Final: "direct"},
+		Outbounds: []option.Outbound{{Type: "direct", Tag: "direct", Options: &option.DirectOutboundOptions{}}}, Route: &option.RouteOptions{Final: option.OutboundReference{Tag: "direct"}},
 	}
 	instance, err := box.New(box.Options{Context: ctx, Options: options})
 	if err != nil {
@@ -194,7 +194,7 @@ func TestWARPSharedAliasIsolation(t *testing.T) {
 		{name: "explicit-port", other: option.WARPEndpointOptions{Port: 854}},
 		{name: "explicit-address", other: option.WARPEndpointOptions{Address: "127.0.0.2"}},
 		{name: "routing-mark", other: option.WARPEndpointOptions{DialerOptions: option.DialerOptions{AbstractDialerOptions: option.AbstractDialerOptions{RoutingMark: 42}}}},
-		{name: "detour", other: option.WARPEndpointOptions{DialerOptions: option.DialerOptions{Detour: "direct"}}},
+		{name: "detour", other: option.WARPEndpointOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "direct"}}}},
 		{name: "interface-name", other: option.WARPEndpointOptions{Name: "warp-other"}},
 		{name: "bind-interface", other: option.WARPEndpointOptions{DialerOptions: option.DialerOptions{AbstractDialerOptions: option.AbstractDialerOptions{BindInterface: "lo"}}}},
 		{name: "separate-profile", separateIdentity: true},
@@ -215,7 +215,7 @@ func TestWARPSharedAliasIsolation(t *testing.T) {
 			options := option.Options{
 				Log: &option.LogOptions{Level: "error"}, Experimental: &option.ExperimentalOptions{CacheFile: &cache},
 				Endpoints: []option.Endpoint{{Type: "warp", Tag: "a", Options: &option.WARPEndpointOptions{}}, {Type: "warp", Tag: "b", Options: &test.other}},
-				Outbounds: []option.Outbound{{Type: "direct", Tag: "direct", Options: &option.DirectOutboundOptions{}}}, Route: &option.RouteOptions{Final: "direct"},
+				Outbounds: []option.Outbound{{Type: "direct", Tag: "direct", Options: &option.DirectOutboundOptions{}}}, Route: &option.RouteOptions{Final: option.OutboundReference{Tag: "direct"}},
 			}
 			instance, err := box.New(box.Options{Context: ctx, Options: options})
 			if err != nil {
@@ -278,7 +278,7 @@ func TestWARPAuthenticatedAliasUpdateBeforeProbe(t *testing.T) {
 		Log:          &option.LogOptions{Level: "error"},
 		Experimental: &option.ExperimentalOptions{CacheFile: &cache, ClashAPI: &option.ClashAPIOptions{ExternalController: address, Secret: "test-secret"}},
 		Endpoints:    []option.Endpoint{{Type: "warp", Tag: "a", Options: &option.WARPEndpointOptions{}}, {Type: "warp", Tag: "b", Options: &option.WARPEndpointOptions{}}},
-		Outbounds:    []option.Outbound{{Type: "direct", Tag: "direct", Options: &option.DirectOutboundOptions{}}}, Route: &option.RouteOptions{Final: "direct"},
+		Outbounds:    []option.Outbound{{Type: "direct", Tag: "direct", Options: &option.DirectOutboundOptions{}}}, Route: &option.RouteOptions{Final: option.OutboundReference{Tag: "direct"}},
 	}})
 	if err != nil {
 		t.Fatal(err)

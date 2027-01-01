@@ -130,7 +130,7 @@ func TestDesyncProbeDNSOptions(t *testing.T) {
 		t.Fatal("numeric bootstrap not created before dependent DNS")
 	}
 	remote := first.Options.(*option.RemoteDNSServerOptions)
-	if remote.RoutingMark != 128 || remote.BindInterface != "test-wan" || remote.Detour != "" {
+	if remote.RoutingMark != 128 || remote.BindInterface != "test-wan" || remote.Detour.Tag != "" {
 		t.Fatal("DNS lost direct marked interface options")
 	}
 	for _, uri := range []string{"local://", "fakeip://", "https://dns.example/dns-query", "udp://127.0.0.1:0", "udp://127.0.0.1/path"} {

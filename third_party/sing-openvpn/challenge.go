@@ -91,15 +91,14 @@ func (a *clientAuthenticationSession) takeChallenge(challengeID string, requireA
 	if requireAnswer && pending.complete == nil {
 		return nil, ErrChallengeNotAnswerable
 	}
-	a.pendingChallenge = nil
-	a.signalChallengeUpdatedLocked()
+	a.clearChallengeLocked()
 	return pending, nil
 }
 
-func (a *clientAuthenticationSession) publishChallenge(state *pendingChallengeState) {
+func (a *clientAuthenticationSession) publishChallenge(ctx context.Context, state *pendingChallengeState) {
 	a.access.Lock()
 	defer a.access.Unlock()
-	if a.closed {
+	if ctx.Err() != nil {
 		return
 	}
 	if state.challenge.PreviousError == "" {
@@ -114,6 +113,12 @@ func (a *clientAuthenticationSession) clearChallengeOwnedBy(owner any) {
 	a.access.Lock()
 	defer a.access.Unlock()
 	if a.pendingChallenge != nil && a.pendingChallenge.owner == owner {
+		a.clearChallengeLocked()
+	}
+}
+
+func (a *clientAuthenticationSession) clearChallengeLocked() {
+	if a.pendingChallenge != nil {
 		a.pendingChallenge = nil
 		a.signalChallengeUpdatedLocked()
 	}
@@ -143,7 +148,6 @@ func (a *clientAuthenticationSession) signalChallengeUpdatedLocked() {
 func (a *clientAuthenticationSession) close() {
 	a.access.Lock()
 	a.pendingChallenge = nil
-	a.closed = true
 	close(a.updated)
 	a.access.Unlock()
 }
@@ -151,7 +155,7 @@ func (a *clientAuthenticationSession) close() {
 func (a *clientAuthenticationSession) awaitChallengeResponse(ctx context.Context, challenge Challenge) (ChallengeResponse, error) {
 	responses := make(chan ChallengeResponse)
 	challenge.ID = newChallengeID()
-	a.publishChallenge(&pendingChallengeState{
+	a.publishChallenge(ctx, &pendingChallengeState{
 		challenge: challenge,
 		owner:     a,
 		complete: func(response ChallengeResponse) error {

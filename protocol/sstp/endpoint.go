@@ -86,7 +86,6 @@ func newEndpointBase(ctx context.Context, router adapter.Router, logger log.Cont
 }
 
 func (e *endpointBase) initializeDevice(scope *adapter.Scope, writer device.PacketWriter) error {
-
 	e.deviceOptions.Configuration.MTU = e.deviceOptions.MTU
 	tunnelDevice, err := device.New(*e.deviceOptions)
 	if err != nil {
@@ -117,7 +116,6 @@ func (e *endpointBase) startReading(scope *adapter.Scope, tunnel packetTunnel) {
 				return
 			}
 			err = e.device.WriteInboundBuffers(buffers)
-			buf.ReleaseMulti(buffers)
 			if err != nil {
 				if E.IsClosedOrCanceled(err) || ctx.Err() != nil {
 					return

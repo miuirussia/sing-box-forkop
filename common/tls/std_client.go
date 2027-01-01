@@ -40,9 +40,7 @@ func (c *STDClientConfig) SetServerName(serverName string) {
 	if c.disableSNI {
 		c.config.ServerName = ""
 		if c.verifyServerName {
-			c.config.VerifyConnection = verifyConnection(c.config.RootCAs, c.config.Time, serverName)
-		} else {
-			c.config.VerifyConnection = nil
+			c.config.VerifyPeerCertificate = verifyPeerCertificate(c.config.RootCAs, c.config.Time, serverName)
 		}
 		return
 	}
@@ -97,14 +95,9 @@ func NewSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 }
 
 func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool, domainResolver *option.DomainResolveOptions, directResolver bool) (Config, error) {
-	var serverName string
-	if options.ServerName != "" {
-		serverName = options.ServerName
-	} else if serverAddress != "" {
-		serverName = serverAddress
-	}
-	if serverName == "" && !options.Insecure && !allowEmptyServerName {
-		return nil, errMissingServerName
+	serverName, err := resolveServerName(serverAddress, options, allowEmptyServerName)
+	if err != nil {
+		return nil, err
 	}
 
 	var tlsConfig tls.Config
@@ -227,7 +220,7 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 		config:           &tlsConfig,
 		serverName:       serverName,
 		disableSNI:       options.DisableSNI,
-		verifyServerName: options.DisableSNI && !options.Insecure && len(options.VerifyServerName) == 0,
+		verifyServerName: options.DisableSNI && !options.Insecure && len(options.VerifyServerName) == 0 && len(options.CertificatePublicKeySHA256) == 0 && len(options.CertificateSHA256) == 0,
 		handshakeTimeout: handshakeTimeout,
 		clientHello:      clientHello,
 	}
@@ -253,12 +246,20 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 	return config, nil
 }
 
-func verifyConnection(rootCAs *x509.CertPool, timeFunc func() time.Time, serverName string) func(state tls.ConnectionState) error {
-	return func(state tls.ConnectionState) error {
+func verifyPeerCertificate(rootCAs *x509.CertPool, timeFunc func() time.Time, serverName string) func([][]byte, [][]*x509.Certificate) error {
+	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if serverName == "" {
 			return errMissingServerName
 		}
-		return verifySystemTLSPeer(rootCAs, serverName, timeFunc, state.PeerCertificates)
+		peerCertificates := make([]*x509.Certificate, 0, len(rawCerts))
+		for index, rawCert := range rawCerts {
+			certificate, err := x509.ParseCertificate(rawCert)
+			if err != nil {
+				return E.Cause(err, "parse peer certificate ", index)
+			}
+			peerCertificates = append(peerCertificates, certificate)
+		}
+		return verifySystemTLSPeer(rootCAs, serverName, timeFunc, peerCertificates)
 	}
 }
 

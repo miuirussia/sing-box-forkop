@@ -8,10 +8,8 @@ import (
 )
 
 type Endpoint interface {
-	Lifecycle
-	Type() string
-	Tag() string
 	Outbound
+	Lifecycle
 	IsEndpoint()
 }
 

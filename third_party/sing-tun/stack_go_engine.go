@@ -44,6 +44,7 @@ const (
 	goMessageConnPacing
 	goMessageConnThrottle
 	goMessageConnSplice
+	goMessageConnSpliceReset
 	goMessageConnKeepalive
 	goMessageConnTransmitted
 	goMessagePacketSplice
@@ -123,6 +124,7 @@ const (
 type goEngine struct {
 	stack                *Go
 	platformIO           goPlatformIO
+	engineTransmits      bool
 	dispatcher           *ForwardDispatcher
 	dispatchStage        *ForwardStage
 	wheel                goWheel
@@ -205,9 +207,11 @@ type goEngine struct {
 }
 
 func newGoEngine(stack *Go, platformIO goPlatformIO, engineCount int) *goEngine {
+	_, isFrameIO := platformIO.(*goFrameIO)
 	engine := &goEngine{
 		stack:              stack,
 		platformIO:         platformIO,
+		engineTransmits:    goEngineTransmits || isFrameIO,
 		dispatcher:         stack.dispatcher,
 		epoch:              time.Now(),
 		frames:             make([]goFrame, stack.profile.readBatch),
@@ -505,6 +509,10 @@ func (e *goEngine) handleMessage(message *goMessage) {
 		}
 	case goMessageConnSplice:
 		e.handleSpliceEngage(message.conn)
+	case goMessageConnSpliceReset:
+		if splice := message.conn.splice; splice != nil && splice.downloadClosed && !splice.uploadClosed {
+			e.abortConn(message.conn, errGoReset)
+		}
 	case goMessageConnKeepalive:
 		e.handleKeepaliveUpdate(message.conn)
 	case goMessageConnTransmitted:
@@ -588,8 +596,10 @@ func (e *goEngine) handleEngage(conn *GoConn) {
 		e.detachConn(conn, E.Cause(err, "go: send SYN-ACK"), goDeathAbortLinger)
 		return
 	}
+	now := e.coarseTime.Load()
 	conn.handshakeAttempts = 0
-	conn.handshakeDeadline = e.coarseTime.Load() + int64(goSynAckRetransmit)
+	conn.handshakeStamp = now
+	conn.handshakeDeadline = now + int64(goSynAckRetransmit)
 	e.rearmTimer(conn)
 }
 

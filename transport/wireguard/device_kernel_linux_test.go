@@ -77,7 +77,7 @@ func TestKernelWireGuardFallback(t *testing.T) {
 		Logger:     log,
 		KernelKind: C.TypeWireGuard,
 		DialerOptions: option.DialerOptions{
-			Detour: "proxy",
+			Detour: option.OutboundReference{Tag: "proxy"},
 		},
 		Dialer:     listenDialer{},
 		Address:    []netip.Prefix{netip.MustParsePrefix("10.77.0.2/32")},
@@ -228,7 +228,7 @@ func TestKernelWireGuardTunnel(t *testing.T) {
 			}
 			if test.detourHost != "" {
 				clientOptions.Dialer = &sessionProxy{blackholeFirst: test.blackholeFirst}
-				clientOptions.DialerOptions.Detour = "proxy"
+				clientOptions.DialerOptions.Detour = option.OutboundReference{Tag: "proxy"}
 				clientOptions.ResolvePeer = nil
 				clientOptions.Peers[0].Endpoint = M.ParseSocksaddrHostPort(test.detourHost, serverPort)
 			}

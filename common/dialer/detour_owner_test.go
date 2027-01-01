@@ -72,7 +72,7 @@ func TestDetourOwnerSnapshotsDistinctPaths(t *testing.T) {
 			ctx, bind := ContextWithOutboundDetours(ctx)
 			outbound := new(detourOwnerTestOutbound)
 			bind(outbound)
-			d, err := New(ctx, option.DialerOptions{Detour: "carrier"}, false)
+			d, err := New(ctx, option.DialerOptions{Detour: option.OutboundReference{Tag: "carrier"}}, false)
 			if err != nil {
 				t.Fatal(err)
 			}

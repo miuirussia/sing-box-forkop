@@ -330,7 +330,7 @@ func TestURLTestProviderReplacementKeepsUnchangedCarrier(t *testing.T) {
 		source.providers, source.providerTags = map[string]adapter.Provider{provider.Tag(): provider}, []string{provider.Tag()}
 		source.outboundsCache = make(map[string][]adapter.Outbound)
 		member := newFallbackHealthTestOutbound("dependent/member", true)
-		member.Adapter = outboundAdapter.NewAdapterWithDialerOptions(C.TypeWireGuard, member.Tag(), []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{Detour: source.Tag()}, N.NetworkUDP)
+		member.Adapter = outboundAdapter.NewAdapterWithDialerOptions(C.TypeWireGuard, member.Tag(), []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{Detour: option.OutboundReference{Tag: source.Tag()}}, N.NetworkUDP)
 		dependent := newDependencyTestURLTest(t, manager, "dependent", member)
 		history := dependent.group.history.LoadURLTestHistory(member.Tag())
 		replacement := &dependencyProbeOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound(tcp.Tag(), true), beforeTCP: func(context.Context) error {

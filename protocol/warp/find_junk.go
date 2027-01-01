@@ -153,7 +153,7 @@ func (w *Endpoint) FindWARPJunk(ctx context.Context, options adapter.WARPJunkOpt
 	if err != nil {
 		return errors.New("cannot construct WARP scanner route")
 	}
-	outer := junkOuterWARP(op, w.options.Detour)
+	outer := junkOuterWARP(op, w.options.Detour.Tag)
 	perSubnet := options.PerSubnet
 	if outer && perSubnet > 1 {
 		perSubnet = 1

@@ -81,7 +81,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 	}
 	if transport, ok := outbound.transport.(interface{ Detours() map[string][]string }); ok {
-		outbound.Adapter = outbound.Adapter.WithDetours(options.Detour, transport.Detours())
+		outbound.Adapter = outbound.Adapter.WithDetours(options.Detour.Tag, transport.Detours())
 	}
 	outbound.multiplexDialer, err = mux.NewClientWithOptions((*vmessDialer)(outbound), logger, common.PtrValueOrDefault(options.Multiplex))
 	if err != nil {

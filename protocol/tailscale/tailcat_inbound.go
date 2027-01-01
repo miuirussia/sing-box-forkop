@@ -101,7 +101,7 @@ func NewTailcatInbound(ctx context.Context, router adapter.Router, logger log.Co
 		dnsRouter:    service.FromContext[adapter.DNSRouter](ctx),
 		dialer:       outboundDialer,
 		queryOptions: outboundDialer.(dialer.ResolveDialer).QueryOptions(),
-		detour:       options.Detour,
+		detour:       options.Detour.Tag,
 		privateKey:   tailcatNodePrivate(privateKey),
 		presharedKey: presharedKey,
 		users:        users,

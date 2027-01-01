@@ -111,7 +111,7 @@ func TestXrayChainedOutboundIsADetourEitherWay(t *testing.T) {
 	}
 	detours := make(map[string]string, len(result.Outbounds))
 	for _, outbound := range result.Outbounds {
-		detours[outbound.Tag] = outbound.Options.(*option.SOCKSOutboundOptions).Detour
+		detours[outbound.Tag] = outbound.Options.(*option.SOCKSOutboundOptions).Detour.Tag
 	}
 	for tag, want := range map[string]string{
 		"protocol-layer":  "hop",

@@ -200,7 +200,7 @@ func desyncContains(values []string, value string) bool { return slices.Contains
 // NormalizeDesyncOptions resolves a preset exactly once. Explicit profiles replace
 // the preset program as a whole; packet modifiers never leak between stages.
 func NormalizeDesyncOptions(o DesyncOptions) (DesyncOptions, error) {
-	if err := validateDesyncSocketDialer(o.Socket, o.Detour); err != nil {
+	if err := validateDesyncSocketDialer(o.Socket, o.Detour.Tag); err != nil {
 		return o, err
 	}
 	defaultAuto := o.Profiles == nil && (o.Preset == "" || o.Preset == "auto")
@@ -279,7 +279,7 @@ func NormalizeDesyncOptions(o DesyncOptions) (DesyncOptions, error) {
 			if len(program.Name) > 128 || len(program.Profiles) > 32 {
 				return o, fmt.Errorf("adaptive program %d exceeds limits", i+1)
 			}
-			if err := validateDesyncSocketDialer(program.Socket, o.Detour); err != nil {
+			if err := validateDesyncSocketDialer(program.Socket, o.Detour.Tag); err != nil {
 				return o, fmt.Errorf("adaptive program %d: %w", i+1, err)
 			}
 			for _, profile := range program.Profiles {

@@ -143,7 +143,7 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		Protocol:             options.Protocol,
 		Path:                 options.Path,
 		HTTP2ConnectMode:     options.HTTP2ConnectMode,
-		OmitCapsuleContextID: options.CapsuleIncludeContextID != nil && !*options.CapsuleIncludeContextID,
+		OmitCapsuleContextID: options.DisableCapsuleContextID || options.CapsuleIncludeContextID != nil && !*options.CapsuleIncludeContextID,
 		Address:              options.Address,
 		AdvertiseRoutes:      options.AdvertiseRoutes,
 		Handler:              clientEndpoint,
@@ -158,7 +158,6 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
-
 		tunnelDevice, err := device.New(*c.deviceOptions)
 		if err != nil {
 			return err
@@ -208,7 +207,6 @@ func (c *ClientEndpoint) WriteInboundBuffers(packetBuffers []*buf.Buffer) error 
 		return nil
 	}
 	err := c.device.WriteInboundBuffers(packetBuffers)
-	buf.ReleaseMulti(packetBuffers)
 	return err
 }
 
@@ -218,7 +216,6 @@ func (c *ClientEndpoint) WaitWriteInboundBuffers(packetBuffers []*buf.Buffer) er
 		return nil
 	}
 	err := c.device.WaitWriteInboundBuffers(packetBuffers)
-	buf.ReleaseMulti(packetBuffers)
 	return err
 }
 

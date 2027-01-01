@@ -48,10 +48,10 @@ func (o *speedTestOutbound) ListenPacket(context.Context, M.Socksaddr) (net.Pack
 func newSpeedTestForTest(t *testing.T, options option.SpeedTestOutboundOptions, members ...adapter.Outbound) *SpeedTest {
 	t.Helper()
 	manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
-	options.Outbounds = []string{}
+	options.Outbounds = []option.OutboundReference{}
 	for _, member := range members {
 		manager.outbounds[member.Tag()] = member
-		options.Outbounds = append(options.Outbounds, member.Tag())
+		options.Outbounds = append(options.Outbounds, option.OutboundReference{Tag: member.Tag()})
 	}
 	ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
 	result, err := NewSpeedTest(ctx, nil, log.NewNOPFactory().NewLogger("speedtest"), "speed", options)

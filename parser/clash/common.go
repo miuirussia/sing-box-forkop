@@ -52,7 +52,7 @@ func (d *dialerOptions) build() option.DialerOptions {
 		detour = ""
 	}
 	return option.DialerOptions{
-		Detour: detour,
+		Detour: option.OutboundReference{Tag: detour},
 		AbstractDialerOptions: option.AbstractDialerOptions{
 			BindInterface: d.Interface,
 			TCPFastOpen:   d.TFO.Value(),

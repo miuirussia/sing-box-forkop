@@ -57,7 +57,7 @@ func TestSpeedTestNestedBootstrap(t *testing.T) {
 			manager := &testOutboundManager{outbounds: map[string]adapter.Outbound{leaf.Tag(): leaf}}
 			ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
 			makeGroup := func(tag, member string) *SpeedTest {
-				result, err := NewSpeedTest(ctx, nil, log.NewNOPFactory().NewLogger(tag), tag, option.SpeedTestOutboundOptions{GroupCommonOption: option.GroupCommonOption{Outbounds: []string{member}}, URL: server.URL, Timeout: badoption.Duration(200 * time.Millisecond), MaxBytes: 32768})
+				result, err := NewSpeedTest(ctx, nil, log.NewNOPFactory().NewLogger(tag), tag, option.SpeedTestOutboundOptions{GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{option.OutboundReference{Tag: member}}}, URL: server.URL, Timeout: badoption.Duration(200 * time.Millisecond), MaxBytes: 32768})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -217,7 +217,7 @@ func TestSpeedTestNestedBootstrapCancellation(t *testing.T) {
 			manager := &testOutboundManager{outbounds: map[string]adapter.Outbound{member.Tag(): member}}
 			ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
 			makeGroup := func(tag, child string) *SpeedTest {
-				result, err := NewSpeedTest(ctx, nil, log.NewNOPFactory().NewLogger(tag), tag, option.SpeedTestOutboundOptions{GroupCommonOption: option.GroupCommonOption{Outbounds: []string{child}}})
+				result, err := NewSpeedTest(ctx, nil, log.NewNOPFactory().NewLogger(tag), tag, option.SpeedTestOutboundOptions{GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{option.OutboundReference{Tag: child}}}})
 				if err != nil {
 					t.Fatal(err)
 				}

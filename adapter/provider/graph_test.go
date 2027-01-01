@@ -21,7 +21,7 @@ func TestPrepareProviderGraph(t *testing.T) {
 			Type: C.TypeVLESS,
 			Tag:  "primary",
 			Options: &option.VLESSOutboundOptions{
-				DialerOptions: option.DialerOptions{Detour: "hop"},
+				DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "hop"}},
 			},
 		},
 		{Type: C.TypeVLESS, Tag: "hop", Options: &option.VLESSOutboundOptions{}},
@@ -35,10 +35,10 @@ func TestPrepareProviderGraph(t *testing.T) {
 		t.Fatalf("unexpected dependency order: %v", preparedTags(prepared))
 	}
 	primary := prepared[1].runtime.Options.(*option.VLESSOutboundOptions)
-	if primary.Detour != "subscription/hop" {
+	if primary.Detour.Tag != "subscription/hop" {
 		t.Fatalf("internal detour was not namespaced: %q", primary.Detour)
 	}
-	if source[0].Options.(*option.VLESSOutboundOptions).Detour != "hop" {
+	if source[0].Options.(*option.VLESSOutboundOptions).Detour.Tag != "hop" {
 		t.Fatal("preparing a provider graph must not mutate source options")
 	}
 
@@ -65,11 +65,11 @@ func TestPrepareProviderGraphAppliesDefaultDetourOnlyWhenEmpty(t *testing.T) {
 			Type: C.TypeVLESS,
 			Tag:  "chained",
 			Options: &option.VLESSOutboundOptions{
-				DialerOptions: option.DialerOptions{Detour: "hop"},
+				DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "hop"}},
 			},
 		},
 		{Type: C.TypeSOCKS, Tag: "hop", Options: &option.SOCKSOutboundOptions{}},
-		{Type: C.TypeVLESS, Tag: "external", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: "global-egress"}}},
+		{Type: C.TypeVLESS, Tag: "external", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "global-egress"}}}},
 	}
 	prepared, err := prepareOutbounds("subscription", source, "cascade")
 	if err != nil {
@@ -79,16 +79,16 @@ func TestPrepareProviderGraphAppliesDefaultDetourOnlyWhenEmpty(t *testing.T) {
 	for _, outbound := range prepared {
 		byTag[outbound.tag] = outbound
 	}
-	if detour := byTag["subscription/plain"].runtime.Options.(*option.VLESSOutboundOptions).Detour; detour != "cascade" {
+	if detour := byTag["subscription/plain"].runtime.Options.(*option.VLESSOutboundOptions).Detour.Tag; detour != "cascade" {
 		t.Fatalf("plain detour = %q, want cascade", detour)
 	}
-	if detour := byTag["subscription/chained"].runtime.Options.(*option.VLESSOutboundOptions).Detour; detour != "subscription/hop" {
+	if detour := byTag["subscription/chained"].runtime.Options.(*option.VLESSOutboundOptions).Detour.Tag; detour != "subscription/hop" {
 		t.Fatalf("chained detour = %q, want internal hop", detour)
 	}
-	if detour := byTag["subscription/external"].runtime.Options.(*option.VLESSOutboundOptions).Detour; detour != "global-egress" {
+	if detour := byTag["subscription/external"].runtime.Options.(*option.VLESSOutboundOptions).Detour.Tag; detour != "global-egress" {
 		t.Fatalf("external detour = %q, want global-egress", detour)
 	}
-	if source[0].Options.(*option.VLESSOutboundOptions).Detour != "" {
+	if source[0].Options.(*option.VLESSOutboundOptions).Detour.Tag != "" {
 		t.Fatal("default detour mutated source options")
 	}
 }
@@ -96,10 +96,10 @@ func TestPrepareProviderGraphAppliesDefaultDetourOnlyWhenEmpty(t *testing.T) {
 func TestFilterInvalidOutboundsDropsOnlyBrokenChains(t *testing.T) {
 	outbounds := []option.Outbound{
 		{Type: C.TypeSOCKS, Tag: "hop", Options: &option.SOCKSOutboundOptions{}},
-		{Type: C.TypeVLESS, Tag: "valid", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: "hop"}}},
-		{Type: C.TypeVLESS, Tag: "through-group", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: "group"}}},
-		{Type: C.TypeVLESS, Tag: "through-invalid", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: "broken"}}},
-		{Type: C.TypeVLESS, Tag: "external", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: "global-egress"}}},
+		{Type: C.TypeVLESS, Tag: "valid", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "hop"}}}},
+		{Type: C.TypeVLESS, Tag: "through-group", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "group"}}}},
+		{Type: C.TypeVLESS, Tag: "through-invalid", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "broken"}}}},
+		{Type: C.TypeVLESS, Tag: "external", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "global-egress"}}}},
 	}
 	filtered := FilterInvalidOutbounds(outbounds, map[string]bool{"group": true, "broken": true})
 	if len(filtered) != 3 || filtered[0].Tag != "hop" || filtered[1].Tag != "valid" || filtered[2].Tag != "external" {
@@ -114,7 +114,7 @@ func TestNormalizeProviderTagsRewritesLeafDetours(t *testing.T) {
 			Type: C.TypeVLESS,
 			Tag:  "node",
 			Options: &option.VLESSOutboundOptions{
-				DialerOptions: option.DialerOptions{Detour: "hop"},
+				DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "hop"}},
 			},
 		},
 	}
@@ -123,7 +123,7 @@ func TestNormalizeProviderTagsRewritesLeafDetours(t *testing.T) {
 		t.Fatal(err)
 	}
 	normalizeOutboundTags(outbounds, false, renamed)
-	if outbounds[0].Tag != "DE hop" || outbounds[1].Options.(*option.VLESSOutboundOptions).Detour != "DE hop" {
+	if outbounds[0].Tag != "DE hop" || outbounds[1].Options.(*option.VLESSOutboundOptions).Detour.Tag != "DE hop" {
 		t.Fatalf("tag normalization broke detour: tag=%q detour=%q", outbounds[0].Tag, outbounds[1].Options.(*option.VLESSOutboundOptions).Detour)
 	}
 }
@@ -131,14 +131,14 @@ func TestNormalizeProviderTagsRewritesLeafDetours(t *testing.T) {
 func TestNormalizeProviderTagsWithoutMutatingSource(t *testing.T) {
 	outbounds := []option.Outbound{
 		{Type: C.TypeVLESS, Tag: "hop", Options: &option.VLESSOutboundOptions{}},
-		{Type: C.TypeVLESS, Tag: "node", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: "hop"}}},
+		{Type: C.TypeVLESS, Tag: "node", Options: &option.VLESSOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "hop"}}}},
 	}
 	cloned := cloneOutbounds(outbounds)
 	normalizeOutboundTags(cloned, false, nil)
-	if cloned[0].Tag != "hop" || cloned[1].Options.(*option.VLESSOutboundOptions).Detour != "hop" {
+	if cloned[0].Tag != "hop" || cloned[1].Options.(*option.VLESSOutboundOptions).Detour.Tag != "hop" {
 		t.Fatalf("tag normalization broke detour: tags=%q,%q detour=%q", cloned[0].Tag, cloned[1].Tag, cloned[1].Options.(*option.VLESSOutboundOptions).Detour)
 	}
-	if outbounds[0].Tag != "hop" || outbounds[1].Options.(*option.VLESSOutboundOptions).Detour != "hop" {
+	if outbounds[0].Tag != "hop" || outbounds[1].Options.(*option.VLESSOutboundOptions).Detour.Tag != "hop" {
 		t.Fatal("provider tag normalization mutated source options")
 	}
 }

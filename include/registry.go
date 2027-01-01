@@ -124,6 +124,7 @@ func EndpointRegistry() *endpoint.Registry {
 	registerOpenVPNEndpoints(registry)
 	masque.RegisterEndpoint(registry)
 	registerTailscaleEndpoint(registry)
+	registerNetBirdEndpoint(registry)
 
 	return registry
 }
@@ -153,6 +154,7 @@ func DNSTransportRegistry() *dns.TransportRegistry {
 
 	registerQUICTransports(registry)
 	registerTailscaleTransport(registry)
+	registerNetBirdTransport(registry)
 	registerIKEv2DNSTransport(registry)
 	registerSSTPDNSTransport(registry)
 	registerOpenConnectDNSTransport(registry)

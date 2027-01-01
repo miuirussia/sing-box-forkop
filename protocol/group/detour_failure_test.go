@@ -342,7 +342,7 @@ func TestDetourFailureWithHTTPOutbound(t *testing.T) {
 	manager.outbounds[group.Tag()] = group
 	ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
 	member, err := httpOutbound.NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("test"), "exit", option.HTTPOutboundOptions{
-		DialerOptions: option.DialerOptions{Detour: group.Tag()},
+		DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: group.Tag()}},
 		ServerOptions: option.ServerOptions{Server: "exit.test", ServerPort: 8080},
 	})
 	if err != nil {
@@ -605,7 +605,7 @@ func TestDetourFailureDuringPacketHandshake(t *testing.T) {
 					ctx = service.ContextWith[adapter.OutboundManager](ctx, manager)
 					packetEncoding := ""
 					member, err := vlessOutbound.NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("test"), "exit", option.VLESSOutboundOptions{
-						DialerOptions: option.DialerOptions{Detour: group.Tag()},
+						DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: group.Tag()}},
 						ServerOptions: option.ServerOptions{Server: "exit.test", ServerPort: 443},
 						UUID:          "test", PacketEncoding: &packetEncoding,
 					})
@@ -786,7 +786,7 @@ func TestDetourFailureDuringTrojanHTTPResponse(t *testing.T) {
 			manager.outbounds[group.Tag()] = group
 			ctx = service.ContextWith[adapter.OutboundManager](ctx, manager)
 			member, err := trojanOutbound.NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("test"), "exit", option.TrojanOutboundOptions{
-				DialerOptions: option.DialerOptions{Detour: group.Tag()},
+				DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: group.Tag()}},
 				ServerOptions: option.ServerOptions{Server: "exit.test", ServerPort: 80},
 				Password:      "test",
 				Transport:     &option.V2RayTransportOptions{Type: "http"},

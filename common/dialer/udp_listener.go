@@ -5,5 +5,5 @@ import (
 )
 
 type UDPListener interface {
-	UDPListenerControl() (control.Func, bool)
+	UDPListenerControl() control.Func
 }

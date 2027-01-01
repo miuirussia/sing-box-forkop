@@ -132,8 +132,12 @@ func NewFallback(ctx context.Context, router adapter.Router, logger log.ContextL
 		hasMembers   bool
 	)
 	for _, currentOptions := range groupOptions {
+		tags, err := bindGroupReferences(ctx, currentOptions.Outbounds)
+		if err != nil {
+			return nil, err
+		}
 		group := fallbackGroup{
-			outboundTags:    append([]string(nil), currentOptions.Outbounds...),
+			outboundTags:    tags,
 			providerTags:    append([]string(nil), currentOptions.Providers...),
 			exclude:         (*regexp.Regexp)(currentOptions.Exclude),
 			include:         (*regexp.Regexp)(currentOptions.Include),
@@ -1328,4 +1332,12 @@ func (c *fallbackEarlyConn) WriterReplaceable() bool {
 
 func (c *fallbackEarlyConn) Upstream() any {
 	return c.currentTransport()
+}
+
+func (s *Fallback) Dependencies() []string {
+	var dependencies []string
+	for _, group := range s.groups {
+		dependencies = append(dependencies, group.outboundTags...)
+	}
+	return dependencies
 }

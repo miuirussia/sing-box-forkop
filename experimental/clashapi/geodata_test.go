@@ -32,7 +32,7 @@ type geodataHTTPManager struct {
 }
 
 func (m *geodataHTTPManager) ResolveTransport(_ context.Context, _ logger.ContextLogger, options option.HTTPClientOptions) (adapter.HTTPTransport, error) {
-	m.detour = options.Detour
+	m.detour = options.Detour.Tag
 	return &geodataTransport{&http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("DAT content")), Header: make(http.Header)}}, nil
 }
 

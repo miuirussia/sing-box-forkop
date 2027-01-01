@@ -396,6 +396,7 @@ func (c *http3PacketConn) closeWithError(err error) {
 	c.closeOnce.Do(func() {
 		c.err = err
 		c.cancel()
+		c.readDeadline.Set(time.Time{})
 		c.stream.Close()
 		go func() {
 			c.waitGroup.Wait()

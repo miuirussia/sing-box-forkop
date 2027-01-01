@@ -74,12 +74,13 @@ func newTLSControlChannel(
 	protection tlsControlProtection,
 	rekey *tlsRenegotiator,
 	activity *tlsControlActivity,
+	tlsTimeout time.Duration,
 ) *tlsControlChannel {
 	return &tlsControlChannel{
 		packetConnection: packetConnection,
 		sessionManager:   sessionManager,
 		protection:       protection,
-		outgoing:         proto.NewOutgoingReliableState(),
+		outgoing:         proto.NewOutgoingReliableStateWithTimeout(tlsTimeout),
 		incoming:         proto.NewIncomingReliableState(),
 		rekey:            rekey,
 		activity:         activity,
@@ -183,32 +184,34 @@ func (c *tlsControlChannel) Write(buffer []byte) (int, error) {
 		return 0, net.ErrClosed
 	default:
 	}
-	packets, err := c.queueOutgoing(buffer)
-	for _, packet := range packets {
+	err := c.queueOutgoing(buffer)
+	c.sendReadyPackets()
+	return len(buffer), err
+}
+
+func (c *tlsControlChannel) sendReadyPackets() {
+	for _, packet := range c.outgoing.PacketsReadyToSend(time.Now()) {
 		c.writePacket(packet)
 	}
-	return len(buffer), err
 }
 
 // Upstream key_state_write_plaintext hands the plaintext to the TLS object of
 // the key_state, whose ciphertext waits in a memory BIO until tls_process finds
 // a free slot in the reliable send buffer, so a control channel write never
 // waits for the peer to acknowledge earlier packets.
-func (c *tlsControlChannel) queueOutgoing(buffer []byte) ([]*proto.Packet, error) {
+func (c *tlsControlChannel) queueOutgoing(buffer []byte) error {
 	c.outgoingAccess.Lock()
 	defer c.outgoingAccess.Unlock()
 	c.pendingOutgoing = append(c.pendingOutgoing, buffer...)
-	var packets []*proto.Packet
 	for len(c.pendingOutgoing) > 0 {
 		packet, chunkSize, err := c.newOutgoingControlPacketLocked(c.pendingOutgoing)
 		if err != nil || packet == nil {
-			return packets, err
+			return err
 		}
-		packets = append(packets, packet)
 		c.pendingOutgoing = c.pendingOutgoing[chunkSize:]
 	}
 	c.pendingOutgoing = nil
-	return packets, nil
+	return nil
 }
 
 // Upstream write_outgoing_tls_ciphertext takes the reliable send buffer slot
@@ -326,7 +329,7 @@ func (c *tlsControlChannel) sendInitialSoftReset() error {
 	if packet == nil {
 		return net.ErrClosed
 	}
-	c.writePacket(packet)
+	c.sendReadyPackets()
 	return nil
 }
 
@@ -539,19 +542,15 @@ func (c *tlsControlChannel) runSender() {
 			return
 		case <-ticker.C:
 		}
-		_, _ = c.queueOutgoing(nil)
-		now := time.Now()
-		for _, packet := range c.outgoing.PacketsReadyToSend(now) {
-			c.writePacket(packet)
+		_ = c.queueOutgoing(nil)
+		var ackPacket *proto.Packet
+		if c.outgoing.PendingAcknowledgmentCount() > 0 {
+			ackPacket = c.prepareAcknowledgment()
 		}
-		if c.outgoing.PendingAcknowledgmentCount() == 0 {
-			continue
+		c.sendReadyPackets()
+		if ackPacket != nil {
+			c.writePacket(ackPacket)
 		}
-		ackPacket, err := c.newAcknowledgmentPacket()
-		if err != nil {
-			continue
-		}
-		c.writePacket(ackPacket)
 	}
 }
 
@@ -561,11 +560,11 @@ func (c *tlsControlChannel) runSender() {
 // so the key is retransmitted until the peer acknowledges it.  Both carry up to
 // RELIABLE_ACK_SIZE acknowledgments, unlike a packet which also carries control
 // channel payload.
-func (c *tlsControlChannel) newAcknowledgmentPacket() (*proto.Packet, error) {
+func (c *tlsControlChannel) prepareAcknowledgment() *proto.Packet {
 	c.outgoingAccess.Lock()
 	defer c.outgoingAccess.Unlock()
 	if c.nextPacketCarriesWrappedClientKey() {
-		packet, err := c.outgoing.InsertOutgoingPacket(
+		_, _ = c.outgoing.InsertOutgoingPacket(
 			proto.AcknowledgmentSetCapacity,
 			func(acknowledgmentIDs []proto.PacketID) (*proto.Packet, error) {
 				wrappedKeyPacket, controlErr := c.sessionManager.NewControlPacket(proto.OpcodeControlWKCv1, nil)
@@ -576,24 +575,18 @@ func (c *tlsControlChannel) newAcknowledgmentPacket() (*proto.Packet, error) {
 				return wrappedKeyPacket, nil
 			},
 		)
-		if err != nil {
-			return nil, err
-		}
-		if packet == nil {
-			return nil, E.New("reliable send buffer is full")
-		}
-		return packet, nil
+		return nil
 	}
 	acknowledgmentIDs := c.outgoing.TakeAcknowledgmentIDs(proto.AcknowledgmentSetCapacity)
 	if len(acknowledgmentIDs) == 0 {
-		return nil, E.New("no pending acknowledgment")
+		return nil
 	}
 	packet, err := c.sessionManager.NewAcknowledgmentPacket(acknowledgmentIDs)
 	if err != nil {
 		c.outgoing.ReturnAcknowledgmentIDs(acknowledgmentIDs)
-		return nil, err
+		return nil
 	}
-	return packet, nil
+	return packet
 }
 
 func (c *tlsControlChannel) shutdown() {

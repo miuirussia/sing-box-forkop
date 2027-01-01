@@ -140,6 +140,17 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			r.clientStarted = true
 			monitor.Finish()
 		}
+		if stage == adapter.StartStateStart {
+			scope.Add(func() error {
+				r.rulesAccess.Lock()
+				r.closing = true
+				runtimeRules := r.rules
+				r.rules = nil
+				r.rulesAccess.Unlock()
+				closeRules(runtimeRules)
+				return nil
+			})
+		}
 
 		monitor.Start("initialize DNS rules")
 		newRules, legacyDNSMode, modeFlags, err := r.buildRules(true)
@@ -1437,7 +1448,7 @@ func defaultRuleNeedsLegacyDNSModeFromAddressFilter(rule option.DefaultDNSRule) 
 	if rule.RuleSetIPCIDRAcceptEmpty { //nolint:staticcheck
 		return true
 	}
-	return !rule.MatchResponse.IsEnabled() && (rule.IPAcceptAny || len(rule.IPCIDR) > 0 || rule.IPIsPrivate)
+	return !rule.MatchResponse.IsEnabled() && !rule.IPMatchPTR && (rule.IPAcceptAny || len(rule.IPCIDR) > 0 || rule.IPIsPrivate)
 }
 
 func hasResponseMatchFields(rule option.DefaultDNSRule) bool {
@@ -1449,6 +1460,7 @@ func hasResponseMatchFields(rule option.DefaultDNSRule) bool {
 
 func defaultRuleDisablesLegacyDNSMode(rule option.DefaultDNSRule) bool {
 	return rule.MatchResponse.IsEnabled() ||
+		rule.IPMatchPTR ||
 		hasResponseMatchFields(rule) ||
 		rule.Action == C.RuleActionTypeEvaluate ||
 		rule.Action == C.RuleActionTypeRespond ||
@@ -1670,15 +1682,22 @@ func validateLegacyDNSModeDisabledRuleTree(router adapter.Router, rule option.DN
 }
 
 func validateLegacyDNSModeDisabledDefaultRule(router adapter.Router, rule option.DefaultDNSRule, metadataOverrides map[string]adapter.RuleSetMetadata) (dnsRuleResponseUse, error) {
+	if rule.IPMatchPTR && rule.MatchResponse.IsEnabled() {
+		return dnsRuleResponseUse{}, E.New("`ip_match_ptr` and `match_response` are mutually exclusive")
+	}
+	if rule.IPMatchPTR && rule.RuleSetIPCIDRMatchSource {
+		return dnsRuleResponseUse{}, E.New("`ip_match_ptr` and `rule_set_ip_cidr_match_source` are mutually exclusive")
+	}
 	hasResponseRecords := hasResponseMatchFields(rule)
-	if (hasResponseRecords || len(rule.IPCIDR) > 0 || rule.IPIsPrivate || rule.IPAcceptAny) && !rule.MatchResponse.IsEnabled() {
+	hasAddressFields := !rule.IPMatchPTR && (len(rule.IPCIDR) > 0 || rule.IPIsPrivate || rule.IPAcceptAny)
+	if (hasResponseRecords || hasAddressFields) && !rule.MatchResponse.IsEnabled() {
 		return dnsRuleResponseUse{}, E.New("Response Match Fields (ip_cidr, ip_is_private, ip_accept_any, response_rcode, response_answer, response_ns, response_extra) require match_response to be enabled")
 	}
 	// rule_set entries are only rejected when every referenced set is pure-IP;
 	// mixed sets still fall through because their non-IP branches remain matchable
 	// before a DNS response is available.
-	// A rule_set_domain_only rule reads only the domains of its sets.
-	if !rule.MatchResponse.IsEnabled() && !rule.RuleSetDomainOnly && len(rule.RuleSet) > 0 {
+	// A domain-only rule must never request the IP members of its sets.
+	if !rule.MatchResponse.IsEnabled() && !rule.RuleSetDomainOnly && !rule.IPMatchPTR && !rule.RuleSetIPCIDRMatchSource && len(rule.RuleSet) > 0 {
 		for _, tag := range rule.RuleSet {
 			metadata, err := lookupDNSRuleSetMetadata(router, tag, metadataOverrides)
 			if err != nil {

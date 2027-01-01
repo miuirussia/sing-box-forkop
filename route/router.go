@@ -32,6 +32,7 @@ type Router struct {
 	defaultOutbound               adapter.Outbound
 	ruleOptions                   []option.Rule
 	final                         string
+	finalReference                option.OutboundReference
 	started                       chan struct{}
 	snifferPanics                 snifferPanicLog
 	ctx                           context.Context
@@ -71,7 +72,8 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
 	}
 	return &Router{
 		ruleOptions:            options.Rules,
-		final:                  options.Final,
+		final:                  options.Final.Tag,
+		finalReference:         options.Final,
 		started:                make(chan struct{}),
 		ctx:                    ctx,
 		logger:                 logFactory.NewLogger("router"),
@@ -93,6 +95,9 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
 }
 
 func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) error {
+	if err := adapter.BindOutboundReference(r.ctx, r.finalReference, &r.final); err != nil {
+		return err
+	}
 	for i, options := range rules {
 		err := R.ValidateNoNestedRuleActions(options)
 		if err != nil {

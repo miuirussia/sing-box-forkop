@@ -7,7 +7,10 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/json"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 )
 
 // Note: for proxy protocols, outbound creates early connections by default.
@@ -18,6 +21,11 @@ type Outbound interface {
 	Network() []string
 	Dependencies() []string
 	N.Dialer
+}
+
+type ParameterizedOutbound interface {
+	Outbound
+	DeriveOutbound(parameters json.RawMessage) (Outbound, error)
 }
 
 type OutboundWithPreferredRoutes interface {
@@ -55,6 +63,28 @@ type OutboundManager interface {
 	Default() Outbound
 	Remove(tag string) error
 	Create(ctx context.Context, router Router, logger log.ContextLogger, tag string, outboundType string, options any) error
+}
+
+type OutboundReferenceBinder interface {
+	BindReference(reference option.OutboundReference, tag *string) error
+}
+
+func BindOutboundReference(ctx context.Context, reference option.OutboundReference, tag *string) error {
+	if len(reference.Parameters) == 0 {
+		if tag != nil {
+			*tag = reference.Tag
+		}
+		return nil
+	}
+	manager := service.FromContext[OutboundManager](ctx)
+	if manager == nil {
+		return E.New("missing outbound manager")
+	}
+	binder, supported := manager.(OutboundReferenceBinder)
+	if !supported {
+		return E.New("outbound manager does not support reference parameters")
+	}
+	return binder.BindReference(reference, tag)
 }
 
 type IdleConnectionKeeper interface {

@@ -62,7 +62,7 @@ func startupInstance(t *testing.T, config string) (*box.Box, context.Context) {
 	ctx := include.Context(context.Background())
 	registry := service.FromContext[adapter.OutboundRegistry](ctx).(*outbound.Registry)
 	outbound.Register[option.DialerOptions](registry, "startup-probe", func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options option.DialerOptions) (adapter.Outbound, error) {
-		return &startupProbe{Adapter: outbound.NewAdapterWithDialerOptions("startup-probe", tag, []string{"tcp", "udp"}, options), manager: service.FromContext[adapter.OutboundManager](ctx), detour: options.Detour}, nil
+		return &startupProbe{Adapter: outbound.NewAdapterWithDialerOptions("startup-probe", tag, []string{"tcp", "udp"}, options), manager: service.FromContext[adapter.OutboundManager](ctx), detour: options.Detour.Tag}, nil
 	})
 	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(config))
 	if err != nil {

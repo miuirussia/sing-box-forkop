@@ -268,5 +268,5 @@ func (b *laneBody) Close() error {
 // one with disable_sni does, or that carries a client certificate.
 func chromeParrot(tlsConfig tls.Config) bool {
 	std, err := tlsConfig.STDConfig()
-	return err == nil && std.VerifyConnection == nil && len(std.Certificates) == 0
+	return err == nil && std.VerifyConnection == nil && std.VerifyPeerCertificate == nil && len(std.Certificates) == 0
 }

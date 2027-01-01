@@ -46,16 +46,16 @@ func TestFallbackUDPReadinessKeepsTCPConsumers(t *testing.T) {
 					source.health[candidate.tag] = fallbackHealth{outbound: candidate.outbound, checked: true, alive: true}
 				}
 				member := newFallbackHealthTestOutbound("tcp-member", true)
-				member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: source.Tag()}, N.NetworkTCP)
+				member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: source.Tag()}}, N.NetworkTCP)
 				dependent := newDependencyTestURLTest(t, manager, "dependent", member)
 				history := dependent.group.history.LoadURLTestHistory(member.Tag())
 				generation, epoch := dependent.group.tcpSwitchGeneration, source.cleanupEpoch.tcp.Load()
 				udpCarrier := newFallbackHealthTestOutbound("tcp-over-udp", true)
-				udpCarrier.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", udpCarrier.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: source.Tag()}, N.NetworkUDP)
+				udpCarrier.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", udpCarrier.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: source.Tag()}}, N.NetworkUDP)
 				udpConsumer := newDependencyTestURLTest(t, manager, "udp-consumer", udpCarrier)
 				udpGeneration := udpConsumer.group.tcpSwitchGeneration
 				streamUDP := newFallbackHealthTestOutbound("udp-over-tcp", true)
-				streamUDP.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", streamUDP.Tag(), []string{N.NetworkUDP}, option.DialerOptions{Detour: source.Tag()}, N.NetworkTCP)
+				streamUDP.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", streamUDP.Tag(), []string{N.NetworkUDP}, option.DialerOptions{Detour: option.OutboundReference{Tag: source.Tag()}}, N.NetworkTCP)
 				streamConsumer := newDependencyTestURLTest(t, manager, "stream-consumer", streamUDP)
 				streamHistory := streamConsumer.group.history.LoadURLTestHistory(streamUDP.Tag())
 				streamGeneration := streamConsumer.group.udpSwitchGeneration
@@ -444,7 +444,7 @@ func TestDialFailureRetryGoalStopsOnClose(t *testing.T) {
 func TestFallbackHTTPDependencyThroughUDPOnlySelectors(t *testing.T) {
 	manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
 	member := newFallbackHealthTestOutbound("udp-only", true)
-	member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkUDP}, option.DialerOptions{Detour: "External"}, N.NetworkTCP)
+	member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkUDP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, N.NetworkTCP)
 	other := newFallbackHealthTestOutbound("other", true)
 	inner := newDependencyTestSelector(t, manager, "inner", member, other)
 	outer := newDependencyTestSelector(t, manager, "outer", inner)
@@ -481,7 +481,7 @@ func TestDetourNetworkUnknownAndInactiveDependencies(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			member := newFallbackHealthTestOutbound("warp", true)
-			member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{Detour: "External"}, test.carriers...)
+			member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkTCP, N.NetworkUDP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, test.carriers...)
 			for network, want := range map[string]bool{N.NetworkTCP: test.tcp, N.NetworkUDP: test.udp} {
 				if got := dependsOnDetour(manager, member, "External", N.NetworkTCP, map[string]bool{network: true}, make(map[detourPath]bool)); got != want {
 					t.Errorf("%s event affected dependency=%t, want %t", network, got, want)

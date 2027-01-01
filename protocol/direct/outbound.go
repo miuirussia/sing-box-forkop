@@ -57,7 +57,7 @@ type Outbound struct {
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.DirectOutboundOptions) (adapter.Outbound, error) {
 	options.UDPFragmentDefault = true
-	if options.Detour != "" {
+	if options.Detour.Tag != "" {
 		return nil, E.New("`detour` is not supported in direct context")
 	}
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
@@ -98,9 +98,7 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			scope.Add(h.icmpPort.Close)
 		}
 	case adapter.StartStatePostStart, adapter.StartStateStarted:
-		if len(h.myAddresses.Load()) == 0 {
-			h.fetchMyAddresses()
-		}
+		h.fetchMyAddresses()
 	}
 	return nil
 }

@@ -121,7 +121,7 @@ func TestWARPLinuxBackends(t *testing.T) {
 				})
 				outbounds = append(outbounds, option.Outbound{Type: detourType, Tag: "proxy"})
 				warpOptions.Address = test.detourHost
-				warpOptions.Detour = "proxy"
+				warpOptions.Detour = option.OutboundReference{Tag: "proxy"}
 			}
 			var dnsOptions *option.DNSOptions
 			if test.resolvePeer {
@@ -149,7 +149,7 @@ func TestWARPLinuxBackends(t *testing.T) {
 					{Type: C.TypeWARP, Tag: "warp", Options: warpOptions},
 				},
 				Outbounds: outbounds,
-				Route:     &option.RouteOptions{Final: "direct"},
+				Route:     &option.RouteOptions{Final: option.OutboundReference{Tag: "direct"}},
 			}})
 			if err != nil {
 				t.Fatal(err)

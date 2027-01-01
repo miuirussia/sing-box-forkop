@@ -226,7 +226,7 @@ func New(options Options) (*Box, error) {
 	endpointManager := endpoint.NewManager(endpointRegistry)
 	inboundManager := inbound.NewManager(inboundRegistry, endpointManager)
 	providerManager := provider.NewManager(providerRegistry)
-	outboundManager := outbound.NewManager(outboundRegistry, endpointManager, providerManager, routeOptions.Final)
+	outboundManager := outbound.NewManagerWithDefaultReference(outboundRegistry, endpointManager, providerManager, routeOptions.Final)
 	dnsTransportManager := dns.NewTransportManager(dnsTransportRegistry, outboundManager, dnsOptions.Final)
 	serviceManager := boxService.NewManager(serviceRegistry)
 	certificateProviderManager := boxCertificate.NewManager(certificateProviderRegistry)

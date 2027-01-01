@@ -1,6 +1,9 @@
 package option
 
 import (
+	"context"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/json"
 	"net/netip"
 
 	"github.com/sagernet/sing/common/json/badoption"
@@ -60,6 +63,7 @@ type OneSidedAmnezia struct {
 }
 
 type WireGuardPeer struct {
+	Tag                         string                       `json:"tag,omitempty"`
 	Address                     string                       `json:"address,omitempty"`
 	Port                        uint16                       `json:"port,omitempty"`
 	PublicKey                   string                       `json:"public_key,omitempty"`
@@ -85,4 +89,30 @@ type WireGuardAmnezia struct {
 	H4                  *Range[uint32] `json:"h4,omitempty"`
 	HeaderProtectionKey string         `json:"header_protection_key,omitempty"`
 	RandomTrailers      bool           `json:"random_trailers,omitempty"`
+}
+
+// badjson removes empty arrays, but an explicit allowed_ips must never enable peer selection.
+func (o *WireGuardEndpointOptions) checkPeerFields(ctx context.Context, content []byte) error {
+	var fields struct {
+		Peers []struct {
+			Tag        json.RawMessage `json:"tag"`
+			AllowedIPs json.RawMessage `json:"allowed_ips"`
+		} `json:"peers"`
+	}
+	err := json.UnmarshalContext(ctx, content, &fields)
+	if err != nil {
+		return err
+	}
+	if len(fields.Peers) != len(o.Peers) {
+		return E.New("invalid WireGuard peer list")
+	}
+	for i, peer := range fields.Peers {
+		if len(peer.AllowedIPs) > 0 && len(o.Peers[i].AllowedIPs) == 0 {
+			return E.New("missing allowed ips for peer ", i)
+		}
+		if len(peer.Tag) > 0 && o.Peers[i].Tag == "" {
+			return E.New("empty tag for peer ", i)
+		}
+	}
+	return nil
 }

@@ -400,7 +400,7 @@ func TestFallbackDefaultHealthTiming(t *testing.T) {
 		log.NewNOPFactory().NewLogger("test"),
 		"fallback",
 		option.FallbackOutboundOptions{
-			GroupCommonOption: option.GroupCommonOption{Outbounds: []string{"primary"}},
+			GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{option.OutboundReference{Tag: "primary"}}},
 		},
 	)
 	if err != nil {
@@ -779,7 +779,7 @@ func TestFallbackAttemptTimeoutIsConfigurable(t *testing.T) {
 		log.NewNOPFactory().NewLogger("test"),
 		"fallback",
 		option.FallbackOutboundOptions{
-			GroupCommonOption: option.GroupCommonOption{Outbounds: []string{"primary"}},
+			GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{option.OutboundReference{Tag: "primary"}}},
 			AttemptTimeout:    badoption.Duration(2 * time.Second),
 		},
 	)
@@ -1006,8 +1006,8 @@ func TestFallbackAcceptsGroupMembersAndSharesTheirChecks(t *testing.T) {
 		"fallback",
 		option.FallbackOutboundOptions{
 			Groups: []option.FallbackGroupOptions{
-				{GroupCommonOption: option.GroupCommonOption{Outbounds: []string{inner.Tag()}}},
-				{GroupCommonOption: option.GroupCommonOption{Outbounds: []string{node.Tag()}}},
+				{GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{option.OutboundReference{Tag: inner.Tag()}}}},
+				{GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{option.OutboundReference{Tag: node.Tag()}}}},
 			},
 		},
 	)

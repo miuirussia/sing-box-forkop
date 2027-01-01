@@ -113,13 +113,16 @@ type Selector struct {
 }
 
 func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SelectorOutboundOptions) (adapter.Outbound, error) {
+	tags, err := bindGroupReferences(ctx, options.Outbounds)
+	if err != nil {
+		return nil, err
+	}
 	outbound := &Selector{
-		Adapter:                      outbound.NewAdapter(C.TypeSelector, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
+		Adapter:                      outbound.NewAdapter(C.TypeSelector, tag, []string{N.NetworkTCP, N.NetworkUDP}, tags),
 		ctx:                          ctx,
 		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
 		logger:                       logger,
-		tags:                         append([]string(nil), options.Outbounds...),
-		defaultTag:                   options.Default,
+		tags:                         tags,
 		outbounds:                    make(map[string]adapter.Outbound),
 		history:                      service.PtrFromContext[urltest.HistoryStorage](ctx),
 		interruptGroup:               interrupt.NewGroup(),
@@ -135,13 +138,8 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
 		excludeTypes:    excludedOutboundTypes(options.ExcludeTypes),
 		useAllProviders: options.UseAllProviders,
 	}
-	tagSet := make(map[string]struct{}, len(outbound.tags))
-	for _, tag := range outbound.tags {
-		_, loaded := tagSet[tag]
-		if loaded {
-			return nil, E.New("duplicate tag: ", tag)
-		}
-		tagSet[tag] = struct{}{}
+	if err := adapter.BindOutboundReference(ctx, options.Default, &outbound.defaultTag); err != nil {
+		return nil, err
 	}
 	return outbound, nil
 }

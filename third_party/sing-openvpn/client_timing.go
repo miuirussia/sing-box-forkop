@@ -2,11 +2,7 @@ package openvpn
 
 import "time"
 
-// Upstream reliable_schedule_packet (reliable.c) caps TLS retransmission
-// backoff; options_postprocess_mutate (options.c) defaults hand-window.
 const (
-	tlsHandshakeRetryInitial  = 2 * time.Second
-	tlsHandshakeRetryMaximum  = 60 * time.Second
 	tlsHandshakeTotalDuration = 60 * time.Second
 	prePullInitialPingRestart = 120 * time.Second
 	defaultMSSFix             = 1492

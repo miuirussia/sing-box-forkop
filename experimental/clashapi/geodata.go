@@ -62,7 +62,7 @@ func (s *Server) downloadGeodata(w http.ResponseWriter, r *http.Request) {
 	// Transport construction needs the core's service registry; the outgoing
 	// request below still follows the caller's cancellation and deadline.
 	transport, err := manager.ResolveTransport(s.ctx, log.StdLogger(), option.HTTPClientOptions{
-		DialerOptions: option.DialerOptions{Detour: request.Detour}, DisableEmptyDirectCheck: true,
+		DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: request.Detour}}, DisableEmptyDirectCheck: true,
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)

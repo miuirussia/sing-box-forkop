@@ -93,8 +93,8 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var dependencies []string
-	if options.Detour != "" {
-		dependencies = append(dependencies, options.Detour)
+	if options.Detour.Tag != "" {
+		dependencies = append(dependencies, options.Detour.Tag)
 	}
 	if options.Profile.Detour != "" {
 		dependencies = append(dependencies, options.Profile.Detour)
@@ -348,7 +348,7 @@ func (w *Endpoint) DetourNetworks(detour, _ string) []string {
 	ready := w.endpoint != nil
 	w.access.RUnlock()
 	networks := []string{}
-	if detour != "" && detour == w.options.Detour {
+	if detour != "" && detour == w.options.Detour.Tag {
 		network := N.NetworkUDP
 		if w.options.MASQUE != nil && w.options.MASQUE.Version == 2 {
 			network = N.NetworkTCP

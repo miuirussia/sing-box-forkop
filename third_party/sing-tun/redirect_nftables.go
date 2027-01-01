@@ -136,8 +136,8 @@ func (r *autoRedirect) setupNFTables(addresses routeAddresses) error {
 		})
 		if r.redirectServer != nil {
 			r.nftablesCreateRedirectPortReject(nft, table, chainInput, unix.IPPROTO_TCP, r.redirectPort())
-			if r.redirectServer.packetConn != nil {
-				r.nftablesCreateRedirectPortReject(nft, table, chainInput, unix.IPPROTO_UDP, r.redirectServer.PacketPort())
+			if r.redirectPacketPort != 0 {
+				r.nftablesCreateRedirectPortReject(nft, table, chainInput, unix.IPPROTO_UDP, r.redirectPacketPort)
 			}
 		}
 		if !r.preroutingReject {
@@ -527,6 +527,23 @@ func (r *autoRedirect) nftablesAddPreMatchRules(nft *nftables.Conn, table *nftab
 			},
 		})
 		r.nftablesAddBridgeIngressReturn(nft, table, chain)
+		if r.tunOptions.AutoRedirectMarkMode {
+			nft.AddRule(&nftables.Rule{
+				Table: table,
+				Chain: chain,
+				Exprs: slices.Concat(
+					[]expr.Any{
+						&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+						&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_TCP}},
+						&expr.Ct{Key: expr.CtKeyDIRECTION, Register: 1},
+						&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{1}},
+					},
+					r.nftablesMarkMatch(true, expr.CmpOpEq, r.tunFlowMark),
+					r.nftablesMarkSet(false, r.tunOptions.AutoRedirectInputMark),
+					[]expr.Any{&expr.Counter{}},
+				),
+			})
+		}
 	} else {
 		nft.AddRule(&nftables.Rule{
 			Table: table,

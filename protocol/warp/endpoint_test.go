@@ -280,9 +280,9 @@ func TestWARPDetourNetworksFollowActiveDependency(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			options := option.WARPEndpointOptions{Profile: option.CloudflareProfile{Detour: "profile"}}
-			options.Detour = "data"
+			options.Detour = option.OutboundReference{Tag: "data"}
 			if test.shared {
-				options.Profile.Detour = options.Detour
+				options.Profile.Detour = options.Detour.Tag
 			}
 			outbound, err := NewEndpoint(t.Context(), nil, log.NewNOPFactory().NewLogger("warp"), "warp", options)
 			if err != nil {

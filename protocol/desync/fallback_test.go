@@ -56,7 +56,7 @@ func newFallbackTestOutbound(t *testing.T, primary, backup *fallbackTestOutbound
 	on, off := true, false
 	result, err := NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("test"), "desync", option.DesyncOptions{
 		Preset: "none", AutoTune: &on, Fallback: "backup",
-		DialerOptions: option.DialerOptions{Detour: "primary"},
+		DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "primary"}},
 		Adaptive:      &option.DesyncAdaptiveOptions{Candidates: []string{}, Relearn: &off},
 	})
 	if err != nil {

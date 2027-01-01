@@ -126,7 +126,7 @@ func TestDetourFailureDuringQUICResponse(t *testing.T) {
 					hysteriaOutbound.RegisterOutbound(registry)
 					hysteria2Outbound.RegisterOutbound(registry)
 					serverOptions := option.ServerOptions{Server: "127.0.0.1", ServerPort: M.SocksaddrFromNet(listener.LocalAddr()).Port}
-					dialOptions := option.DialerOptions{Detour: group.Tag()}
+					dialOptions := option.DialerOptions{Detour: option.OutboundReference{Tag: group.Tag()}}
 					tlsOptions := option.OutboundTLSOptionsContainer{TLS: &option.OutboundTLSOptions{Enabled: true, Insecure: true}}
 					var options any
 					if protocol == "hysteria" {

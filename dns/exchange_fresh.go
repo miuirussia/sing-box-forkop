@@ -124,13 +124,13 @@ func sameQuestion(query *mDNS.Msg, reply *mDNS.Msg) bool {
 // this process: no detour, or a detour to a direct outbound. Only valid once the
 // outbounds are created.
 func DirectRoute(ctx context.Context, options option.RemoteDNSServerOptions) bool {
-	if options.Detour == "" {
+	if options.Detour.Tag == "" {
 		return true
 	}
 	outbounds := service.FromContext[adapter.OutboundManager](ctx)
 	if outbounds == nil {
 		return false
 	}
-	outbound, loaded := outbounds.Outbound(options.Detour)
+	outbound, loaded := outbounds.Outbound(options.Detour.Tag)
 	return loaded && outbound.Type() == C.TypeDirect
 }

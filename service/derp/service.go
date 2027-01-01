@@ -582,7 +582,7 @@ func (d *Service) loopSTUNPacket(packetConn *net.UDPConn) {
 
 func (d *Service) References() ([]string, []string) {
 	references := common.FilterNotDefault(common.Map(d.meshWith, func(it *option.DERPMeshOptions) string {
-		return it.Detour
+		return it.Detour.Tag
 	}))
 	return append(references, d.verifyClientEndpoint...), nil
 }

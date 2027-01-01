@@ -12,7 +12,7 @@ import (
 	"github.com/sagernet/tailscale/tailcfg"
 )
 
-func (t *Endpoint) StartTailscalePing(ctx context.Context, peerIP string, fn func(*adapter.TailscalePingResult)) error {
+func (t *Endpoint) StartTailscalePing(ctx context.Context, peerIP string, fn func(*adapter.TailscalePingResult) error) error {
 	ip, err := netip.ParseAddr(peerIP)
 	if err != nil {
 		return err
@@ -29,11 +29,14 @@ func (t *Endpoint) StartTailscalePing(ctx context.Context, peerIP string, fn fun
 			return ctx.Err()
 		}
 		if pingErr != nil {
-			fn(&adapter.TailscalePingResult{
+			err = fn(&adapter.TailscalePingResult{
 				Error: pingErr.Error(),
 			})
 		} else {
-			fn(convertPingResult(result))
+			err = fn(convertPingResult(result))
+		}
+		if err != nil {
+			return err
 		}
 		select {
 		case <-ctx.Done():

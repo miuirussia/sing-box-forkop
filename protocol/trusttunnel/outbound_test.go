@@ -160,7 +160,7 @@ func TestOutboundSessionIsInternal(t *testing.T) {
 		detour := &markOutbound{Adapter: outbound.NewAdapter("test", "detour", []string{N.NetworkTCP, N.NetworkUDP}, nil)}
 		ctx := service.ContextWith[adapter.OutboundManager](context.Background(), &markOutboundManager{outbound: detour})
 		options := validOutboundOptions()
-		options.Detour = "detour"
+		options.Detour = option.OutboundReference{Tag: "detour"}
 		options.QUIC = quic
 		instance, err := NewOutbound(ctx, nil, log.NewNOPFactory().Logger(), "tt", options)
 		if err != nil {

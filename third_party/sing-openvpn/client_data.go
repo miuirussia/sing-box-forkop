@@ -47,26 +47,29 @@ func (c *Client) ReadDataPacketBuffer(ctx context.Context) (*buf.Buffer, error) 
 }
 
 func (c *Client) readDataPackets(ctx context.Context, maxPackets int) ([]*buf.Buffer, error) {
-	readErr := c.currentDataReadError()
-	if readErr != nil {
-		return nil, readErr
-	}
+	queue := c.dataPlane.incomingDataPackets
 	for {
-		select {
-		case <-c.lifecycle.dataReadDone:
-			return nil, c.currentDataReadError()
-		default:
+		c.lifecycle.access.Lock()
+		changed := c.lifecycle.stateChanged
+		err := c.lifecycle.terminalError
+		if c.lifecycle.closed && err == nil {
+			err = ErrClientClosed
 		}
-		packetBuffers := c.dataPlane.incomingDataPackets.Pop(maxPackets, nil)
-		if len(packetBuffers) > 0 {
-			return packetBuffers, nil
+		var packetBuffers []*buf.Buffer
+		var wake <-chan struct{}
+		if err == nil && c.lifecycle.currentSession != nil {
+			packetBuffers = queue.Pop(maxPackets, nil)
+			wake = queue.Wake()
+		}
+		c.lifecycle.access.Unlock()
+		if err != nil || len(packetBuffers) > 0 {
+			return packetBuffers, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-c.lifecycle.dataReadDone:
-			return nil, c.currentDataReadError()
-		case <-c.dataPlane.incomingDataPackets.Wake():
+		case <-changed:
+		case <-wake:
 		}
 	}
 }

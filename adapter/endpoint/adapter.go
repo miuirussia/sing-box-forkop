@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 type Adapter struct {
@@ -36,8 +37,8 @@ func NewAdapter(endpointType string, endpointTag string, network []string, depen
 
 func NewAdapterWithDialerOptions(endpointType string, endpointTag string, network []string, dialOptions option.DialerOptions, detourNetworks ...string) Adapter {
 	var dependencies []string
-	if dialOptions.Detour != "" {
-		dependencies = []string{dialOptions.Detour}
+	if dialOptions.Detour.Tag != "" {
+		dependencies = []string{dialOptions.Detour.Tag}
 	}
 	a := NewAdapter(endpointType, endpointTag, network, dependencies)
 	a.detourNetworks = detourNetworks
@@ -66,3 +67,9 @@ func (a *Adapter) Dependencies() []string {
 
 func (a *Adapter) IsEndpoint() {
 }
+
+var (
+	ErrNotReady      = E.New("endpoint is not ready yet")
+	ErrSuspended     = E.Cause(context.Canceled, "endpoint suspended")
+	ErrLoginRequired = E.New("login required")
+)

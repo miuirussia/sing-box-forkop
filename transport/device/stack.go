@@ -9,7 +9,6 @@ import (
 
 	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -99,12 +98,11 @@ func (d *stackDevice) WaitWriteInboundBuffers(packetBuffers []*buf.Buffer) error
 }
 
 func (d *stackDevice) writeBuffers(packetBuffers []*buf.Buffer) error {
-	_, err := d.memoryTun.WritePackets(common.Map(packetBuffers, (*buf.Buffer).Bytes))
-	return err
+	return d.memoryTun.WriteBuffers(packetBuffers)
 }
 
 func (d *stackDevice) waitWriteBuffers(packetBuffers []*buf.Buffer) error {
-	return d.memoryTun.WaitWritePackets(common.Map(packetBuffers, (*buf.Buffer).Bytes))
+	return d.memoryTun.WaitWriteBuffers(packetBuffers)
 }
 
 func (d *stackDevice) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

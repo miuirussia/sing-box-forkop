@@ -26,7 +26,7 @@ import (
 func TestOrdinaryConstructorCarrierIsolation(t *testing.T) {
 	type constructor func(context.Context) (adapter.Outbound, error)
 	logger := log.NewNOPFactory().NewLogger("test")
-	dial := option.DialerOptions{Detour: "External"}
+	dial := option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}
 	server := option.ServerOptions{Server: "127.0.0.1", ServerPort: 443}
 	tests := []struct {
 		name       string
@@ -127,7 +127,7 @@ func TestShadowsocksUDPSwitchKeepsActiveTCPDial(t *testing.T) {
 		carrier := &ordinaryHeldCarrier{Outbound: newTestOutbound("External"), started: make(chan string, 2), release: make(chan struct{})}
 		manager.outbounds[carrier.Tag()] = carrier
 		ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
-		member, err := shadowsocks.NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("test"), "member", option.ShadowsocksOutboundOptions{DialerOptions: option.DialerOptions{Detour: carrier.Tag()}, ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 443}, Method: "none"})
+		member, err := shadowsocks.NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("test"), "member", option.ShadowsocksOutboundOptions{DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: carrier.Tag()}}, ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 443}, Method: "none"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,7 +165,7 @@ func TestOtherOrdinaryConstructorCarriers(t *testing.T) {
 	manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
 	ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
 	logger := log.NewNOPFactory().NewLogger("test")
-	dial := option.DialerOptions{Detour: "External"}
+	dial := option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}
 	server := option.ServerOptions{Server: "127.0.0.1", ServerPort: 443}
 	tests := []struct {
 		name     string

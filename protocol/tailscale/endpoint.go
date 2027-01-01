@@ -139,8 +139,10 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	platformInterface := service.FromContext[adapter.PlatformInterface](ctx)
 	hostname := options.Hostname
-	if hostname == "" && platformInterface != nil {
-		hostname = platformInterface.TailscaleHostname()
+	if hostname == "" {
+		if provider, ok := platformInterface.(interface{ TailscaleHostname() string }); ok {
+			hostname = provider.TailscaleHostname()
+		}
 	}
 	if hostname == "" {
 		osHostname, _ := os.Hostname()
@@ -193,7 +195,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		queryOptions:      dialerQueryOptions,
 		network:           service.FromContext[adapter.NetworkManager](ctx),
 		platformInterface: platformInterface,
-		detour:            options.Detour,
+		detour:            options.Detour.Tag,
 		server: &tsnet.Server{
 			Dir:      stateDirectory,
 			Hostname: hostname,

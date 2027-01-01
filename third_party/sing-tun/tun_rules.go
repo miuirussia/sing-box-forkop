@@ -108,7 +108,11 @@ func buildExcludedRanges(includeRanges []ranges.Range[uint32], excludeRanges []r
 const autoRouteUseSubRanges = runtime.GOOS == "darwin"
 
 func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Prefix, error) {
+	o = o.autoRouteOptions()
 	var routeRanges []netip.Prefix
+	// With forwarding enabled, Windows can send the last SYN retransmission
+	// through another interface with the same route prefix.
+	addSplitRoutes := runtime.GOOS == "windows" && o.AutoRoute && len(o.Inet4RouteAddress) == 0 && len(o.Inet6RouteAddress) == 0
 	if len(o.Inet4Address) > 0 {
 		var inet4Ranges []netip.Prefix
 		if len(o.Inet4RouteAddress) > 0 {
@@ -147,6 +151,12 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 		}
 		if len(o.Inet4RouteExcludeAddress) == 0 {
 			routeRanges = append(routeRanges, inet4Ranges...)
+			if addSplitRoutes {
+				routeRanges = append(routeRanges,
+					netip.PrefixFrom(netip.IPv4Unspecified(), 1),
+					netip.PrefixFrom(netip.AddrFrom4([4]byte{0: 128}), 1),
+				)
+			}
 		} else {
 			var builder netipx.IPSetBuilder
 			for _, inet4Range := range inet4Ranges {
@@ -200,6 +210,12 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 		}
 		if len(o.Inet6RouteExcludeAddress) == 0 {
 			routeRanges = append(routeRanges, inet6Ranges...)
+			if addSplitRoutes {
+				routeRanges = append(routeRanges,
+					netip.PrefixFrom(netip.IPv6Unspecified(), 1),
+					netip.PrefixFrom(netip.AddrFrom16([16]byte{0: 128}), 1),
+				)
+			}
 		} else {
 			var builder netipx.IPSetBuilder
 			for _, inet6Range := range inet6Ranges {
@@ -216,4 +232,29 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 		}
 	}
 	return routeRanges, nil
+}
+
+func (o *Options) BuildInterfaceRouteRanges() ([]netip.Prefix, error) {
+	if !o.InterfaceRoute || o.AutoRoute {
+		return nil, nil
+	}
+	options := *o
+	options.InterfaceRoute = false
+	options.InterfaceScope = false
+	return options.BuildAutoRouteRanges(false)
+}
+
+func (o *Options) autoRouteOptions() *Options {
+	if !o.InterfaceRoute || o.AutoRoute {
+		return o
+	}
+	options := *o
+	options.InterfaceRoute = false
+	options.Inet4RouteAddress = nil
+	options.Inet6RouteAddress = nil
+	options.Inet4RouteExcludeAddress = nil
+	options.Inet6RouteExcludeAddress = nil
+	options.Inet4Gateway = netip.Addr{}
+	options.Inet6Gateway = netip.Addr{}
+	return &options
 }

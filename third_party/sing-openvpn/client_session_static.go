@@ -88,48 +88,25 @@ func (s *staticKeyClientSession) Initialize(ctx context.Context) error {
 		return err
 	}
 	s.access.Lock()
-	if s.closed {
-		s.access.Unlock()
+	defer s.access.Unlock()
+	if s.closed || sessionContext.Err() != nil {
 		_ = packetConnection.Close()
 		cancelSession()
 		return net.ErrClosed
 	}
 	s.packetConnection = packetConnection
-	s.access.Unlock()
-	sessionErr := sessionContext.Err()
-	if sessionErr != nil {
-		_ = packetConnection.Close()
-		cancelSession()
-		return sessionErr
-	}
-	return nil
-}
-
-func (s *staticKeyClientSession) Start() error {
-	if s.packetConnection == nil || s.sessionContext == nil {
-		return ErrDataChannelNotReady
-	}
-	s.access.Lock()
-	if s.closed {
-		s.access.Unlock()
-		return net.ErrClosed
-	}
-	sessionErr := s.sessionContext.Err()
-	if sessionErr != nil {
-		s.access.Unlock()
-		return sessionErr
-	}
 	s.sessionManager.SetNegotiationState(proto.NegotiationStatePreStart)
 	s.sessionManager.SetNegotiationState(proto.NegotiationStateControlReady)
 	now := time.Now()
 	s.lastInboundTime = now
 	s.lastOutboundTime = now
 	s.ready = true
-	s.tunnel.loops.Go(s.readLoop)
-	s.access.Unlock()
-	s.tunnel.signalStateChanged()
-	s.tunnel.publish(TunnelConfigurationEventInitial)
 	return nil
+}
+
+func (s *staticKeyClientSession) Start() {
+	s.tunnel.publish(TunnelConfigurationEventInitial)
+	s.tunnel.loops.Go(s.readLoop)
 }
 
 func (s *staticKeyClientSession) Done() <-chan error {

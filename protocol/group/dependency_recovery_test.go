@@ -60,13 +60,13 @@ func TestScopedTCPRecoveryStopsWithUnrelatedDeadUDP(t *testing.T) {
 		manager.outbounds[external.Tag()] = external
 		ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
 		member, err := proxyHTTP.NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("http"), "affected", option.HTTPOutboundOptions{
-			DialerOptions: option.DialerOptions{Detour: external.Tag()},
+			DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: external.Tag()}},
 			ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 8080},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		member.(*proxyHTTP.Outbound).Adapter = outboundAdapter.NewAdapterWithDialerOptions("http", member.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: external.Tag()}, N.NetworkTCP)
+		member.(*proxyHTTP.Outbound).Adapter = outboundAdapter.NewAdapterWithDialerOptions("http", member.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: external.Tag()}}, N.NetworkTCP)
 		var udpAttempts atomic.Int32
 		dead := &udpProbeTestOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("dead-udp", false), beforeUDP: func(context.Context, M.Socksaddr) error {
 			udpAttempts.Add(1)
@@ -105,7 +105,7 @@ func TestScopedUDPOverTCPRecoveryUsesSharedHTTPHistory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
 		member := newFallbackHealthTestOutbound("udp-over-tcp", true)
-		member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkUDP}, option.DialerOptions{Detour: "External"}, N.NetworkTCP)
+		member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkUDP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, N.NetworkTCP)
 		dead := newFallbackHealthTestOutbound("dead-tcp", false)
 		dead.Adapter = outboundAdapter.NewAdapter("test", dead.Tag(), []string{N.NetworkTCP}, nil)
 		dependent := newDependencyTestURLTest(t, manager, "dependent", member, dead)
@@ -363,7 +363,7 @@ func TestScopedRecoveryCoalescesFullCheckWithoutBroadeningRetries(t *testing.T) 
 			synctest.Test(t, func(t *testing.T) {
 				manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
 				member := newFallbackHealthTestOutbound("affected-tcp", true)
-				member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: "External"}, N.NetworkTCP)
+				member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "External"}}, N.NetworkTCP)
 
 				var udpAttempts atomic.Int32
 				dead := &udpProbeTestOutbound{fallbackHealthTestOutbound: newFallbackHealthTestOutbound("dead-udp", false), beforeUDP: func(context.Context, M.Socksaddr) error {
@@ -627,7 +627,7 @@ func TestFallbackDetourRecoveryAfterStartupRetries(t *testing.T) {
 		ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
 		factory := log.NewNOPFactory()
 		outbound, err := NewFallback(ctx, nil, factory.NewLogger("fallback"), "dependent", option.FallbackOutboundOptions{
-			GroupCommonOption: option.GroupCommonOption{Outbounds: []string{dead.Tag(), backup.Tag()}},
+			GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{option.OutboundReference{Tag: dead.Tag()}, option.OutboundReference{Tag: backup.Tag()}}},
 			URL:               "http://health.test/", Interval: badoption.Duration(time.Hour), IdleTimeout: badoption.Duration(time.Hour),
 		})
 		if err != nil {
@@ -815,7 +815,7 @@ func TestFallbackUDPChangePreservesTCPHealth(t *testing.T) {
 		manager := &testOutboundManager{outbounds: make(map[string]adapter.Outbound)}
 		ctx := service.ContextWith[adapter.OutboundManager](t.Context(), manager)
 		preferred, err := socks.NewOutbound(ctx, nil, log.NewNOPFactory().NewLogger("socks"), "preferred", option.SOCKSOutboundOptions{
-			DialerOptions: option.DialerOptions{Detour: "Fastest"}, ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 1080},
+			DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "Fastest"}}, ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 1080},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -834,7 +834,7 @@ func TestFallbackUDPChangePreservesTCPHealth(t *testing.T) {
 		manager.outbounds[fallback.Tag()] = fallback
 		for _, carrier := range []string{N.NetworkTCP, N.NetworkUDP} {
 			member := newFallbackHealthTestOutbound(carrier+"-tail", true)
-			member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: fallback.Tag()}, carrier)
+			member.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", member.Tag(), []string{N.NetworkTCP}, option.DialerOptions{Detour: option.OutboundReference{Tag: fallback.Tag()}}, carrier)
 			newDependencyTestURLTest(t, manager, carrier+"-dependent", member)
 		}
 		tcp := manager.outbounds["tcp-dependent"].(*URLTest).group
@@ -875,7 +875,7 @@ func TestProviderRefreshKeepsUnchangedRecoveryProbe(t *testing.T) {
 				member.Adapter = outboundAdapter.NewAdapter("test", member.Tag(), []string{N.NetworkTCP}, []string{"External"})
 				old, fresh := newFallbackHealthTestOutbound("provider/udp", true), newFallbackHealthTestOutbound("provider/udp", true)
 				for _, outbound := range []*fallbackHealthTestOutbound{old, fresh} {
-					outbound.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", outbound.Tag(), []string{N.NetworkUDP}, option.DialerOptions{Detour: "other"}, N.NetworkUDP)
+					outbound.Adapter = outboundAdapter.NewAdapterWithDialerOptions("test", outbound.Tag(), []string{N.NetworkUDP}, option.DialerOptions{Detour: option.OutboundReference{Tag: "other"}}, N.NetworkUDP)
 				}
 				provider := &testProvider{tag: "provider", outbounds: []adapter.Outbound{old}}
 				var update func(string) error

@@ -164,7 +164,7 @@ func NewSpeedTest(
 		return nil, err
 	}
 	selector := base.(*Selector)
-	selector.Adapter = outbound.NewAdapter(C.TypeSpeedTest, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds)
+	selector.Adapter = outbound.NewAdapter(C.TypeSpeedTest, tag, []string{N.NetworkTCP, N.NetworkUDP}, selector.tags)
 	// Automatic choices must not restore a persisted manual selector choice.
 	selector.history = nil
 	selector.automaticSelection = true

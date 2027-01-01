@@ -399,7 +399,11 @@ func (e *Endpoint) createBind() (conn.Bind, bool) {
 	)
 	udpListener, isUDPListener := common.Cast[dialer.UDPListener](e.options.Dialer)
 	if isUDPListener {
-		listenerControl, egressEnabled := udpListener.UDPListenerControl()
+		listenerControl := udpListener.UDPListenerControl()
+		egressEnabled := false
+		if direct, ok := udpListener.(*dialer.DefaultDialer); ok {
+			egressEnabled = direct.UDPEgressEnabled()
+		}
 		standardBind := conn.NewStdNetBind(listenerControl).(*conn.StdNetBind)
 		if directDialer, ok := udpListener.(*dialer.DefaultDialer); ok {
 			standardBind.SetListenUDP(func(config net.ListenConfig, network string, port int) (*net.UDPConn, error) {

@@ -92,7 +92,7 @@ func newSystemBinding(ctx context.Context, logger logger.ContextLogger) (systemB
 		}
 		return binding, nil
 	}
-	bindFunc := network.AutoDetectInterfaceFunc()
+	bindFunc := network.AutoDetectInterfaceFunc(nil)
 	if bindFunc == nil {
 		return binding, nil
 	}
@@ -119,7 +119,7 @@ func newSystemBinding(ctx context.Context, logger logger.ContextLogger) (systemB
 			egressPool.Close()
 			return udpConn, nil
 		}
-		return tun.NewUDPEgressConn(udpConn, egressPool), nil
+		return tun.NewLegacyUDPEgressConn(udpConn, egressPool), nil
 	}
 	return binding, nil
 }

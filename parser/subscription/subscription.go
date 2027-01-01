@@ -111,10 +111,10 @@ func (c *Collector) Result() Result {
 			continue
 		}
 		dialerOptions := dialer.TakeDialerOptions()
-		if !c.direct[dialerOptions.Detour] {
+		if !c.direct[dialerOptions.Detour.Tag] {
 			continue
 		}
-		dialerOptions.Detour = ""
+		dialerOptions.Detour = option.OutboundReference{}
 		dialer.ReplaceDialerOptions(dialerOptions)
 	}
 	return Result{Format: c.format, Outbounds: c.outbounds, Skipped: c.skipped, Refused: c.refused}

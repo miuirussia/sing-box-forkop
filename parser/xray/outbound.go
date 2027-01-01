@@ -87,7 +87,7 @@ func parseSourceOutbound(content json.RawMessage, fallbackTag string) (parsedOut
 	if detour != "" {
 		dialer := options.(option.DialerOptionsWrapper)
 		dialerOptions := dialer.TakeDialerOptions()
-		dialerOptions.Detour = detour
+		dialerOptions.Detour = option.OutboundReference{Tag: detour}
 		dialer.ReplaceDialerOptions(dialerOptions)
 	}
 	return parsedOutbound{

@@ -126,10 +126,10 @@ func applyDefaultDetour(options any, detour string) {
 		return
 	}
 	dialerOptions := dialer.TakeDialerOptions()
-	if dialerOptions.Detour != "" {
+	if dialerOptions.Detour.Tag != "" {
 		return
 	}
-	dialerOptions.Detour = detour
+	dialerOptions.Detour = option.OutboundReference{Tag: detour}
 	dialer.ReplaceDialerOptions(dialerOptions)
 }
 
@@ -190,7 +190,7 @@ func rewriteOutboundReferences(options any, tags map[string]string) []string {
 	}
 	if dialer, loaded := options.(option.DialerOptionsWrapper); loaded {
 		dialerOptions := dialer.TakeDialerOptions()
-		dialerOptions.Detour = addDependency(dialerOptions.Detour)
+		dialerOptions.Detour.Tag = addDependency(dialerOptions.Detour.Tag)
 		dialer.ReplaceDialerOptions(dialerOptions)
 	}
 	switch outbound := options.(type) {

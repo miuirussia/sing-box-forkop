@@ -99,10 +99,10 @@ func TestDetourRecoveryOutlastsWireGuardHandshakeRetry(t *testing.T) {
 		options.Outbounds = append(options.Outbounds,
 			option.Outbound{Type: blackholeType, Tag: "blackhole", Options: &struct{}{}},
 			option.Outbound{Type: "selector", Tag: "External", Options: &option.SelectorOutboundOptions{
-				GroupCommonOption: option.GroupCommonOption{Outbounds: []string{"blackhole", "direct"}},
+				GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{option.OutboundReference{Tag: "blackhole"}, option.OutboundReference{Tag: "direct"}}},
 			}},
 			option.Outbound{Type: "urltest", Tag: "dependent", Options: &option.URLTestOutboundOptions{
-				GroupCommonOption: option.GroupCommonOption{Outbounds: []string{"dead", "tunnel"}},
+				GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{option.OutboundReference{Tag: "dead"}, option.OutboundReference{Tag: "tunnel"}}},
 				URL:               fmt.Sprintf("http://10.77.0.1:%d/", healthPort), Timeout: badoption.Duration(4 * time.Second),
 				Interval: badoption.Duration(time.Hour), IdleTimeout: badoption.Duration(time.Hour),
 			}},

@@ -45,7 +45,7 @@ func TestUnverifiedWriteResetSchedulesBoundedRelearn(t *testing.T) {
 	a := adaptiveForTest(t)
 	a.options.Adaptive.MaxConcurrent = 1
 	a.options.Adaptive.MaxAttempts = 1
-	a.setCatalog([]option.DesyncOptions{{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: "local-test"}}})
+	a.setCatalog([]option.DesyncOptions{{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "local-test"}}}})
 	a.relearnContext, a.relearnDone = context.WithCancel(ctx)
 	h := &Outbound{ctx: ctx, adaptive: a}
 	callbacks := 0
@@ -165,7 +165,7 @@ func TestRelearnStableCoverageAfterEarlySuccessAndRestart(t *testing.T) {
 	for i := range counts {
 		tag := fmt.Sprint("candidate", i)
 		byTag[tag] = relearnCountOutbound{address: server.Listener.Addr().String(), calls: &counts[i]}
-		catalog = append(catalog, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: fmt.Sprint(i + 1)}}}}, DialerOptions: option.DialerOptions{Detour: tag}})
+		catalog = append(catalog, option.DesyncOptions{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: fmt.Sprint(i + 1)}}}}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: tag}}})
 	}
 	ctx = service.ContextWith[adapter.OutboundManager](ctx, relearnTestManager{byTag: byTag})
 	store := new(memoryStore)
@@ -228,7 +228,7 @@ func TestBackgroundRelearnCountsEncodedBodyBytes(t *testing.T) {
 			ctx = service.ContextWith[adapter.OutboundManager](ctx, relearnTestManager{out: relearnTestOutbound{address: server.Listener.Addr().String()}})
 			a := adaptiveForTest(t)
 			a.options.Adaptive.VerifyBytes = 192 * 1024
-			a.setCatalog([]option.DesyncOptions{{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: "local-test"}}})
+			a.setCatalog([]option.DesyncOptions{{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "local-test"}}}})
 			h := &Outbound{ctx: ctx, adaptive: a}
 			_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
 			keys := destinationKeys(M.ParseSocksaddr(net.JoinHostPort("example.com", port)), h.networkPartition())
@@ -280,8 +280,8 @@ func TestBackgroundRelearnRecoversStaleSuccessfulStrategy(t *testing.T) {
 			a.options.Adaptive.Timeout = badoption.Duration(time.Second)
 			a.options.Adaptive.MaxAttempts = 2
 			a.setCatalog([]option.DesyncOptions{
-				{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: "old"}},
-				{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}, DialerOptions: option.DialerOptions{Detour: "alternative"}},
+				{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "old"}}},
+				{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "alternative"}}},
 			})
 			h := &Outbound{ctx: ctx, adaptive: a}
 			keys := destinationKeys(M.ParseSocksaddr("example.com:443"), h.networkPartition())
@@ -340,7 +340,7 @@ func TestBackgroundRelearnDiscardsCancelledOrRetiredRoute(t *testing.T) {
 			ctx = service.ContextWith[adapter.CertificateStore](ctx, relearnTestRoots{pool: pool})
 			ctx = service.ContextWith[adapter.OutboundManager](ctx, relearnTestManager{out: relearnTestOutbound{address: server.Listener.Addr().String()}})
 			a := adaptiveForTest(t)
-			a.setCatalog([]option.DesyncOptions{{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: "local-test"}}})
+			a.setCatalog([]option.DesyncOptions{{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "local-test"}}}})
 			h := &Outbound{ctx: ctx, adaptive: a}
 			keys := destinationKeys(M.ParseSocksaddr("example.com:443"), h.networkPartition())
 			if err := h.scheduleRelearn(keys, true); err != nil {
@@ -399,9 +399,9 @@ func TestBackgroundRelearnExploresBeyondAttemptLimit(t *testing.T) {
 				a.options.Adaptive.Timeout = badoption.Duration(time.Second)
 				a.options.Adaptive.MaxAttempts = attempts
 				a.setCatalog([]option.DesyncOptions{
-					{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: "old"}},
-					{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}, DialerOptions: option.DialerOptions{Detour: "old"}},
-					{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "2"}}}}, DialerOptions: option.DialerOptions{Detour: "working"}},
+					{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "old"}}},
+					{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "old"}}},
+					{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "2"}}}}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "working"}}},
 				})
 				h := &Outbound{ctx: ctx, adaptive: a}
 				keys := destinationKeys(M.ParseSocksaddr("example.com:443"), h.networkPartition())
@@ -466,9 +466,9 @@ func TestBackgroundRelearnExploresAcrossRestarts(t *testing.T) {
 		a := adaptiveForTest(t)
 		a.options.Adaptive.MaxAttempts = 1
 		a.setCatalog([]option.DesyncOptions{
-			{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: "old"}},
-			{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}, DialerOptions: option.DialerOptions{Detour: "old"}},
-			{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "2"}}}}, DialerOptions: option.DialerOptions{Detour: "working"}},
+			{Profiles: []option.DesyncProfile{}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "old"}}},
+			{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "1"}}}}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "old"}}},
+			{Profiles: []option.DesyncProfile{{Network: "tcp", Stages: []option.DesyncStage{{Kind: "split", Pos: "2"}}}}, DialerOptions: option.DialerOptions{Detour: option.OutboundReference{Tag: "working"}}},
 		})
 		a.store = store
 		if err := a.Load(); err != nil {
